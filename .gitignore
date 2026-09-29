@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.build/
+build/
+*.spec
+*.sqlite3*
+smoke-*.json
+dist/
+*.xueji
+*.sqlite
+*.db
+*.db-*
+.env
+.env.*
+!.env.example
+*.log

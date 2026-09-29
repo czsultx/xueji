@@ -1,0 +1,581 @@
+"""Chinese native desktop interface for an offline catalog."""
+import tkinter as tk
+from tkinter import ttk, messagebox
+from pathlib import PurePosixPath
+
+from .actions import Actions, split_tags
+from .store import STATES
+from .thumbnail_ui import ThumbnailUI
+
+BG = '#F4F6F8'
+INK = '#20343E'
+MUTED = '#6A7F89'
+TEAL = '#147D70'
+
+
+def size_text(size):
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if size < 1024 or unit == 'TB':
+            return f'{size:.0f} {unit}' if unit == 'B' else f'{size:.1f} {unit}'
+        size /= 1024
+
+
+class Application(Actions, ThumbnailUI):
+    def __init__(self, root, store):
+        self.root, self.store = root, store
+        self.scope = {}
+        self.current_nav = 'all'
+        self.nav_map = {}
+        self.edit_id = None
+        self.editor_snapshot = None
+        self.scan_active = False
+        self.cancel_scan = lambda: None
+        self.search_job = None
+        self.rows = {}
+        self.folder_rows = {}
+        self.sort_column = None
+        self.sort_reverse = False
+        self.init_images()
+        self.setup_style()
+        root.title('学迹 · 本地学习资料库')
+        root.configure(background=BG)
+        width = min(1460, root.winfo_screenwidth()-80)
+        height = min(920, root.winfo_screenheight()-90)
+        root.geometry(f'{width}x{height}')
+        root.minsize(1100, 690)
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        self.build_menu()
+        self.build_header()
+        self.build_body()
+        self.status_var = tk.StringVar(value='本机存档已就绪 · 硬盘离线时也可浏览和整理')
+        footer = ttk.Frame(root, padding=(22, 10))
+        footer.pack(side='bottom', fill='x', before=self.body)
+        ttk.Label(footer, textvariable=self.status_var, style='Muted.TLabel').pack(side='left')
+        root.bind('<Control-f>', self.focus_search)
+        root.bind('<Control-s>', lambda _: self.save_details())
+        root.bind('<F5>', lambda _: self.scan_source())
+        self.refresh_all()
+
+    def setup_style(self):
+        # Match the pixel-based layout to a consistent baseline at Windows DPI.
+        # The detail pane scrolls when the window has less vertical space.
+        self.root.tk.call('tk', 'scaling', 4 / 3)
+        self.root.option_add('*Font', ('Microsoft YaHei UI', 10))
+        style = ttk.Style(self.root)
+        style.theme_use('clam')
+        style.configure('.', font=('Microsoft YaHei UI', 10), background=BG, foreground=INK)
+        style.configure('TFrame', background=BG)
+        style.configure('Card.TFrame', background='white')
+        style.configure('TLabel', background=BG, foreground=INK)
+        style.configure('Muted.TLabel', foreground=MUTED)
+        style.configure('Heading.TLabel', font=('Microsoft YaHei UI', 13, 'bold'))
+        style.configure('Card.TLabel', background='white')
+        style.configure('CardMuted.TLabel', background='white', foreground=MUTED, font=('Microsoft YaHei UI', 9))
+        style.configure('TButton', background='white', bordercolor='#DDE5E9', borderwidth=1, padding=(12, 7), focuscolor=TEAL)
+        style.map('TButton', background=[('active', '#E5F2EE')], foreground=[('disabled', '#A8B5BA')])
+        style.configure('Primary.TButton', background=TEAL, foreground='white', bordercolor=TEAL)
+        style.map('Primary.TButton', background=[('active', '#0C665B'), ('disabled', '#B5C9C4')], foreground=[('disabled', '#F1F6F4')])
+        style.configure('TEntry', padding=8, fieldbackground='white', bordercolor='#DAE3E8')
+        style.configure('TCombobox', padding=7, fieldbackground='white', bordercolor='#DAE3E8')
+        style.map('TCombobox', fieldbackground=[('readonly', 'white')], selectbackground=[('readonly', 'white')], selectforeground=[('readonly', INK)])
+        style.configure('Treeview', rowheight=44, background='white', fieldbackground='white', borderwidth=0, font=('Microsoft YaHei UI', 10))
+        style.map('Treeview', background=[('selected', '#DCEFE9')], foreground=[('selected', '#125D53')])
+        style.configure('Treeview.Heading', background='#EDF2F4', foreground=MUTED, padding=(8, 10), font=('Microsoft YaHei UI', 9))
+        style.map('Treeview.Heading', background=[('active', '#E3EBEF')])
+        style.configure('Video.Treeview', rowheight=64)
+        style.configure('Nav.Treeview', rowheight=34, background='#EAF0F3', fieldbackground='#EAF0F3', font=('Microsoft YaHei UI', 10))
+        style.map('Nav.Treeview', background=[('selected', '#CFE4DE')], foreground=[('selected', '#0A665A')])
+        style.configure('TCheckbutton', background=BG)
+        style.configure('Horizontal.TProgressbar', background=TEAL)
+        self.style = style
+
+    def build_menu(self):
+        menu = tk.Menu(self.root)
+        sources = tk.Menu(menu, tearoff=False)
+        sources.add_command(label='添加资料源…', command=self.add_source)
+        sources.add_command(label='编辑资料源 / 修改根目录…', command=self.edit_source)
+        sources.add_command(label='手动更新目录', accelerator='F5', command=self.scan_source)
+        sources.add_separator()
+        sources.add_command(label='移除资料源存档…', command=self.remove_source)
+        menu.add_cascade(label='资料源', menu=sources)
+        topics = tk.Menu(menu, tearoff=False)
+        topics.add_command(label='新建专题…', command=self.new_collection)
+        topics.add_command(label='重命名专题…', command=self.rename_collection)
+        topics.add_command(label='删除专题…', command=self.delete_collection)
+        menu.add_cascade(label='专题', menu=topics)
+        backups = tk.Menu(menu, tearoff=False)
+        backups.add_command(label='导出备份…', command=self.export_backup)
+        backups.add_command(label='恢复备份…', command=self.restore_backup)
+        menu.add_cascade(label='备份', menu=backups)
+        menu.add_command(label='使用说明', command=self.about)
+        self.root.configure(menu=menu)
+
+    def build_header(self):
+        header = ttk.Frame(self.root, padding=(24, 18, 24, 10))
+        header.pack(fill='x')
+        brand = ttk.Frame(header)
+        brand.pack(side='left')
+        ttk.Label(brand, text='学迹', font=('Microsoft YaHei UI', 25, 'bold')).pack(side='left')
+        ttk.Label(brand, text='  /  本地学习资料库', style='Muted.TLabel').pack(side='left', pady=(10, 0))
+        ttk.Button(header, text='＋ 添加资料源', style='Primary.TButton', command=self.add_source).pack(side='right')
+        ttk.Label(header, text='● 原视频只读  ·  本机存档', foreground=TEAL).pack(side='right', padx=22)
+        stats = ttk.Frame(self.root, padding=(24, 8, 24, 18))
+        stats.pack(fill='x')
+        self.stat_vars = {}
+        for index, (key, label, hint) in enumerate([
+                ('total', '收录视频', '目录随身，资料不必在线'),
+                ('sources', '资料源', '为不同硬盘建立独立目录'),
+                ('learning', '正在学习', '让每一次学习都有迹可循'),
+                ('collections', '课程 / 专题', '跨硬盘整理自己的学习路线')]):
+            stats.columnconfigure(index, weight=1, uniform='cards')
+            card = ttk.Frame(stats, style='Card.TFrame', padding=(16, 10))
+            card.grid(row=0, column=index, sticky='nsew', padx=(0 if index == 0 else 10, 0))
+            upper = ttk.Frame(card, style='Card.TFrame')
+            upper.pack(fill='x')
+            ttk.Label(upper, text=label, style='CardMuted.TLabel').pack(side='left')
+            variable = tk.StringVar(value='0')
+            self.stat_vars[key] = variable
+            ttk.Label(upper, textvariable=variable, style='Card.TLabel', foreground=TEAL, font=('Microsoft YaHei UI', 21, 'bold')).pack(side='right')
+            ttk.Label(card, text=hint, style='CardMuted.TLabel').pack(anchor='w', pady=(3, 0))
+
+    def build_body(self):
+        body = ttk.Panedwindow(self.root, orient='horizontal')
+        self.body = body
+        body.pack(fill='both', expand=True, padx=24)
+        left = ttk.Frame(body, width=215)
+        center = ttk.Frame(body, padding=(16, 0))
+        right = ttk.Frame(body, width=310, padding=(12, 0, 0, 0))
+        body.add(left, weight=0)
+        body.add(center, weight=1)
+        body.add(right, weight=0)
+        self.build_nav(left)
+        self.build_list(center)
+        detail_footer = ttk.Frame(right, padding=(0, 0, 20, 0))
+        detail_footer.pack(side='bottom', fill='x')
+        canvas = tk.Canvas(right, width=310, background=BG, highlightthickness=0)
+        scroll = ttk.Scrollbar(right, orient='vertical', command=canvas.yview)
+        scroll.pack(side='right', fill='y')
+        canvas.pack(side='left', fill='both', expand=True)
+        canvas.configure(yscrollcommand=scroll.set)
+        detail = ttk.Frame(canvas, padding=(0, 0, 8, 10))
+        window = canvas.create_window((0, 0), window=detail, anchor='nw')
+        detail.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window, width=event.width))
+
+        def wheel(event):
+            if (str(event.widget).startswith(str(detail)) and not isinstance(event.widget, tk.Text)
+                    and detail.winfo_height() > canvas.winfo_height()):
+                canvas.yview_scroll(-int(event.delta / 120), 'units')
+                return 'break'
+
+        canvas.bind_all('<MouseWheel>', wheel, add='+')
+        self.build_details(detail, detail_footer)
+
+    def build_nav(self, parent):
+        title = ttk.Frame(parent)
+        title.pack(fill='x', pady=(0, 12))
+        ttk.Label(title, text='我的资料库', style='Heading.TLabel').pack(side='left')
+        ttk.Button(title, text='＋ 专题', command=self.new_collection, width=7).pack(side='right')
+        frame = ttk.Frame(parent)
+        frame.pack(fill='both', expand=True)
+        self.nav = ttk.Treeview(frame, show='tree', selectmode='browse', style='Nav.Treeview')
+        self.nav.column('#0', width=220, minwidth=150)
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.nav.yview)
+        self.nav.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        self.nav.pack(side='left', fill='both', expand=True)
+        self.nav.bind('<<TreeviewSelect>>', self.on_nav)
+        ttk.Label(parent, text='目录来自本机存档\n硬盘未连接，也能安心整理', style='Muted.TLabel', padding=(4, 12)).pack(side='bottom', anchor='w', before=frame)
+
+    def build_list(self, parent):
+        top = ttk.Frame(parent)
+        top.pack(fill='x')
+        self.title_var = tk.StringVar(value='全部视频')
+        ttk.Label(top, textvariable=self.title_var, style='Heading.TLabel').pack(side='left')
+        ttk.Button(top, text='手动更新', command=self.scan_source).pack(side='right')
+        ttk.Button(top, text='补充图片', command=self.generate_thumbnails).pack(side='right', padx=(0, 6))
+        ttk.Button(top, text='根目录', command=self.edit_source).pack(side='right', padx=(0, 6))
+        self.subtitle_var = tk.StringVar(value='只读取存档，不会自动扫描硬盘')
+        ttk.Label(parent, textvariable=self.subtitle_var, style='Muted.TLabel', wraplength=520).pack(anchor='w', pady=(8, 12))
+        location = ttk.Frame(parent)
+        location.pack(fill='x', pady=(0, 10))
+        self.up_button = ttk.Button(location, text='↑ 上一级', command=self.go_parent, width=9)
+        self.up_button.pack(side='left')
+        self.location_var = tk.StringVar(value='全部视频')
+        ttk.Label(location, textvariable=self.location_var, style='Muted.TLabel', wraplength=470).pack(side='left', padx=(10, 0))
+        search_row = ttk.Frame(parent)
+        search_row.pack(fill='x')
+        self.search_var = tk.StringVar()
+        self.search = ttk.Entry(search_row, textvariable=self.search_var)
+        self.search.pack(side='left', fill='x', expand=True)
+        self.search_var.trace_add('write', self.schedule_search)
+        ttk.Button(search_row, text='清空', command=lambda: self.search_var.set(''), width=4).pack(side='left', padx=(5, 8))
+        self.filter_state = tk.StringVar(value='全部状态')
+        combo = ttk.Combobox(search_row, textvariable=self.filter_state, values=['全部状态', *STATES], state='readonly', width=8)
+        combo.pack(side='right')
+        combo.bind('<<ComboboxSelected>>', lambda _: self.refresh_videos())
+        ttk.Label(parent, text='搜索名称、路径、标签或备注   /   Ctrl + F', style='Muted.TLabel', font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(4, 10))
+        tools = ttk.Frame(parent)
+        tools.pack(fill='x', pady=(0, 10))
+        self.selection_buttons = []
+        for text, command in [('打标签', self.batch_tags), ('学习状态', self.batch_state), ('加入专题', self.add_to_collection)]:
+            button = ttk.Button(tools, text=text, command=command, width=7)
+            button.pack(side='left', padx=(0, 6))
+            self.selection_buttons.append(button)
+        self.notes_button = ttk.Button(tools, text='备注', command=self.edit_notes, width=4)
+        self.notes_button.pack(side='left', padx=(0, 6))
+        more = ttk.Menubutton(tools, text='更多 ▾', style='TButton')
+        more.pack(side='right')
+        menu = tk.Menu(more, tearoff=False)
+        menu.add_command(label='♥ 标记为喜欢', command=lambda: self.batch_favorite(True))
+        menu.add_command(label='♡ 取消喜欢', command=lambda: self.batch_favorite(False))
+        menu.add_separator()
+        menu.add_command(label='在专题中上移', command=lambda: self.move_topic_video(-1))
+        menu.add_command(label='在专题中下移', command=lambda: self.move_topic_video(1))
+        menu.add_command(label='从当前专题移除', command=self.remove_from_collection)
+        menu.add_separator()
+        menu.add_command(label='重新生成所选视频图片', command=lambda: self.generate_thumbnails(video_ids=self.selected_ids(), force=True))
+        menu.add_command(label='移除所选视频存档…', command=self.remove_videos)
+        more.configure(menu=menu)
+        area = ttk.Frame(parent, style='Card.TFrame')
+        area.pack(fill='both', expand=True)
+        columns = ('name', 'tags', 'state', 'source')
+        self.video_tree = ttk.Treeview(area, columns=columns, show='tree headings', selectmode='extended', style='Video.Treeview')
+        self.video_tree.heading('#0', text='画面')
+        self.video_tree.column('#0', width=100, minwidth=100, stretch=False)
+        self.video_tree.bind('<Configure>', self.schedule_images)
+        for key, label, width in [('name', '名称 / 文件夹', 280), ('tags', '标签 / 类型', 135), ('state', '学习状态', 85), ('source', '资料源', 110)]:
+            self.video_tree.heading(key, text=label, command=lambda c=key: self.sort_by(c))
+            self.video_tree.column(key, width=width, minwidth=70, stretch=key in ('name', 'tags'))
+        vs = ttk.Scrollbar(area, orient='vertical', command=self.video_tree.yview)
+        hs = ttk.Scrollbar(area, orient='horizontal', command=self.video_tree.xview)
+        self.video_tree.configure(yscrollcommand=lambda *args: (vs.set(*args), self.schedule_images()), xscrollcommand=hs.set)
+        area.rowconfigure(0, weight=1)
+        area.columnconfigure(0, weight=1)
+        self.video_tree.grid(row=0, column=0, sticky='nsew')
+        vs.grid(row=0, column=1, sticky='ns')
+        hs.grid(row=1, column=0, sticky='ew')
+        self.video_tree.tag_configure('odd', background='#F8FAFB')
+        self.video_tree.tag_configure('missing', foreground='#AE7644')
+        self.video_tree.tag_configure('folder', foreground=TEAL, font=('Microsoft YaHei UI', 10, 'bold'))
+        self.video_tree.bind('<<TreeviewSelect>>', self.on_video_selection)
+        self.video_tree.bind('<Double-1>', self.double_click)
+        self.video_tree.bind('<Return>', lambda _: self.activate_selection())
+        self.video_tree.bind('<BackSpace>', lambda _: self.go_parent())
+        self.empty = tk.Frame(area, background='white', padx=12, pady=14)
+        self.empty_title = tk.Label(self.empty, text='让学习资料，有迹可循', font=('Microsoft YaHei UI', 16, 'bold'), background='white', foreground=INK)
+        self.empty_title.pack(pady=(0, 10))
+        self.empty_hint = tk.Label(self.empty, text='添加一块硬盘或一个文件夹\n扫描一次，断开硬盘后仍能浏览和整理', font=('Microsoft YaHei UI', 10), justify='center', background='white', foreground=MUTED)
+        self.empty_hint.pack(pady=(0, 16))
+        self.empty_button = ttk.Button(self.empty, text='＋ 添加第一个资料源', style='Primary.TButton', command=self.add_source)
+        self.empty_button.pack()
+        self.list_count = tk.StringVar(value='0 个视频')
+        ttk.Label(parent, textvariable=self.list_count, style='Muted.TLabel').pack(side='bottom', anchor='w', pady=(10, 0), before=area)
+
+    def build_details(self, parent, footer):
+        ttk.Label(parent, text='视频详情', style='Heading.TLabel').pack(anchor='w', pady=(5, 14))
+        card = ttk.Frame(parent, style='Card.TFrame', padding=16)
+        card.pack(fill='x')
+        self.detail_image = ttk.Label(card, style='CardMuted.TLabel', anchor='center')
+        self.detail_image.pack(fill='x', pady=(0, 8))
+        self.detail_name = tk.StringVar(value='选择一个视频')
+        ttk.Label(card, text='VIDEO  /  本机存档', style='CardMuted.TLabel').pack(anchor='w')
+        ttk.Label(card, textvariable=self.detail_name, style='Card.TLabel', font=('Microsoft YaHei UI', 12, 'bold'), wraplength=256).pack(anchor='w', pady=(12, 8))
+        self.detail_info = tk.StringVar(value='在列表中选择视频，查看标签和笔记。')
+        ttk.Label(card, textvariable=self.detail_info, style='CardMuted.TLabel', wraplength=256).pack(anchor='w')
+        self.favorite_button = ttk.Button(card, text='♡ 喜欢', command=self.toggle_favorite)
+        self.favorite_button.pack(anchor='w', pady=(12, 0))
+        self.path_var = tk.StringVar()
+        self.path_entry = ttk.Entry(parent, textvariable=self.path_var, state='readonly', width=30)
+        self.path_entry.pack(fill='x', pady=(10, 5))
+        ttk.Label(parent, text='相对路径 · 可选中复制', style='Muted.TLabel', font=('Microsoft YaHei UI', 9)).pack(anchor='w')
+        launch = ttk.Frame(parent)
+        launch.pack(fill='x', pady=(12, 14))
+        self.play_button = ttk.Button(launch, text='▶ 播放', style='Primary.TButton', command=self.open_video)
+        self.play_button.pack(side='left', fill='x', expand=True)
+        self.folder_button = ttk.Button(launch, text='所在文件夹', command=lambda: self.open_video(folder=True))
+        self.folder_button.pack(side='right', padx=(8, 0))
+        tag_header = ttk.Frame(parent)
+        tag_header.pack(fill='x')
+        ttk.Label(tag_header, text='标签', font=('Microsoft YaHei UI', 10, 'bold')).pack(side='left')
+        self.tag_picker_button = ttk.Button(tag_header, text='选择 / 新增', command=self.choose_tags)
+        self.tag_picker_button.pack(side='right')
+        self.tags_var = tk.StringVar()
+        self.tags_entry = ttk.Entry(parent, textvariable=self.tags_var)
+        self.tags_entry.pack(fill='x', pady=(5, 3))
+        ttk.Label(parent, text='使用逗号分隔，如：Python，入门', style='Muted.TLabel', font=('Microsoft YaHei UI', 9)).pack(anchor='w')
+        state_row = ttk.Frame(parent)
+        state_row.pack(fill='x', pady=(14, 12))
+        ttk.Label(state_row, text='学习状态', font=('Microsoft YaHei UI', 10, 'bold')).pack(side='left')
+        self.state_var = tk.StringVar(value='未学')
+        self.state_combo = ttk.Combobox(state_row, textvariable=self.state_var, values=STATES, state='readonly', width=10)
+        self.state_combo.pack(side='right')
+        ttk.Label(parent, text='备注', font=('Microsoft YaHei UI', 10, 'bold')).pack(anchor='w', pady=(0, 6))
+        ttk.Label(parent, text='独立于标签 · 支持多行文字', style='Muted.TLabel').pack(anchor='w', pady=(0, 6))
+        notes_frame = ttk.Frame(parent)
+        notes_frame.pack(fill='both', expand=True)
+        self.notes = tk.Text(notes_frame, height=5, width=28, wrap='word', undo=True, background='white', foreground=INK, relief='flat', padx=10, pady=10, highlightthickness=1, highlightbackground='#DAE3E8', highlightcolor=TEAL)
+        scroll = ttk.Scrollbar(notes_frame, orient='vertical', command=self.notes.yview)
+        self.notes.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        self.notes.pack(side='left', fill='both', expand=True)
+        self.save_button = ttk.Button(footer, text='保存修改   Ctrl + S', style='Primary.TButton', command=self.save_details)
+        self.save_button.pack(fill='x', pady=(12, 4))
+        bottom = ttk.Frame(footer)
+        bottom.pack(fill='x')
+        ttk.Label(bottom, text='切换视频时自动保存', style='Muted.TLabel', font=('Microsoft YaHei UI', 9)).pack(side='left')
+        self.relink_button = ttk.Button(bottom, text='重新定位', command=self.relink_video)
+        self.relink_button.pack(side='right')
+
+    def notice(self, text):
+        self.status_var.set(text)
+
+    def refresh_stats(self):
+        counts = self.store.counts()
+        counts['sources'] = len(self.store.sources())
+        counts['collections'] = len(self.store.collections())
+        for key, variable in self.stat_vars.items():
+            variable.set(f'{counts[key]:,}')
+
+    def refresh_nav(self):
+        opened = {item for item in self.nav_map if self.nav.exists(item) and self.nav.item(item, 'open')}
+        for group in ('sources', 'collections', 'tags'):
+            if self.nav.exists(group) and self.nav.item(group, 'open'):
+                opened.add(group)
+        children = self.nav.get_children()
+        if children:
+            self.nav.delete(*children)
+        self.nav_map = {'all': ({}, '全部视频'), 'favorites': ({'favorite': True}, '我喜欢的')}
+        self.nav.insert('', 'end', iid='all', text='  全部视频')
+        self.nav.insert('', 'end', iid='favorites', text=f'  ♥ 我喜欢的  ·  {self.store.counts()["favorites"]}')
+        self.nav.insert('', 'end', iid='sources', text='资料源', open=True)
+        for source in self.store.sources():
+            sid = source['id']
+            item = f'source:{sid}'
+            self.nav.insert('sources', 'end', iid=item, text=f'{source["name"]}  ·  {source["count"]}', open=item in opened)
+            self.nav_map[item] = ({'source_id': sid}, source['name'])
+            for folder in self.store.folders(sid):
+                key = f'folder:{sid}:{folder}'
+                parent_path = str(PurePosixPath(folder).parent)
+                parent_key = item if parent_path == '.' else f'folder:{sid}:{parent_path}'
+                self.nav.insert(parent_key, 'end', iid=key, text=PurePosixPath(folder).name, open=key in opened)
+                self.nav_map[key] = ({'source_id': sid, 'folder': folder}, PurePosixPath(folder).name)
+        self.nav.insert('', 'end', iid='collections', text='课程 / 专题', open=True)
+        for topic in self.store.collections():
+            item = f'collection:{topic["id"]}'
+            self.nav.insert('collections', 'end', iid=item, text=f'{topic["name"]}  ·  {topic["count"]}')
+            self.nav_map[item] = ({'collection_id': topic['id']}, topic['name'])
+        self.nav.insert('', 'end', iid='tags', text='标签', open=True)
+        for tag, count in self.store.tags():
+            item = 'tag:' + tag
+            self.nav.insert('tags', 'end', iid=item, text=f'# {tag}  ·  {count}')
+            self.nav_map[item] = ({'tag': tag}, f'# {tag}')
+        if self.current_nav not in self.nav_map:
+            self.current_nav, self.scope = 'all', {}
+        self.nav.selection_set(self.current_nav)
+        self.nav.focus(self.current_nav)
+        self.title_var.set(self.nav_map[self.current_nav][1])
+
+    def refresh_all(self):
+        self.flush_editor()
+        self.thumbnail_images.clear()
+        self.refresh_nav()
+        self.refresh_stats()
+        self.refresh_videos()
+
+    def refresh_videos(self):
+        self.flush_editor()
+        selection = self.video_tree.selection()
+        sid = self.scope.get('source_id')
+        hierarchical = sid is not None and not self.search_var.get().strip() and self.filter_state.get() not in STATES
+        rows = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), recursive=not hierarchical, **self.scope)
+        folders = self.store.child_folders(sid, self.scope.get('folder', '')) if hierarchical else []
+        self.folder_rows = {f'folder:{sid}:{folder["relative_path"]}': folder for folder in folders}
+        if self.sort_column and 'collection_id' not in self.scope:
+            key = {'source': 'source_name'}.get(self.sort_column, self.sort_column)
+            rows.sort(key=lambda row: str(row[key]).casefold(), reverse=self.sort_reverse)
+        self.rows = {str(row['id']): row for row in rows}
+        self.edit_id = None
+        children = self.video_tree.get_children()
+        if children:
+            self.video_tree.delete(*children)
+        for item, folder in self.folder_rows.items():
+            self.video_tree.insert('', 'end', iid=item, values=(f'▸  {folder["name"]}', f'文件夹 · {folder["video_count"]} 个视频', '—', self.store.source(sid)['name']), tags=('folder',))
+        for index, row in enumerate(rows):
+            self.video_tree.insert('', 'end', iid=str(row['id']), image=self.placeholder, values=self.row_values(row), tags=(('odd',) if index % 2 else ()) + (('missing',) if row['missing'] else ()))
+        selected = [item for item in selection if item in self.rows or item in self.folder_rows]
+        self.video_tree.selection_set(selected)
+        if selected:
+            self.video_tree.see(selected[0])
+        self.display_selection()
+        self.schedule_images()
+        self.list_count.set((f'{len(folders)} 个文件夹 · {len(rows):,} 个视频（当前层）' if hierarchical else f'{len(rows):,} 个视频  ·  Ctrl / Shift 多选') + ('  ·  专题内按学习顺序排列' if 'collection_id' in self.scope else ''))
+        self.up_button.configure(state='normal' if sid is not None and self.scope.get('folder') else 'disabled')
+        if sid is not None:
+            source = self.store.source(sid)
+            last = source['last_scan'].replace('T', ' ') if source['last_scan'] else '尚未扫描'
+            self.subtitle_var.set(f'上次存档：{last}  ·  ' + ('双击文件夹进入' if hierarchical else '筛选当前目录及全部子目录'))
+            self.location_var.set(source['name'] + (' / ' + self.scope['folder'].replace('/', ' / ') if self.scope.get('folder') else ' / 根目录'))
+        else:
+            self.subtitle_var.set('目录来自本机存档 · 播放时才检查文件是否可用')
+            self.location_var.set(self.title_var.get())
+        if not rows and not folders:
+            no_sources = not self.store.sources()
+            self.empty_title.configure(text='让学习资料，有迹可循' if no_sources else '这里还没有视频')
+            self.empty_hint.configure(text='添加一块硬盘或一个文件夹\n扫描一次，断开硬盘后仍能浏览和整理' if no_sources else '在视频详情中点击“♡ 喜欢”\n喜欢的视频会集中显示在这里' if self.scope.get('favorite') else '试试清空搜索或切换分类\n接入硬盘后，可手动更新目录')
+            if no_sources:
+                self.empty_button.pack()
+            else:
+                self.empty_button.pack_forget()
+            if hierarchical:
+                self.empty_title.configure(text='此文件夹暂无已收录内容')
+                self.empty_hint.configure(text='当前层没有子文件夹或视频\n可返回上一级，或接入硬盘后手动更新')
+            self.empty.place(relx=.5, rely=.48, anchor='center')
+        else:
+            self.empty.place_forget()
+
+    @staticmethod
+    def row_values(row):
+        return (('♥ ' if row['favorite'] else '') + ('△ ' if row['missing'] else '') + row['name'], ' · '.join(row['tags']) or '—', row['state'], row['source_name'])
+
+    def flush_editor(self):
+        if self.edit_id is None:
+            return
+        values = (self.tags_var.get(), self.notes.get('1.0', 'end-1c'), self.state_var.get())
+        if values != self.editor_snapshot:
+            self.store.edit_video(self.edit_id, split_tags(values[0]), values[1], values[2])
+            self.editor_snapshot = values
+            row = self.store.video(self.edit_id)
+            if self.video_tree.exists(str(self.edit_id)):
+                self.video_tree.item(str(self.edit_id), values=self.row_values(row))
+            self.refresh_stats()
+
+    def display_selection(self):
+        ids = self.selected_ids()
+        one = len(ids) == 1
+        self.show_detail_image(ids[0] if one else None)
+        self.edit_id = ids[0] if one else None
+        self.notes.configure(state='normal')
+        self.notes.delete('1.0', 'end')
+        if one:
+            video = self.store.video(ids[0])
+            self.favorite_button.configure(text='♥ 已喜欢 · 取消' if video['favorite'] else '♡ 喜欢')
+            self.detail_name.set(video['name'])
+            self.detail_info.set(f'{video["source_name"]}  ·  {size_text(video["size"])}\n' + ('上次扫描未找到 · 存档已保留' if video['missing'] else '已收录 · 播放时检查可用性'))
+            self.path_var.set(video['relative_path'])
+            self.tags_var.set('，'.join(video['tags']))
+            self.state_var.set(video['state'])
+            self.notes.insert('1.0', video['notes'])
+            self.editor_snapshot = (self.tags_var.get(), video['notes'], video['state'])
+        else:
+            self.favorite_button.configure(text='♡ 喜欢')
+            self.detail_name.set(f'已选择 {len(ids)} 个视频' if ids else '选择一个视频')
+            self.detail_info.set('可使用列表上方按钮批量打标签、设置状态或加入专题。' if ids else '在列表中选择视频，查看标签和笔记。')
+            self.path_var.set('')
+            self.tags_var.set('')
+            self.state_var.set('未学')
+            self.editor_snapshot = None
+        self.notes.edit_reset()
+        self.notes.configure(state='normal' if one else 'disabled')
+        for widget in (self.tags_entry, self.tag_picker_button, self.favorite_button, self.play_button, self.folder_button, self.save_button, self.relink_button):
+            widget.configure(state='normal' if one else 'disabled')
+        self.state_combo.configure(state='readonly' if one else 'disabled')
+        for button in self.selection_buttons:
+            button.configure(state='normal' if ids else 'disabled')
+        self.notes_button.configure(state='normal' if one else 'disabled')
+        selected = self.video_tree.selection()
+        if not ids and len(selected) == 1 and selected[0] in self.folder_rows:
+            folder = self.folder_rows[selected[0]]
+            self.detail_name.set(folder['name'])
+            self.detail_info.set(f'文件夹 · {folder["video_count"]} 个视频（含子目录）\n双击或按回车进入，离线也能浏览。')
+            self.path_var.set(folder['relative_path'])
+
+    def on_video_selection(self, _=None):
+        ids = self.selected_ids()
+        if len(ids) == 1 and ids[0] == self.edit_id:
+            return
+        try:
+            self.flush_editor()
+        except Exception as exc:
+            messagebox.showerror('修改未保存', str(exc), parent=self.root)
+            if self.edit_id is not None:
+                self.video_tree.selection_set(str(self.edit_id))
+            return
+        self.display_selection()
+
+    def on_nav(self, _=None):
+        items = self.nav.selection()
+        if not items or items[0] == self.current_nav or items[0] not in self.nav_map:
+            return
+        try:
+            self.flush_editor()
+        except Exception as exc:
+            messagebox.showerror('修改未保存', str(exc), parent=self.root)
+            self.nav.selection_set(self.current_nav)
+            return
+        self.current_nav = items[0]
+        self.scope, title = self.nav_map[items[0]]
+        self.title_var.set(title)
+        self.refresh_videos()
+
+    def navigate(self, item):
+        if self.nav.exists(item):
+            self.nav.selection_set(item)
+            self.nav.see(item)
+            self.on_nav()
+
+    def schedule_search(self, *_):
+        if self.search_job:
+            self.root.after_cancel(self.search_job)
+        self.search_job = self.root.after(240, self.run_search)
+
+    def run_search(self):
+        self.search_job = None
+        self.refresh_videos()
+
+    def focus_search(self, _=None):
+        self.search.focus_set()
+        self.search.selection_range(0, 'end')
+        return 'break'
+
+    def sort_by(self, column):
+        if 'collection_id' in self.scope:
+            self.notice('专题按学习顺序排列。选择一个视频，在“更多”中上移或下移。')
+            return
+        self.sort_reverse = not self.sort_reverse if self.sort_column == column else False
+        self.sort_column = column
+        self.refresh_videos()
+
+    def double_click(self, event):
+        if self.video_tree.identify_region(event.x, event.y) in ('cell', 'tree'):
+            item = self.video_tree.identify_row(event.y)
+            if item:
+                self.video_tree.selection_set(item)
+                self.activate_selection()
+
+    def activate_selection(self):
+        selected = self.video_tree.selection()
+        if len(selected) != 1:
+            return
+        if selected[0] in self.folder_rows:
+            self.navigate(selected[0])
+        else:
+            self.open_video()
+
+    def go_parent(self):
+        sid, folder = self.scope.get('source_id'), self.scope.get('folder')
+        if sid is None or not folder:
+            return
+        parent = str(PurePosixPath(folder).parent)
+        self.navigate(f'source:{sid}' if parent == '.' else f'folder:{sid}:{parent}')
+
+    def close(self):
+        try:
+            self.flush_editor()
+        except Exception as exc:
+            messagebox.showerror('修改未保存', f'{exc}\n请保存修改后再退出。', parent=self.root)
+            return
+        if self.scan_active:
+            self.cancel_scan()
+        self.store.close()
+        self.root.destroy()

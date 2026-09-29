@@ -1,0 +1,104 @@
+import hashlib
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import sqlite3
+import struct
+import zlib
+from unittest.mock import patch, Mock
+
+from xueji.scanner import scan
+from xueji.store import Store
+
+
+class ThumbnailTests(unittest.TestCase):
+    def test_cancel_running_decoder_reaps_owned_process(self):
+        from xueji.thumbnails import extract_frame, ThumbnailCancelled
+        process = Mock()
+        process.poll.return_value = None
+        with tempfile.TemporaryDirectory() as temp:
+            clip = Path(temp) / 'video.mp4'
+            clip.write_bytes(b'fixture')
+            with patch('xueji.thumbnails.subprocess.Popen', return_value=process), \
+                    patch('xueji.thumbnails.find_ffmpeg', return_value=Path('ffmpeg.exe')):
+                with self.assertRaises(ThumbnailCancelled):
+                    extract_frame(clip, cancelled=Mock(side_effect=[False, False, True]))
+            process.kill.assert_called_once()
+            process.communicate.assert_called_once()
+
+    def test_v3_database_and_backup_upgrade(self):
+        from xueji.scanner import ScanEntry
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            path = base / 'legacy.sqlite3'
+            store = Store(path)
+            sid = store.add_source('Old', str(base / 'source'))
+            store.apply_scan(sid, [ScanEntry('course/lesson.mp4', 10, 1)])
+            vid = store.videos()[0]['id']
+            store.set_favorite([vid], True)
+            store.close()
+            with sqlite3.connect(path) as db:
+                db.execute('DROP TABLE thumbnails')
+                db.execute('PRAGMA user_version=3')
+            db.close()
+            backup = base / 'legacy.xueji'
+            backup.write_bytes(path.read_bytes())
+            store = Store(path)
+            try:
+                self.assertIsNone(store.thumbnail(vid))
+                store.restore(backup)
+                self.assertTrue(store.video(vid)['favorite'])
+                self.assertEqual(store.folders(sid), ['course'])
+                self.assertEqual(len(store.thumbnail_jobs(sid)), 1)
+            finally:
+                store.close()
+
+    def test_thumbnail_module_exists(self):
+        self.assertIsNotNone(importlib.util.find_spec('xueji.thumbnails'))
+
+    def test_extract_real_frame_preserves_original_and_caches_offline(self):
+        from xueji.thumbnails import extract_frame, find_ffmpeg, validate_png, ThumbnailCancelled
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            source = base / 'videos'
+            source.mkdir()
+            video = source / 'short.mp4'
+            subprocess.run([str(find_ffmpeg()), '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
+                            'testsrc=size=320x180:rate=10', '-t', '1', '-c:v', 'mpeg4', str(video)],
+                           check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            original = (hashlib.sha256(video.read_bytes()).hexdigest(), video.stat().st_mtime_ns)
+            png = extract_frame(video)
+            validate_png(png)
+            self.assertEqual(original, (hashlib.sha256(video.read_bytes()).hexdigest(), video.stat().st_mtime_ns))
+            with self.assertRaises(ThumbnailCancelled):
+                extract_frame(video, cancelled=lambda: True)
+            store = Store(base / 'library.sqlite3')
+            try:
+                sid = store.add_source('Video', str(source))
+                store.apply_scan(sid, scan(source))
+                job = store.thumbnail_jobs(sid)[0]
+                store.set_thumbnail(job, png)
+                self.assertEqual(store.thumbnail_jobs(sid), [])
+                archive = base / 'images.xueji'
+                store.backup(archive)
+                source.rename(base / 'offline')
+                self.assertEqual(store.thumbnail(job['id']), png)
+                store.restore(archive)
+                self.assertEqual(store.thumbnail(job['id']), png)
+                store.relink_video(job['id'], 'renamed.mp4')
+                self.assertIsNone(store.thumbnail(job['id']))
+                self.assertEqual(len(store.thumbnail_jobs(sid)), 1)
+            finally:
+                store.close()
+
+    def test_invalid_thumbnail_bytes_rejected(self):
+        from xueji.thumbnails import validate_png
+        with self.assertRaises(ValueError):
+            validate_png(b'invalid')
+        def chunk(kind, payload):
+            return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
+        header = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 256, 144, 8, 2, 0, 0, 0))
+        with self.assertRaises(ValueError):
+            validate_png(header + chunk(b'IEND', b''))

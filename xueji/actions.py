@@ -1,0 +1,392 @@
+"""User-initiated actions; only scanning/opening touches source disks."""
+from functools import wraps
+import os
+import gc
+from pathlib import Path
+import queue
+import re
+import sqlite3
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+from .dialogs import SourceDialog, TextDialog, ChoiceDialog, TagDialog, NotesDialog
+from .paths import resolve_video, normalize_relative
+from .scanner import scan, ScanCancelled, VIDEO_EXTENSIONS
+from .store import STATES
+
+
+def split_tags(value):
+    return [part.strip() for part in re.split(r'[,，;；\n]+', value) if part.strip()]
+
+
+def guarded(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            messagebox.showerror('操作未完成', str(exc), parent=self.root)
+            return None
+    return run
+
+
+class Actions:
+    def selected_ids(self):
+        return [int(item) for item in self.video_tree.selection() if item in self.rows]
+
+    def choose_source(self):
+        sid = self.scope.get('source_id')
+        if sid is not None:
+            return sid
+        ids = self.selected_ids()
+        if ids:
+            return self.store.video(ids[0])['source_id']
+        sources = self.store.sources()
+        if not sources:
+            messagebox.showinfo('还没有资料源', '先添加一个资料源，再手动更新目录。', parent=self.root)
+            return None
+        if len(sources) == 1:
+            return sources[0]['id']
+        return ChoiceDialog(self.root, '选择资料源', '选择要操作的资料源', [(s['id'], s['name']) for s in sources]).result
+
+    @guarded
+    def add_source(self):
+        self.flush_editor()
+        result = SourceDialog(self.root).result
+        if result:
+            name, root, start_scan = result
+            sid = self.store.add_source(name, root)
+            self.refresh_all()
+            self.navigate(f'source:{sid}')
+            self.notice('资料源已保存。目录只会在手动扫描时更新。')
+            if start_scan:
+                self.scan_source(sid)
+
+    @guarded
+    def edit_source(self):
+        self.flush_editor()
+        sid = self.choose_source()
+        if sid is None:
+            return
+        result = SourceDialog(self.root, self.store.source(sid)).result
+        if result:
+            self.store.update_source(sid, result[0], result[1])
+            self.refresh_all()
+            self.notice('资料源已修改，标签、专题和相对路径保持不变。')
+
+    @guarded
+    def remove_source(self):
+        self.flush_editor()
+        sid = self.choose_source()
+        if sid is None:
+            return
+        source = self.store.source(sid)
+        if messagebox.askyesno('移除资料源存档', f'移除“{source["name"]}”的目录、标签、备注及专题引用？\n\n原硬盘里的文件不会被删除。建议先导出备份。', parent=self.root):
+            self.edit_id = None
+            self.store.delete_source(sid)
+            self.scope = {}
+            self.current_nav = 'all'
+            self.refresh_all()
+
+    @guarded
+    def scan_source(self, sid=None):
+        self.flush_editor()
+        if self.scan_active:
+            return
+        sid = sid if sid is not None else self.choose_source()
+        if sid is None:
+            return
+        source = self.store.source(sid)
+        self.scan_active = True
+        cancelled = threading.Event()
+        self.cancel_scan = cancelled.set
+        events = queue.Queue()
+        window = tk.Toplevel(self.root)
+        window.title('手动更新目录')
+        window.transient(self.root)
+        window.resizable(False, False)
+        box = ttk.Frame(window, padding=26)
+        box.pack(fill='both', expand=True)
+        ttk.Label(box, text=f'正在扫描 · {source["name"]}', style='Heading.TLabel').pack(anchor='w')
+        ttk.Label(box, text=source['root'], wraplength=470, style='Muted.TLabel').pack(anchor='w', pady=(8, 14))
+        progress_text = tk.StringVar(value='正在查找视频，原存档暂不修改…')
+        ttk.Label(box, textvariable=progress_text).pack(anchor='w', pady=(0, 12))
+        bar = ttk.Progressbar(box, mode='indeterminate', length=470)
+        bar.pack(fill='x')
+        bar.start()
+
+        def cancel():
+            cancelled.set()
+            progress_text.set('正在取消，原存档将保持不变…')
+
+        ttk.Button(box, text='取消扫描', command=cancel).pack(anchor='e', pady=(18, 0))
+        window.protocol('WM_DELETE_WINDOW', cancel)
+        window.update_idletasks()
+        window.geometry(f'+{self.root.winfo_rootx()+200}+{self.root.winfo_rooty()+160}')
+        window.grab_set()
+
+        def worker():
+            try:
+                entries = scan(source['root'], cancelled.is_set, lambda count: events.put(('progress', count)))
+                events.put(('done', entries))
+            except Exception as exc:
+                events.put(('error', exc))
+
+        def poll():
+            try:
+                while True:
+                    kind, value = events.get_nowait()
+                    if kind == 'progress':
+                        progress_text.set(f'已找到 {value:,} 个视频…')
+                        continue
+                    bar.stop()
+                    window.grab_release()
+                    window.destroy()
+                    self.scan_active = False
+                    if cancelled.is_set() or isinstance(value, ScanCancelled):
+                        self.notice('扫描已取消，原存档保持不变。')
+                    elif kind == 'error':
+                        messagebox.showwarning('目录未更新', f'{value}\n\n原存档保持不变。请确认硬盘已连接且目录可访问。', parent=self.root)
+                    else:
+                        try:
+                            result = self.store.apply_scan(sid, value)
+                            self.refresh_all()
+                            self.notice(f'存档已更新：发现 {result["found"]:,} 个视频，新增 {result["new"]:,} 个，上次扫描未找到 {result["missing"]:,} 个。')
+                            self.generate_thumbnails(sid=sid, announce=False)
+                        except (ValueError, sqlite3.Error) as exc:
+                            messagebox.showerror('保存失败', f'{exc}\n原存档保持不变。', parent=self.root)
+                    return
+            except queue.Empty:
+                self.root.after(100, poll)
+
+        gc.collect()
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(100, poll)
+
+    @guarded
+    def save_details(self):
+        self.flush_editor()
+        self.refresh_nav()
+        self.refresh_stats()
+        self.notice('修改已保存到本机。无需连接资料硬盘。')
+
+    @guarded
+    def edit_notes(self):
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        self.flush_editor()
+        video = self.store.video(ids[0])
+        result = NotesDialog(self.root, video['name'], initial=video['notes']).result
+        if result is not None:
+            self.flush_editor()
+            self.store.set_notes(video['id'], result)
+            self.refresh_videos()
+            self.notice('备注已独立保存到本机，标签保持不变。')
+
+    @guarded
+    def batch_tags(self):
+        ids = self.selected_ids()
+        if not ids:
+            return
+        self.flush_editor()
+        result = TagDialog(self.root, [tag for tag, _ in self.store.tags()], batch=True).result
+        if result:
+            self.store.add_tags(ids, result)
+            self.refresh_all()
+            self.notice(f'已为 {len(ids)} 个视频添加标签。')
+
+    @guarded
+    def choose_tags(self):
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        self.flush_editor()
+        video = self.store.video(ids[0])
+        result = TagDialog(self.root, [tag for tag, _ in self.store.tags()], initial=video['tags']).result
+        if result is not None:
+            self.tags_var.set('，'.join(result))
+            self.refresh_all()
+            self.notice('标签已保存。')
+
+    @guarded
+    def toggle_favorite(self):
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        self.flush_editor()
+        favorite = not self.store.video(ids[0])['favorite']
+        self.store.set_favorite(ids, favorite)
+        self.refresh_all()
+        self.notice('已加入“我喜欢的”。' if favorite else '已取消喜欢。')
+
+    @guarded
+    def batch_favorite(self, favorite):
+        ids = self.selected_ids()
+        if ids:
+            self.flush_editor()
+            self.store.set_favorite(ids, favorite)
+            self.refresh_all()
+            self.notice(f'已为 {len(ids)} 个视频' + ('标记喜欢。' if favorite else '取消喜欢。'))
+
+    @guarded
+    def batch_state(self):
+        ids = self.selected_ids()
+        if not ids:
+            return
+        self.flush_editor()
+        state = ChoiceDialog(self.root, '设置学习状态', f'修改选中的 {len(ids)} 个视频', [(s, s) for s in STATES]).result
+        if state:
+            self.store.set_state(ids, state)
+            self.refresh_all()
+
+    @guarded
+    def new_collection(self):
+        self.flush_editor()
+        name = TextDialog(self.root, '新建专题', '创建课程或学习路线，可加入不同硬盘的视频。').result
+        if name:
+            tid = self.store.add_collection(name)
+            self.refresh_all()
+            self.navigate(f'collection:{tid}')
+            self.notice('专题已创建。选择视频后，点击“加入专题”。')
+
+    def choose_collection(self):
+        tid = self.scope.get('collection_id')
+        if tid is not None:
+            return tid
+        topics = self.store.collections()
+        if not topics:
+            return None
+        return ChoiceDialog(self.root, '选择专题', '选择要操作的专题', [(t['id'], t['name']) for t in topics]).result
+
+    @guarded
+    def rename_collection(self):
+        tid = self.choose_collection()
+        if tid is None:
+            return
+        topic = next(t for t in self.store.collections() if t['id'] == tid)
+        name = TextDialog(self.root, '重命名专题', '专题名称', topic['name']).result
+        if name:
+            self.store.rename_collection(tid, name)
+            self.refresh_all()
+
+    @guarded
+    def delete_collection(self):
+        tid = self.choose_collection()
+        if tid is not None and messagebox.askyesno('删除专题', '删除该专题及其引用？视频存档、标签和原文件都会保留。', parent=self.root):
+            self.store.delete_collection(tid)
+            self.scope = {}
+            self.current_nav = 'all'
+            self.refresh_all()
+
+    @guarded
+    def add_to_collection(self):
+        ids = self.selected_ids()
+        if not ids:
+            return
+        self.flush_editor()
+        topics = self.store.collections()
+        if not topics:
+            name = TextDialog(self.root, '新建专题', '先为这组视频创建一个专题').result
+            if not name:
+                return
+            tid = self.store.add_collection(name)
+        else:
+            tid = ChoiceDialog(self.root, '加入专题', f'将 {len(ids)} 个视频加入专题，原文件保持不变。', [(t['id'], t['name']) for t in topics]).result
+        if tid is not None:
+            self.store.add_to_collection(tid, ids)
+            self.refresh_all()
+            self.notice(f'已将 {len(ids)} 个视频加入专题。')
+
+    @guarded
+    def remove_from_collection(self):
+        tid = self.scope.get('collection_id')
+        ids = self.selected_ids()
+        if tid is not None and ids:
+            self.flush_editor()
+            self.store.remove_from_collection(tid, ids)
+            self.refresh_all()
+
+    @guarded
+    def move_topic_video(self, direction):
+        ids = self.selected_ids()
+        tid = self.scope.get('collection_id')
+        if tid is not None and len(ids) == 1:
+            self.flush_editor()
+            self.store.move_in_collection(tid, ids[0], direction)
+            self.refresh_videos()
+
+    @guarded
+    def open_video(self, folder=False):
+        self.flush_editor()
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        video = self.store.video(ids[0])
+        target = resolve_video(video['root'], video['relative_path'])
+        if not target.is_file():
+            messagebox.showinfo('视频暂不可用', f'请接入“{video["source_name"]}”对应的硬盘。\n\n{target}\n\n若盘符改变，请编辑资料源根目录；若文件已移动，请使用“重新定位”。本机存档不受影响。', parent=self.root)
+            return
+        if folder:
+            subprocess.Popen(['explorer.exe', '/select,', str(target)])
+        elif target.suffix.lower() in VIDEO_EXTENSIONS:
+            os.startfile(str(target))
+        else:
+            raise ValueError('只能打开支持的视频格式。')
+
+    @guarded
+    def relink_video(self):
+        self.flush_editor()
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        video = self.store.video(ids[0])
+        selected = filedialog.askopenfilename(parent=self.root, title='重新定位视频（必须位于此资料源根目录内）', filetypes=[('视频文件', ' '.join('*'+ext for ext in sorted(VIDEO_EXTENSIONS))), ('所有文件', '*.*')])
+        if not selected:
+            return
+        target = Path(selected).resolve()
+        base = Path(video['root']).resolve()
+        if not target.is_relative_to(base):
+            raise ValueError('该文件不在当前资料源根目录内。若盘符已改变，请先编辑资料源。')
+        if target.suffix.lower() not in VIDEO_EXTENSIONS:
+            raise ValueError('请选择支持的视频文件。')
+        relative = normalize_relative(target.relative_to(base).as_posix())
+        self.store.relink_video(ids[0], relative)
+        self.refresh_all()
+
+    @guarded
+    def remove_videos(self):
+        ids = self.selected_ids()
+        if ids and messagebox.askyesno('移除视频存档', f'移除 {len(ids)} 条存档及其标签、备注和专题引用？\n原视频不会删除。下次扫描时可能重新收录。', parent=self.root):
+            self.edit_id = None
+            self.store.delete_videos(ids)
+            self.refresh_all()
+
+    @guarded
+    def export_backup(self):
+        self.flush_editor()
+        from datetime import datetime
+        path = filedialog.asksaveasfilename(parent=self.root, title='导出备份（请选择资料源以外的新文件）', defaultextension='.xueji', initialfile=f'学迹备份-{datetime.now():%Y%m%d-%H%M%S}.xueji', filetypes=[('学迹存档', '*.xueji')])
+        if path:
+            self.store.backup(path)
+            self.notice(f'备份已导出：{path}')
+            messagebox.showinfo('备份完成', f'目录、标签、备注、学习状态和专题已保存。\n备份不包含视频文件。\n\n{path}', parent=self.root)
+
+    @guarded
+    def restore_backup(self):
+        self.flush_editor()
+        path = filedialog.askopenfilename(parent=self.root, title='恢复资料库备份', filetypes=[('学迹存档', '*.xueji'), ('SQLite 数据库', '*.sqlite3')])
+        if not path:
+            return
+        if messagebox.askyesno('恢复备份', '恢复会替换当前本机资料库。\n\n恢复前会自动保存当前资料库副本。原视频文件不会受到影响。\n\n是否继续？', parent=self.root):
+            before = self.store.restore(path)
+            self.edit_id = None
+            self.scope = {}
+            self.current_nav = 'all'
+            self.refresh_all()
+            messagebox.showinfo('恢复完成', f'资料库已恢复。\n\n恢复前副本保存在：\n{before}', parent=self.root)
+
+    def about(self):
+        messagebox.showinfo('关于学迹', f'学迹 1.5 · 本地学习资料库\n\n启动和浏览只读取本机存档，不扫描资料硬盘。\n手动更新才会访问资料目录；双击视频调用默认播放器。\nCtrl / Shift 可多选；Ctrl+F 搜索；Ctrl+S 保存。\n标签支持选择或手动新增；喜欢的视频可在左侧集中查看。\n\n数据位置：\n{self.store.path}\n\n请定期通过“备份”菜单导出资料库。', parent=self.root)
