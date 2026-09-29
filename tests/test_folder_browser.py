@@ -10,6 +10,41 @@ from xueji.app import Application
 
 
 class FolderBrowserTests(unittest.TestCase):
+    def test_favorites_lead_current_folder_and_preserve_topic_order(self):
+        self.store.delete_source(self.sid)
+        self.sid = self.store.add_source('排序测试', str(self.source))
+        self.store.apply_scan(self.sid, ScanResult([
+            ScanEntry('课程A/a.mp4', 1, 0), ScanEntry('课程A/z.mp4', 1, 0),
+            ScanEntry('课程A/m.mp4', 1, 0)], ['课程A', '课程A/子目录']))
+        ids = {v['name']: str(v['id']) for v in self.store.videos(source_id=self.sid)}
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = Application(root, self.store)
+            app.navigate(f'folder:{self.sid}:课程A')
+            app.video_tree.selection_set(ids['z.mp4'])
+            app.on_video_selection()
+            app.favorite_button.invoke()
+            folder = f'folder:{self.sid}:课程A/子目录'
+            self.assertEqual(app.video_tree.get_children(), (folder, ids['z.mp4'], ids['a.mp4'], ids['m.mp4']))
+            self.assertEqual(app.selected_ids(), [int(ids['z.mp4'])])
+            app.sort_by('name')
+            app.sort_by('name')
+            self.assertEqual(app.video_tree.get_children(), (folder, ids['z.mp4'], ids['m.mp4'], ids['a.mp4']))
+            app.sort_by('name')
+            app.favorite_button.invoke()
+            self.assertEqual(app.video_tree.get_children(), (folder, ids['a.mp4'], ids['m.mp4'], ids['z.mp4']))
+            app.video_tree.selection_set([ids['z.mp4'], ids['m.mp4']])
+            app.batch_favorite(True)
+            self.assertEqual(app.video_tree.get_children(), (folder, ids['m.mp4'], ids['z.mp4'], ids['a.mp4']))
+            topic = self.store.add_collection('顺序')
+            self.store.add_to_collection(topic, [int(ids[n]) for n in ('a.mp4', 'z.mp4', 'm.mp4')])
+            app.refresh_all()
+            app.navigate(f'collection:{topic}')
+            self.assertEqual(app.video_tree.get_children(), (ids['a.mp4'], ids['z.mp4'], ids['m.mp4']))
+        finally:
+            root.destroy()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.base = Path(self.temp.name)
@@ -45,13 +80,15 @@ class FolderBrowserTests(unittest.TestCase):
     def test_v2_upgrade_and_restore_infers_folders_from_video_paths(self):
         self.store.db.execute('DROP TABLE IF EXISTS directories')
         self.store.db.execute('DROP TABLE IF EXISTS thumbnails')
+        self.store.db.execute('DROP TABLE IF EXISTS playback')
+        self.store.db.execute('DROP TABLE IF EXISTS video_configs')
         self.store.db.execute('PRAGMA user_version=2')
         self.store.db.commit()
         legacy = self.base / 'v2.xueji'
         self.store.backup(legacy)
         self.store.close()
         self.store = Store(self.base / 'library.sqlite3')
-        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 4)
+        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 6)
         self.assertIn('课程A/章节1', self.store.folders(self.sid))
         self.store.restore(legacy)
         self.assertIn('课程B', self.store.folders(self.sid))

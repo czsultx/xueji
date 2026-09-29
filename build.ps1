@@ -1,4 +1,4 @@
-param([string]$AppName = 'XueJi-1.5')
+param([string]$AppName = 'XueJi-1.10')
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $env:PYTHONPATH = Join-Path $PSScriptRoot '.build\packages'
@@ -14,7 +14,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
 $ffmpeg = Get-ChildItem '.build\media-packages\imageio_ffmpeg\binaries\ffmpeg*.exe' | Select-Object -First 1
 if (-not $ffmpeg) { throw 'Install imageio-ffmpeg into .build/media-packages first' }
 Copy-Item -LiteralPath $ffmpeg.FullName -Destination '.build\ffmpeg.exe' -Force
-python -m PyInstaller --clean --noconfirm --onefile --windowed --name $AppName --icon assets\app.ico --add-binary '.build\ffmpeg.exe;bin' --add-data 'assets\app.ico;assets' main.py
+if (-not (Test-Path '.build\libmpv\libmpv-2.dll')) { throw 'Install libmpv into .build/libmpv first; see README' }
+python -m PyInstaller --clean --noconfirm --onefile --windowed --name $AppName --icon assets\app.ico --add-binary '.build\ffmpeg.exe;bin' --add-binary '.build\libmpv\libmpv-2.dll;bin' --add-data 'assets\app.ico;assets' --add-data 'third_party;third_party' main.py
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 Copy-Item 'third_party\*.txt' -Destination dist -Force
 Write-Output "Built: dist\$AppName.exe"

@@ -99,6 +99,10 @@ def main():
             app.navigate(f'source:{sid}')
             app.video_tree.selection_set(f'folder:{sid}:Python')
             app.on_video_selection()
+        if '--favorites' in sys.argv:
+            store.set_favorite([store.videos(source_id=sid2)[0]['id']], True)
+            app.refresh_all()
+            app.navigate('favorites')
         app.notice('本机存档已就绪 · 示例界面，未扫描任何实际硬盘')
         root.update()
         root.after(500, root.quit)

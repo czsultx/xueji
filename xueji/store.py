@@ -7,6 +7,7 @@ import sqlite3
 
 from .paths import normalize_relative, normalize_root
 from .thumbnails import validate_png
+from .video_config import VideoConfigs, validate_config
 
 STATES = ('未学', '在学', '已学')
 SCHEMA = """
@@ -41,11 +42,18 @@ CREATE TABLE IF NOT EXISTS thumbnails (
  image BLOB NOT NULL, size INTEGER NOT NULL, modified REAL NOT NULL,
  relative_path TEXT NOT NULL COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_video_source ON videos(source_id);
+CREATE TABLE IF NOT EXISTS playback (
+ video_id INTEGER PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+ position REAL NOT NULL, duration REAL NOT NULL,
+ size INTEGER NOT NULL, modified REAL NOT NULL, relative_path TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_tag ON tags(tag);
-PRAGMA user_version=4;
+CREATE TABLE IF NOT EXISTS video_configs (
+ video_id INTEGER PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+ config_id TEXT NOT NULL UNIQUE, document TEXT NOT NULL);
+PRAGMA user_version=6;
 """
-TABLES = ('sources', 'videos', 'tags', 'collections', 'collection_items', 'favorites', 'directories', 'thumbnails')
-VERSION_TABLES = {1: TABLES[:5], 2: TABLES[:6], 3: TABLES[:7], 4: TABLES}
+TABLES = ('sources', 'videos', 'tags', 'collections', 'collection_items', 'favorites', 'directories', 'thumbnails', 'playback', 'video_configs')
+VERSION_TABLES = {1: TABLES[:5], 2: TABLES[:6], 3: TABLES[:7], 4: TABLES[:8], 5: TABLES[:9], 6: TABLES}
 
 
 def clean_tags(tags):
@@ -66,7 +74,7 @@ def required_name(name):
     return name
 
 
-class Store:
+class Store(VideoConfigs):
     def __init__(self, path):
         self.path = Path(path).absolute()
         if self.path.suffix.lower() not in ('.sqlite3', '.xueji'):
@@ -81,7 +89,7 @@ class Store:
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA busy_timeout=5000')
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (0, 1, 2, 3, 4):
+        if version not in (0, 1, 2, 3, 4, 5, 6):
             self.db.close()
             raise ValueError('数据库版本不受支持，请使用创建该存档的软件版本。')
         self.db.executescript(SCHEMA)
@@ -196,6 +204,25 @@ class Store:
             self.db.execute('UPDATE videos SET notes=?,state=? WHERE id=?', (notes, state, video_id))
             self.db.execute('DELETE FROM tags WHERE video_id=?', (video_id,))
             self.db.executemany('INSERT INTO tags(video_id,tag) VALUES (?,?)', [(video_id, t) for t in tags])
+
+    def playback(self, video_id):
+        row = self.db.execute('''SELECT p.* FROM playback p JOIN videos v ON v.id=p.video_id
+            WHERE p.video_id=? AND p.size=v.size AND p.modified=v.modified
+            AND p.relative_path=v.relative_path COLLATE NOCASE''', (video_id,)).fetchone()
+        return dict(row) if row else None
+
+    def save_playback(self, video, position, duration):
+        if not all(math.isfinite(v) and v >= 0 for v in (position,duration)):
+            raise ValueError('播放进度无效。')
+        current = self.db.execute('SELECT size,modified,relative_path FROM videos WHERE id=?', (video['id'],)).fetchone()
+        if not current or (current[0],current[1],current[2].casefold()) != (video['size'],video['modified'],video['relative_path'].casefold()):
+            return False
+        with self.db:
+            self.db.execute('''INSERT INTO playback VALUES(?,?,?,?,?,?) ON CONFLICT(video_id) DO UPDATE SET
+                position=excluded.position,duration=excluded.duration,size=excluded.size,
+                modified=excluded.modified,relative_path=excluded.relative_path''',
+                (video['id'],min(position,duration) if duration else position,duration,video['size'],video['modified'],video['relative_path']))
+        return True
 
     def set_notes(self, video_id, notes):
         with self.db:
@@ -450,3 +477,9 @@ class Store:
                     normalize_relative(record['relative_path'])
                     if record['size'] < 0:
                         raise ValueError('备份中的缩略图指纹无效。')
+                elif table == 'playback':
+                    normalize_relative(record['relative_path'])
+                    if record['position'] < 0 or record['duration'] < 0 or record['size'] < 0:
+                        raise ValueError('备份中的播放记录无效。')
+                elif table == 'video_configs':
+                    validate_config(record['config_id'],record['document'])

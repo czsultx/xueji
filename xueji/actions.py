@@ -85,6 +85,7 @@ class Actions:
         source = self.store.source(sid)
         if messagebox.askyesno('移除资料源存档', f'移除“{source["name"]}”的目录、标签、备注及专题引用？\n\n原硬盘里的文件不会被删除。建议先导出备份。', parent=self.root):
             self.edit_id = None
+            self.close_player()
             self.store.delete_source(sid)
             self.scope = {}
             self.current_nav = 'all'
@@ -319,7 +320,7 @@ class Actions:
             self.refresh_videos()
 
     @guarded
-    def open_video(self, folder=False):
+    def open_video(self, folder=False, external=False):
         self.flush_editor()
         ids = self.selected_ids()
         if len(ids) != 1:
@@ -332,7 +333,18 @@ class Actions:
         if folder:
             subprocess.Popen(['explorer.exe', '/select,', str(target)])
         elif target.suffix.lower() in VIDEO_EXTENSIONS:
-            os.startfile(str(target))
+            if external:
+                os.startfile(str(target))
+            else:
+                from .player import Player
+                try:
+                    if self.player and self.player.winfo_exists():
+                        self.player.load(video['id'])
+                        self.player.lift()
+                    else:
+                        self.player = Player(self, video['id'])
+                except RuntimeError as exc:
+                    messagebox.showerror('播放器未能启动', f'{exc}\n可从“更多”使用系统默认播放器。', parent=self.root)
         else:
             raise ValueError('只能打开支持的视频格式。')
 
@@ -353,6 +365,7 @@ class Actions:
         if target.suffix.lower() not in VIDEO_EXTENSIONS:
             raise ValueError('请选择支持的视频文件。')
         relative = normalize_relative(target.relative_to(base).as_posix())
+        self.close_player()
         self.store.relink_video(ids[0], relative)
         self.refresh_all()
 
@@ -361,6 +374,7 @@ class Actions:
         ids = self.selected_ids()
         if ids and messagebox.askyesno('移除视频存档', f'移除 {len(ids)} 条存档及其标签、备注和专题引用？\n原视频不会删除。下次扫描时可能重新收录。', parent=self.root):
             self.edit_id = None
+            self.close_player()
             self.store.delete_videos(ids)
             self.refresh_all()
 
@@ -381,6 +395,7 @@ class Actions:
         if not path:
             return
         if messagebox.askyesno('恢复备份', '恢复会替换当前本机资料库。\n\n恢复前会自动保存当前资料库副本。原视频文件不会受到影响。\n\n是否继续？', parent=self.root):
+            self.close_player()
             before = self.store.restore(path)
             self.edit_id = None
             self.scope = {}
@@ -388,5 +403,9 @@ class Actions:
             self.refresh_all()
             messagebox.showinfo('恢复完成', f'资料库已恢复。\n\n恢复前副本保存在：\n{before}', parent=self.root)
 
+    def close_player(self):
+        if self.player:
+            self.player.close()
+
     def about(self):
-        messagebox.showinfo('关于学迹', f'学迹 1.5 · 本地学习资料库\n\n启动和浏览只读取本机存档，不扫描资料硬盘。\n手动更新才会访问资料目录；双击视频调用默认播放器。\nCtrl / Shift 可多选；Ctrl+F 搜索；Ctrl+S 保存。\n标签支持选择或手动新增；喜欢的视频可在左侧集中查看。\n\n数据位置：\n{self.store.path}\n\n请定期通过“备份”菜单导出资料库。', parent=self.root)
+        messagebox.showinfo('关于学迹', f'学迹 1.10 · 本地学习资料库\n\n启动和浏览只读取本机存档，不扫描资料硬盘。\n手动更新才会访问资料目录；双击视频打开内置播放器，支持倍速与续播。\nCtrl / Shift 可多选；Ctrl+F 搜索；Ctrl+S 保存。\n标签支持选择或手动新增；喜欢的视频可在左侧集中查看。\n\n数据位置：\n{self.store.path}\n\n请定期通过“备份”菜单导出资料库。', parent=self.root)

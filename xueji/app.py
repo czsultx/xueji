@@ -6,11 +6,13 @@ from pathlib import PurePosixPath
 from .actions import Actions, split_tags
 from .store import STATES
 from .thumbnail_ui import ThumbnailUI
+from .gallery import Gallery
+from .favorites import favorite_nodes
 
-BG = '#F4F6F8'
-INK = '#20343E'
-MUTED = '#6A7F89'
-TEAL = '#147D70'
+BG = '#F5F7FB'
+INK = '#25324A'
+MUTED = '#8B95A8'
+TEAL = '#6578D9'
 
 
 def size_text(size):
@@ -32,6 +34,7 @@ class Application(Actions, ThumbnailUI):
         self.cancel_scan = lambda: None
         self.search_job = None
         self.rows = {}
+        self.player = None
         self.folder_rows = {}
         self.sort_column = None
         self.sort_reverse = False
@@ -71,20 +74,24 @@ class Application(Actions, ThumbnailUI):
         style.configure('Heading.TLabel', font=('Microsoft YaHei UI', 13, 'bold'))
         style.configure('Card.TLabel', background='white')
         style.configure('CardMuted.TLabel', background='white', foreground=MUTED, font=('Microsoft YaHei UI', 9))
-        style.configure('TButton', background='white', bordercolor='#DDE5E9', borderwidth=1, padding=(12, 7), focuscolor=TEAL)
-        style.map('TButton', background=[('active', '#E5F2EE')], foreground=[('disabled', '#A8B5BA')])
+        style.configure('TButton', background='white', bordercolor='#DDE5E9', borderwidth=0, relief='flat', padding=(12, 9), focuscolor=TEAL)
+        style.map('TButton', background=[('active', '#EBEEFD')], foreground=[('disabled', '#A8B5BA')])
         style.configure('Primary.TButton', background=TEAL, foreground='white', bordercolor=TEAL)
-        style.map('Primary.TButton', background=[('active', '#0C665B'), ('disabled', '#B5C9C4')], foreground=[('disabled', '#F1F6F4')])
+        style.map('Primary.TButton', background=[('active', '#5367C4'), ('disabled', '#B5C9C4')], foreground=[('disabled', '#F1F6F4')])
         style.configure('TEntry', padding=8, fieldbackground='white', bordercolor='#DAE3E8')
         style.configure('TCombobox', padding=7, fieldbackground='white', bordercolor='#DAE3E8')
         style.map('TCombobox', fieldbackground=[('readonly', 'white')], selectbackground=[('readonly', 'white')], selectforeground=[('readonly', INK)])
         style.configure('Treeview', rowheight=44, background='white', fieldbackground='white', borderwidth=0, font=('Microsoft YaHei UI', 10))
-        style.map('Treeview', background=[('selected', '#DCEFE9')], foreground=[('selected', '#125D53')])
+        style.map('Treeview', background=[('selected', '#EBEEFD')], foreground=[('selected', '#5367C4')])
         style.configure('Treeview.Heading', background='#EDF2F4', foreground=MUTED, padding=(8, 10), font=('Microsoft YaHei UI', 9))
         style.map('Treeview.Heading', background=[('active', '#E3EBEF')])
         style.configure('Video.Treeview', rowheight=64)
-        style.configure('Nav.Treeview', rowheight=34, background='#EAF0F3', fieldbackground='#EAF0F3', font=('Microsoft YaHei UI', 10))
-        style.map('Nav.Treeview', background=[('selected', '#CFE4DE')], foreground=[('selected', '#0A665A')])
+        style.configure('Nav.Treeview', rowheight=42, background='#F5F7FB', fieldbackground='#F5F7FB', font=('Microsoft YaHei UI', 10))
+        style.map('Nav.Treeview', background=[('selected', '#E7EBFB')], foreground=[('selected', '#5367C4')])
+        style.layout('Nav.Treeview', [('Treeview.treearea', {'sticky': 'nswe'})])
+        style.configure('Vertical.TScrollbar', background='#DCE1ED', troughcolor=BG, borderwidth=0, arrowsize=10)
+        style.layout('Vertical.TScrollbar', [('Vertical.Scrollbar.trough', {'sticky':'ns', 'children':[
+            ('Vertical.Scrollbar.thumb', {'expand':'1', 'sticky':'nswe'})]})])
         style.configure('TCheckbutton', background=BG)
         style.configure('Horizontal.TProgressbar', background=TEAL)
         self.style = style
@@ -108,35 +115,24 @@ class Application(Actions, ThumbnailUI):
         backups.add_command(label='恢复备份…', command=self.restore_backup)
         menu.add_cascade(label='备份', menu=backups)
         menu.add_command(label='使用说明', command=self.about)
-        self.root.configure(menu=menu)
+        self.app_menu = menu
 
     def build_header(self):
-        header = ttk.Frame(self.root, padding=(24, 18, 24, 10))
+        header = ttk.Frame(self.root, padding=(28, 16, 28, 12))
         header.pack(fill='x')
-        brand = ttk.Frame(header)
-        brand.pack(side='left')
-        ttk.Label(brand, text='学迹', font=('Microsoft YaHei UI', 25, 'bold')).pack(side='left')
-        ttk.Label(brand, text='  /  本地学习资料库', style='Muted.TLabel').pack(side='left', pady=(10, 0))
+        ttk.Label(header, text='学迹', font=('Microsoft YaHei UI', 24, 'bold')).pack(side='left')
+        ttk.Label(header, text='  /  让学习有迹可循', style='Muted.TLabel').pack(side='left', padx=12)
+        settings = ttk.Menubutton(header, text='设置  ···', style='TButton', menu=self.app_menu)
+        settings.pack(side='right', padx=(12, 0))
         ttk.Button(header, text='＋ 添加资料源', style='Primary.TButton', command=self.add_source).pack(side='right')
-        ttk.Label(header, text='● 原视频只读  ·  本机存档', foreground=TEAL).pack(side='right', padx=22)
-        stats = ttk.Frame(self.root, padding=(24, 8, 24, 18))
-        stats.pack(fill='x')
-        self.stat_vars = {}
-        for index, (key, label, hint) in enumerate([
-                ('total', '收录视频', '目录随身，资料不必在线'),
-                ('sources', '资料源', '为不同硬盘建立独立目录'),
-                ('learning', '正在学习', '让每一次学习都有迹可循'),
-                ('collections', '课程 / 专题', '跨硬盘整理自己的学习路线')]):
-            stats.columnconfigure(index, weight=1, uniform='cards')
-            card = ttk.Frame(stats, style='Card.TFrame', padding=(16, 10))
-            card.grid(row=0, column=index, sticky='nsew', padx=(0 if index == 0 else 10, 0))
-            upper = ttk.Frame(card, style='Card.TFrame')
-            upper.pack(fill='x')
-            ttk.Label(upper, text=label, style='CardMuted.TLabel').pack(side='left')
-            variable = tk.StringVar(value='0')
-            self.stat_vars[key] = variable
-            ttk.Label(upper, textvariable=variable, style='Card.TLabel', foreground=TEAL, font=('Microsoft YaHei UI', 21, 'bold')).pack(side='right')
-            ttk.Label(card, text=hint, style='CardMuted.TLabel').pack(anchor='w', pady=(3, 0))
+        self.stat_vars = {key: tk.StringVar(value='0') for key in ('total','sources','learning','collections')}
+        summary = ttk.Frame(self.root, padding=(30, 0, 28, 14))
+        summary.pack(fill='x')
+        ttk.Label(summary, text='我的学习空间', style='Muted.TLabel').pack(side='left')
+        for key, label in [('total',' 个视频'), ('sources',' 个资料源')]:
+            ttk.Label(summary, textvariable=self.stat_vars[key], foreground=TEAL).pack(side='left', padx=(18,0))
+            ttk.Label(summary, text=label, style='Muted.TLabel').pack(side='left')
+        ttk.Label(summary, text='● 本机存档 · 离线可用', style='Muted.TLabel').pack(side='right')
 
     def build_body(self):
         body = ttk.Panedwindow(self.root, orient='horizontal')
@@ -147,7 +143,8 @@ class Application(Actions, ThumbnailUI):
         right = ttk.Frame(body, width=310, padding=(12, 0, 0, 0))
         body.add(left, weight=0)
         body.add(center, weight=1)
-        body.add(right, weight=0)
+        self.detail_panel = right
+        self.details_visible = False
         self.build_nav(left)
         self.build_list(center)
         detail_footer = ttk.Frame(right, padding=(0, 0, 20, 0))
@@ -179,7 +176,7 @@ class Application(Actions, ThumbnailUI):
         frame = ttk.Frame(parent)
         frame.pack(fill='both', expand=True)
         self.nav = ttk.Treeview(frame, show='tree', selectmode='browse', style='Nav.Treeview')
-        self.nav.column('#0', width=220, minwidth=150)
+        self.nav.column('#0', width=205, minwidth=150)
         scroll = ttk.Scrollbar(frame, orient='vertical', command=self.nav.yview)
         self.nav.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right', fill='y')
@@ -191,20 +188,28 @@ class Application(Actions, ThumbnailUI):
         top = ttk.Frame(parent)
         top.pack(fill='x')
         self.title_var = tk.StringVar(value='全部视频')
-        ttk.Label(top, textvariable=self.title_var, style='Heading.TLabel').pack(side='left')
-        ttk.Button(top, text='手动更新', command=self.scan_source).pack(side='right')
-        ttk.Button(top, text='补充图片', command=self.generate_thumbnails).pack(side='right', padx=(0, 6))
-        ttk.Button(top, text='根目录', command=self.edit_source).pack(side='right', padx=(0, 6))
+        ttk.Label(top, textvariable=self.title_var, font=('Microsoft YaHei UI', 20, 'bold')).pack(side='left')
+        ttk.Button(top, text='详情', command=self.toggle_details, width=5).pack(side='right')
+        self.view_button = ttk.Button(top, text='列表视图', command=self.toggle_view, width=8)
+        self.view_button.pack(side='right', padx=8)
+        source_menu = ttk.Menubutton(top, text='资料管理 ▾', style='TButton')
+        source_menu.pack(side='right')
+        commands = tk.Menu(source_menu, tearoff=False)
+        commands.add_command(label='手动更新目录', command=self.scan_source)
+        commands.add_command(label='补充视频图片', command=self.generate_thumbnails)
+        commands.add_command(label='修改根目录', command=self.edit_source)
+        source_menu.configure(menu=commands)
         self.subtitle_var = tk.StringVar(value='只读取存档，不会自动扫描硬盘')
-        ttk.Label(parent, textvariable=self.subtitle_var, style='Muted.TLabel', wraplength=520).pack(anchor='w', pady=(8, 12))
+
         location = ttk.Frame(parent)
-        location.pack(fill='x', pady=(0, 10))
+        location.pack(fill='x', pady=(10, 10))
         self.up_button = ttk.Button(location, text='↑ 上一级', command=self.go_parent, width=9)
         self.up_button.pack(side='left')
         self.location_var = tk.StringVar(value='全部视频')
         ttk.Label(location, textvariable=self.location_var, style='Muted.TLabel', wraplength=470).pack(side='left', padx=(10, 0))
         search_row = ttk.Frame(parent)
         search_row.pack(fill='x')
+        ttk.Label(search_row, text='搜索资料', style='Muted.TLabel').pack(side='left', padx=(0, 12))
         self.search_var = tk.StringVar()
         self.search = ttk.Entry(search_row, textvariable=self.search_var)
         self.search.pack(side='left', fill='x', expand=True)
@@ -214,7 +219,7 @@ class Application(Actions, ThumbnailUI):
         combo = ttk.Combobox(search_row, textvariable=self.filter_state, values=['全部状态', *STATES], state='readonly', width=8)
         combo.pack(side='right')
         combo.bind('<<ComboboxSelected>>', lambda _: self.refresh_videos())
-        ttk.Label(parent, text='搜索名称、路径、标签或备注   /   Ctrl + F', style='Muted.TLabel', font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(4, 10))
+        ttk.Frame(parent, height=12).pack(fill='x')
         tools = ttk.Frame(parent)
         tools.pack(fill='x', pady=(0, 10))
         self.selection_buttons = []
@@ -235,6 +240,7 @@ class Application(Actions, ThumbnailUI):
         menu.add_command(label='从当前专题移除', command=self.remove_from_collection)
         menu.add_separator()
         menu.add_command(label='重新生成所选视频图片', command=lambda: self.generate_thumbnails(video_ids=self.selected_ids(), force=True))
+        menu.add_command(label='使用系统默认播放器', command=lambda: self.open_video(external=True))
         menu.add_command(label='移除所选视频存档…', command=self.remove_videos)
         more.configure(menu=menu)
         area = ttk.Frame(parent, style='Card.TFrame')
@@ -252,9 +258,10 @@ class Application(Actions, ThumbnailUI):
         self.video_tree.configure(yscrollcommand=lambda *args: (vs.set(*args), self.schedule_images()), xscrollcommand=hs.set)
         area.rowconfigure(0, weight=1)
         area.columnconfigure(0, weight=1)
-        self.video_tree.grid(row=0, column=0, sticky='nsew')
-        vs.grid(row=0, column=1, sticky='ns')
-        hs.grid(row=1, column=0, sticky='ew')
+        self.list_scrollbars = (vs, hs)
+        self.gallery = Gallery(area, self)
+        self.gallery.grid(row=0, column=0, columnspan=2, sticky='nsew')
+        self.gallery_mode = True
         self.video_tree.tag_configure('odd', background='#F8FAFB')
         self.video_tree.tag_configure('missing', foreground='#AE7644')
         self.video_tree.tag_configure('folder', foreground=TEAL, font=('Microsoft YaHei UI', 10, 'bold'))
@@ -271,6 +278,32 @@ class Application(Actions, ThumbnailUI):
         self.empty_button.pack()
         self.list_count = tk.StringVar(value='0 个视频')
         ttk.Label(parent, textvariable=self.list_count, style='Muted.TLabel').pack(side='bottom', anchor='w', pady=(10, 0), before=area)
+
+    def toggle_details(self):
+        if self.details_visible:
+            self.body.forget(self.detail_panel)
+        else:
+            self.body.add(self.detail_panel, weight=0)
+        self.details_visible = not self.details_visible
+        self.gallery.schedule()
+
+    def toggle_view(self):
+        vs, hs = self.list_scrollbars
+        self.gallery_mode = not self.gallery_mode
+        if self.gallery_mode:
+            self.video_tree.grid_remove()
+            vs.grid_remove()
+            hs.grid_remove()
+            self.gallery.grid()
+            self.view_button.configure(text='列表视图')
+            self.gallery.schedule()
+        else:
+            self.gallery.grid_remove()
+            self.video_tree.grid(row=0, column=0, sticky='nsew')
+            vs.grid(row=0, column=1, sticky='ns')
+            hs.grid(row=1, column=0, sticky='ew')
+            self.view_button.configure(text='卡片视图')
+            self.schedule_images()
 
     def build_details(self, parent, footer):
         ttk.Label(parent, text='视频详情', style='Heading.TLabel').pack(anchor='w', pady=(5, 14))
@@ -348,6 +381,11 @@ class Application(Actions, ThumbnailUI):
         self.nav_map = {'all': ({}, '全部视频'), 'favorites': ({'favorite': True}, '我喜欢的')}
         self.nav.insert('', 'end', iid='all', text='  全部视频')
         self.nav.insert('', 'end', iid='favorites', text=f'  ♥ 我喜欢的  ·  {self.store.counts()["favorites"]}')
+        self.favorite_nodes = favorite_nodes(self.store.videos(favorite=True))
+        self.nav.item('favorites', open='favorites' in opened or self.current_nav.startswith('fav'))
+        for key, node in self.favorite_nodes.items():
+            self.nav.insert(node['parent'], 'end', iid=key, text=f'{node["name"]}  ·  {node["video_count"]}', open=key in opened)
+            self.nav_map[key] = (node['scope'], node['name'])
         self.nav.insert('', 'end', iid='sources', text='资料源', open=True)
         for source in self.store.sources():
             sid = source['id']
@@ -371,7 +409,8 @@ class Application(Actions, ThumbnailUI):
             self.nav.insert('tags', 'end', iid=item, text=f'# {tag}  ·  {count}')
             self.nav_map[item] = ({'tag': tag}, f'# {tag}')
         if self.current_nav not in self.nav_map:
-            self.current_nav, self.scope = 'all', {}
+            self.current_nav = 'favorites' if self.scope.get('favorite') else 'all'
+            self.scope = self.nav_map[self.current_nav][0]
         self.nav.selection_set(self.current_nav)
         self.nav.focus(self.current_nav)
         self.title_var.set(self.nav_map[self.current_nav][1])
@@ -391,16 +430,34 @@ class Application(Actions, ThumbnailUI):
         rows = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), recursive=not hierarchical, **self.scope)
         folders = self.store.child_folders(sid, self.scope.get('folder', '')) if hierarchical else []
         self.folder_rows = {f'folder:{sid}:{folder["relative_path"]}': folder for folder in folders}
+        if self.scope.get('favorite'):
+            matches = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), **self.scope)
+            matched_nodes = favorite_nodes(matches)
+            # Use canonical paths from the complete favorite tree, even with a filter.
+            matched_counts = {key.casefold(): node['video_count'] for key, node in matched_nodes.items()}
+            self.folder_rows = {key: dict(node, video_count=matched_counts[key.casefold()])
+                                for key, node in self.favorite_nodes.items()
+                                if node['parent'] == self.current_nav and key.casefold() in matched_counts}
+            folder_path = self.scope.get('folder', '').casefold()
+            rows = [v for v in matches if sid is not None and
+                    v['relative_path'].rpartition('/')[0].casefold() == folder_path]
+            folders = list(self.folder_rows.values())
+            hierarchical = True
         if self.sort_column and 'collection_id' not in self.scope:
             key = {'source': 'source_name'}.get(self.sort_column, self.sort_column)
             rows.sort(key=lambda row: str(row[key]).casefold(), reverse=self.sort_reverse)
+        if sid is not None and 'collection_id' not in self.scope:
+            # Stable grouping keeps the selected sort order within each group.
+            rows.sort(key=lambda row: not row['favorite'])
         self.rows = {str(row['id']): row for row in rows}
         self.edit_id = None
         children = self.video_tree.get_children()
         if children:
             self.video_tree.delete(*children)
         for item, folder in self.folder_rows.items():
-            self.video_tree.insert('', 'end', iid=item, values=(f'▸  {folder["name"]}', f'文件夹 · {folder["video_count"]} 个视频', '—', self.store.source(sid)['name']), tags=('folder',))
+            kind = folder.get('kind', '文件夹')
+            source_name = folder.get('source_name') or self.store.source(sid)['name']
+            self.video_tree.insert('', 'end', iid=item, values=(f'▸  {folder["name"]}', f'{kind} · {folder["video_count"]} 个视频', '—', source_name), tags=('folder',))
         for index, row in enumerate(rows):
             self.video_tree.insert('', 'end', iid=str(row['id']), image=self.placeholder, values=self.row_values(row), tags=(('odd',) if index % 2 else ()) + (('missing',) if row['missing'] else ()))
         selected = [item for item in selection if item in self.rows or item in self.folder_rows]
@@ -408,9 +465,15 @@ class Application(Actions, ThumbnailUI):
         if selected:
             self.video_tree.see(selected[0])
         self.display_selection()
+        if self.gallery_mode:
+            if selected:
+                self.gallery.pending_item = selected[0]
+            else:
+                self.gallery.canvas.yview_moveto(0)
+        self.gallery.schedule()
         self.schedule_images()
         self.list_count.set((f'{len(folders)} 个文件夹 · {len(rows):,} 个视频（当前层）' if hierarchical else f'{len(rows):,} 个视频  ·  Ctrl / Shift 多选') + ('  ·  专题内按学习顺序排列' if 'collection_id' in self.scope else ''))
-        self.up_button.configure(state='normal' if sid is not None and self.scope.get('folder') else 'disabled')
+        self.up_button.configure(state='normal' if sid is not None and (self.scope.get('folder') or self.scope.get('favorite')) else 'disabled')
         if sid is not None:
             source = self.store.source(sid)
             last = source['last_scan'].replace('T', ' ') if source['last_scan'] else '尚未扫描'
@@ -419,6 +482,10 @@ class Application(Actions, ThumbnailUI):
         else:
             self.subtitle_var.set('目录来自本机存档 · 播放时才检查文件是否可用')
             self.location_var.set(self.title_var.get())
+        if self.scope.get('favorite'):
+            self.location_var.set('我喜欢的' + (' / ' + self.store.source(sid)['name'] if sid is not None else '') +
+                                  (' / ' + self.scope['folder'].replace('/', ' / ') if self.scope.get('folder') else ''))
+            self.list_count.set(f'{len(folders)} 个' + ('资料盘' if sid is None else '文件夹') + f' · {len(rows)} 个喜欢的视频（当前层）')
         if not rows and not folders:
             no_sources = not self.store.sources()
             self.empty_title.configure(text='让学习资料，有迹可循' if no_sources else '这里还没有视频')
@@ -430,6 +497,9 @@ class Application(Actions, ThumbnailUI):
             if hierarchical:
                 self.empty_title.configure(text='此文件夹暂无已收录内容')
                 self.empty_hint.configure(text='当前层没有子文件夹或视频\n可返回上一级，或接入硬盘后手动更新')
+            if self.scope.get('favorite'):
+                self.empty_title.configure(text='这里还没有喜欢的内容')
+                self.empty_hint.configure(text='点击视频卡片上的心形即可收藏\n有筛选条件时，也可以试试清空搜索或切换状态')
             self.empty.place(relx=.5, rely=.48, anchor='center')
         else:
             self.empty.place_forget()
@@ -451,6 +521,7 @@ class Application(Actions, ThumbnailUI):
             self.refresh_stats()
 
     def display_selection(self):
+        self.gallery.schedule()
         ids = self.selected_ids()
         one = len(ids) == 1
         self.show_detail_image(ids[0] if one else None)
@@ -487,7 +558,7 @@ class Application(Actions, ThumbnailUI):
         if not ids and len(selected) == 1 and selected[0] in self.folder_rows:
             folder = self.folder_rows[selected[0]]
             self.detail_name.set(folder['name'])
-            self.detail_info.set(f'文件夹 · {folder["video_count"]} 个视频（含子目录）\n双击或按回车进入，离线也能浏览。')
+            self.detail_info.set(f'{folder.get("kind", "文件夹")} · {folder["video_count"]} 个视频（含子目录）\n双击或按回车进入，离线也能浏览。')
             self.path_var.set(folder['relative_path'])
 
     def on_video_selection(self, _=None):
@@ -530,6 +601,8 @@ class Application(Actions, ThumbnailUI):
         self.search_job = self.root.after(240, self.run_search)
 
     def run_search(self):
+        if self.search_job:
+            self.root.after_cancel(self.search_job)
         self.search_job = None
         self.refresh_videos()
 
@@ -564,6 +637,10 @@ class Application(Actions, ThumbnailUI):
 
     def go_parent(self):
         sid, folder = self.scope.get('source_id'), self.scope.get('folder')
+        if self.scope.get('favorite'):
+            if self.current_nav in self.favorite_nodes:
+                self.navigate(self.favorite_nodes[self.current_nav]['parent'])
+            return
         if sid is None or not folder:
             return
         parent = str(PurePosixPath(folder).parent)
@@ -577,5 +654,6 @@ class Application(Actions, ThumbnailUI):
             return
         if self.scan_active:
             self.cancel_scan()
+        self.close_player()
         self.store.close()
         self.root.destroy()

@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
-if exist "dist\XueJi-1.5.exe" (
-    start "" "dist\XueJi-1.5.exe"
+if exist "dist\XueJi-1.10.exe" (
+    start "" "dist\XueJi-1.10.exe"
     exit /b
 )
 if exist "dist\XueJi.exe" (

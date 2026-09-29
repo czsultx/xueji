@@ -1,0 +1,190 @@
+{
+  "platform": "Windows-11-10.0.26100-SP0",
+  "python": "3.12.10",
+  "method": "Synthetic local SQLite; four nonexistent source roots; 10% favorites; 512 generated covers; median of three warm UI refreshes. Startup measured once. No real video decoding or disk scanning.",
+  "results": [
+    {
+      "videos": 5000,
+      "sources": 4,
+      "folders": 600,
+      "favorites": 500,
+      "cached_covers": 512,
+      "database_mb": 59.22,
+      "timings": {
+        "startup": {
+          "median_ms": 685.0
+        },
+        "all_videos_refresh": {
+          "median_ms": 86.2,
+          "samples_ms": [
+            85.5,
+            86.2,
+            87.2
+          ]
+        },
+        "search_1000_matches": {
+          "median_ms": 33.5,
+          "samples_ms": [
+            36.7,
+            31.7,
+            33.5
+          ]
+        },
+        "source_root_refresh": {
+          "median_ms": 28.6,
+          "samples_ms": [
+            39.1,
+            24.8,
+            28.6
+          ]
+        },
+        "leaf_folder_refresh": {
+          "median_ms": 20.0,
+          "samples_ms": [
+            67.3,
+            19.7,
+            20.0
+          ]
+        },
+        "favorites_root_refresh": {
+          "median_ms": 26.8,
+          "samples_ms": [
+            38.9,
+            21.3,
+            26.8
+          ]
+        },
+        "full_navigation_refresh": {
+          "median_ms": 53.6,
+          "samples_ms": [
+            54.9,
+            53.6,
+            53.4
+          ]
+        }
+      }
+    },
+    {
+      "videos": 20000,
+      "sources": 4,
+      "folders": 2400,
+      "favorites": 2000,
+      "cached_covers": 512,
+      "database_mb": 62.72,
+      "timings": {
+        "startup": {
+          "median_ms": 707.6
+        },
+        "all_videos_refresh": {
+          "median_ms": 349.9,
+          "samples_ms": [
+            349.9,
+            348.0,
+            353.3
+          ]
+        },
+        "search_1000_matches": {
+          "median_ms": 43.7,
+          "samples_ms": [
+            71.3,
+            43.7,
+            42.8
+          ]
+        },
+        "source_root_refresh": {
+          "median_ms": 60.0,
+          "samples_ms": [
+            74.4,
+            59.8,
+            60.0
+          ]
+        },
+        "leaf_folder_refresh": {
+          "median_ms": 32.9,
+          "samples_ms": [
+            82.1,
+            31.8,
+            32.9
+          ]
+        },
+        "favorites_root_refresh": {
+          "median_ms": 61.1,
+          "samples_ms": [
+            67.7,
+            61.1,
+            58.1
+          ]
+        },
+        "full_navigation_refresh": {
+          "median_ms": 165.7,
+          "samples_ms": [
+            165.7,
+            170.8,
+            165.5
+          ]
+        }
+      }
+    },
+    {
+      "videos": 50000,
+      "sources": 4,
+      "folders": 6000,
+      "favorites": 5000,
+      "cached_covers": 512,
+      "database_mb": 69.86,
+      "timings": {
+        "startup": {
+          "median_ms": 1281.7
+        },
+        "all_videos_refresh": {
+          "median_ms": 907.5,
+          "samples_ms": [
+            907.5,
+            871.7,
+            934.5
+          ]
+        },
+        "search_1000_matches": {
+          "median_ms": 60.3,
+          "samples_ms": [
+            134.6,
+            57.6,
+            60.3
+          ]
+        },
+        "source_root_refresh": {
+          "median_ms": 126.2,
+          "samples_ms": [
+            133.7,
+            122.9,
+            126.2
+          ]
+        },
+        "leaf_folder_refresh": {
+          "median_ms": 52.4,
+          "samples_ms": [
+            100.5,
+            50.2,
+            52.4
+          ]
+        },
+        "favorites_root_refresh": {
+          "median_ms": 127.3,
+          "samples_ms": [
+            144.9,
+            126.4,
+            127.3
+          ]
+        },
+        "full_navigation_refresh": {
+          "median_ms": 383.2,
+          "samples_ms": [
+            382.0,
+            383.2,
+            400.3
+          ]
+        }
+      }
+    }
+  ]
+}

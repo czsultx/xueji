@@ -1,0 +1,22 @@
+"""Build a favorites-only hierarchy from archived records; never access disks."""
+
+
+def favorite_nodes(videos):
+    nodes = {}
+    paths = {}
+    for video in videos:
+        sid = video['source_id']
+        key = f'favsource:{sid}'
+        nodes.setdefault(key, dict(name=video['source_name'], source_name=video['source_name'],
+                                  relative_path='', kind='资料盘', parent='favorites', video_count=0,
+                                  scope={'favorite': True, 'source_id': sid}))['video_count'] += 1
+        parent, path = key, ''
+        for part in video['relative_path'].split('/')[:-1]:
+            candidate = f'{path}/{part}' if path else part
+            path = paths.setdefault((sid, candidate.casefold()), candidate)
+            key = f'favfolder:{sid}:{path}'
+            nodes.setdefault(key, dict(name=path.split('/')[-1], source_name=video['source_name'],
+                                      relative_path=path, kind='文件夹', parent=parent, video_count=0,
+                                      scope={'favorite': True, 'source_id': sid, 'folder': path}))['video_count'] += 1
+            parent = key
+    return nodes

@@ -1,0 +1,8 @@
+libmpv: official mpv-player Windows x86_64 LGPL CI build
+Version: v0.41.0-dev-g178242c75, build 36442984706
+Artifact: https://github.com/mpv-player/mpv/releases/download/git-release/libmpv-v0.41.0-dev-g178242c75-36442984706-x86_64-w64-mingw32-lgpl.zip
+Project and build configuration: https://github.com/mpv-player/mpv
+Source revision: https://github.com/mpv-player/mpv/tree/178242c75
+License: LGPL-2.1-or-later (see mpv-LICENSE.LGPL.txt)
+This application uses the unmodified shared library through its public client API.
+You can place a compatible libmpv-2.dll alongside XueJi.exe to replace the bundled library.

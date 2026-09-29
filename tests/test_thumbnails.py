@@ -41,6 +41,8 @@ class ThumbnailTests(unittest.TestCase):
             store.close()
             with sqlite3.connect(path) as db:
                 db.execute('DROP TABLE thumbnails')
+                db.execute('DROP TABLE playback')
+                db.execute('DROP TABLE video_configs')
                 db.execute('PRAGMA user_version=3')
             db.close()
             backup = base / 'legacy.xueji'

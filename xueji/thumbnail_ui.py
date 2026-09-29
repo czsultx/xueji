@@ -44,6 +44,9 @@ class ThumbnailUI:
             self.image_job = self.root.after_idle(self.show_visible_images)
 
     def cancel_image_callback(self, event):
+        if event.widget == self.root and self.search_job is not None:
+            self.root.after_cancel(self.search_job)
+            self.search_job = None
         if event.widget == self.root and self.image_job is not None:
             self.root.after_cancel(self.image_job)
             self.image_job = None
