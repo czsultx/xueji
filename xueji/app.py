@@ -1,12 +1,14 @@
 """Chinese native desktop interface for an offline catalog."""
 import tkinter as tk
 from tkinter import ttk, messagebox
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
-from .actions import Actions, split_tags
+from .actions import Actions, split_tags, guarded
 from .store import STATES
 from .thumbnail_ui import ThumbnailUI
 from .gallery import Gallery
+from .duplicate_ui import DuplicateWindow, review_removal
+from .duplicates import Candidate
 from .favorites import favorite_nodes
 
 BG = '#F5F7FB'
@@ -22,11 +24,22 @@ def size_text(size):
         size /= 1024
 
 
+def media_summary(row):
+    seconds=int(row.get('duration') or 0)
+    duration=(f'{seconds//3600}:{seconds//60%60:02}:{seconds%60:02}' if seconds>=3600
+              else f'{seconds//60}:{seconds%60:02}') if row.get('duration') else '时长未知'
+    resolution=f'{row["width"]}×{row["height"]}' if row.get('width') and row.get('height') else '分辨率未知'
+    return f'{duration}  ·  {size_text(row["size"])}  ·  {resolution}'
+
+
 class Application(Actions, ThumbnailUI):
+    media_summary = staticmethod(media_summary)
+
     def __init__(self, root, store):
         self.root, self.store = root, store
         self.scope = {}
         self.current_nav = 'all'
+        self.folder_positions = {}
         self.nav_map = {}
         self.edit_id = None
         self.editor_snapshot = None
@@ -178,10 +191,21 @@ class Application(Actions, ThumbnailUI):
         self.nav = ttk.Treeview(frame, show='tree', selectmode='browse', style='Nav.Treeview')
         self.nav.column('#0', width=205, minwidth=150)
         scroll = ttk.Scrollbar(frame, orient='vertical', command=self.nav.yview)
-        self.nav.configure(yscrollcommand=scroll.set)
+        self.nav_covers = {}
+        self.nav_images = {}
+        self.nav_image_job = None
+        def scrolled(first,last):
+            scroll.set(first,last)
+            self.schedule_nav_images()
+        self.nav.configure(yscrollcommand=scrolled)
+        self.nav.bind('<Destroy>',self.cancel_nav_images)
+        self.nav.bind('<<TreeviewOpen>>',lambda _:self.schedule_nav_images())
+        self.nav.bind('<Configure>',lambda _:self.schedule_nav_images())
         scroll.pack(side='right', fill='y')
         self.nav.pack(side='left', fill='both', expand=True)
         self.nav.bind('<<TreeviewSelect>>', self.on_nav)
+        self.nav_menu = tk.Menu(self.nav, tearoff=False)
+        self.nav.bind('<Button-3>', self.nav_folder_menu)
         ttk.Label(parent, text='目录来自本机存档\n硬盘未连接，也能安心整理', style='Muted.TLabel', padding=(4, 12)).pack(side='bottom', anchor='w', before=frame)
 
     def build_list(self, parent):
@@ -192,6 +216,7 @@ class Application(Actions, ThumbnailUI):
         ttk.Button(top, text='详情', command=self.toggle_details, width=5).pack(side='right')
         self.view_button = ttk.Button(top, text='列表视图', command=self.toggle_view, width=8)
         self.view_button.pack(side='right', padx=8)
+        ttk.Button(top, text='视频查重', command=lambda: DuplicateWindow(self), width=8).pack(side='right', padx=4)
         source_menu = ttk.Menubutton(top, text='资料管理 ▾', style='TButton')
         source_menu.pack(side='right')
         commands = tk.Menu(source_menu, tearoff=False)
@@ -235,6 +260,9 @@ class Application(Actions, ThumbnailUI):
         menu.add_command(label='♥ 标记为喜欢', command=lambda: self.batch_favorite(True))
         menu.add_command(label='♡ 取消喜欢', command=lambda: self.batch_favorite(False))
         menu.add_separator()
+        menu.add_command(label='置顶所选文件夹', command=lambda: self.pin_folders(True))
+        menu.add_command(label='取消文件夹置顶', command=lambda: self.pin_folders(False))
+        menu.add_separator()
         menu.add_command(label='在专题中上移', command=lambda: self.move_topic_video(-1))
         menu.add_command(label='在专题中下移', command=lambda: self.move_topic_video(1))
         menu.add_command(label='从当前专题移除', command=self.remove_from_collection)
@@ -262,6 +290,7 @@ class Application(Actions, ThumbnailUI):
         self.gallery = Gallery(area, self)
         self.gallery.grid(row=0, column=0, columnspan=2, sticky='nsew')
         self.gallery_mode = True
+        self.video_tree.bind('<Button-3>', lambda e: self.folder_menu(self.video_tree.identify_row(e.y), e))
         self.video_tree.tag_configure('odd', background='#F8FAFB')
         self.video_tree.tag_configure('missing', foreground='#AE7644')
         self.video_tree.tag_configure('folder', foreground=TEAL, font=('Microsoft YaHei UI', 10, 'bold'))
@@ -276,6 +305,8 @@ class Application(Actions, ThumbnailUI):
         self.empty_hint.pack(pady=(0, 16))
         self.empty_button = ttk.Button(self.empty, text='＋ 添加第一个资料源', style='Primary.TButton', command=self.add_source)
         self.empty_button.pack()
+        for widget in (self.empty,self.empty_title,self.empty_hint):
+            widget.bind('<Button-3>',lambda e:self.folder_menu(None,e))
         self.list_count = tk.StringVar(value='0 个视频')
         ttk.Label(parent, textvariable=self.list_count, style='Muted.TLabel').pack(side='bottom', anchor='w', pady=(10, 0), before=area)
 
@@ -370,7 +401,37 @@ class Application(Actions, ThumbnailUI):
         for key, variable in self.stat_vars.items():
             variable.set(f'{counts[key]:,}')
 
+    def cancel_nav_images(self,event):
+        if event.widget == self.nav and self.nav_image_job is not None:
+            self.root.after_cancel(self.nav_image_job)
+            self.nav_image_job = None
+
+    def schedule_nav_images(self):
+        if self.nav_image_job is None:
+            self.nav_image_job = self.root.after_idle(self.paint_nav_images)
+
+    def paint_nav_images(self):
+        self.nav_image_job = None
+        visible = {self.nav.identify_row(y) for y in range(0,self.nav.winfo_height(),12)}
+        for item in self.nav_images.keys()-visible:
+            if self.nav.exists(item):
+                self.nav.item(item,image='')
+            del self.nav_images[item]
+        for item in visible-self.nav_images.keys():
+            scope,_ = self.nav_map.get(item,({},''))
+            vid = self.nav_covers.get((scope.get('source_id'),scope.get('folder','').casefold()))
+            if vid:
+                photos = self.cached_image(vid)
+                if photos:
+                    preview = photos[0].subsample(5)
+                    self.nav_images[item] = preview
+                    self.nav.item(item,image=preview)
+
     def refresh_nav(self):
+        self.nav_covers = self.store.navigation_covers()
+        self.nav_images.clear()
+        self.schedule_nav_images()
+        self.folder_meta = self.store.folder_metadata()
         opened = {item for item in self.nav_map if self.nav.exists(item) and self.nav.item(item, 'open')}
         for group in ('sources', 'collections', 'tags'):
             if self.nav.exists(group) and self.nav.item(group, 'open'):
@@ -380,7 +441,7 @@ class Application(Actions, ThumbnailUI):
             self.nav.delete(*children)
         self.nav_map = {'all': ({}, '全部视频'), 'favorites': ({'favorite': True}, '我喜欢的')}
         self.nav.insert('', 'end', iid='all', text='  全部视频')
-        self.nav.insert('', 'end', iid='favorites', text=f'  ♥ 我喜欢的  ·  {self.store.counts()["favorites"]}')
+        self.nav.insert('', 'end', iid='favorites', text=f'  ♥ 我喜欢的  ·  {self.store.counts()["favorites"] + sum(bool(m.get("favorite")) for m in self.folder_meta.values())}')
         self.favorite_nodes = favorite_nodes(self.store.videos(favorite=True))
         self.nav.item('favorites', open='favorites' in opened or self.current_nav.startswith('fav'))
         for key, node in self.favorite_nodes.items():
@@ -392,31 +453,58 @@ class Application(Actions, ThumbnailUI):
             item = f'source:{sid}'
             self.nav.insert('sources', 'end', iid=item, text=f'{source["name"]}  ·  {source["count"]}', open=item in opened)
             self.nav_map[item] = ({'source_id': sid}, source['name'])
+            parents=set()
             for folder in self.store.folders(sid):
                 key = f'folder:{sid}:{folder}'
                 parent_path = str(PurePosixPath(folder).parent)
                 parent_key = item if parent_path == '.' else f'folder:{sid}:{parent_path}'
-                self.nav.insert(parent_key, 'end', iid=key, text=PurePosixPath(folder).name, open=key in opened)
+                parents.add(parent_key)
+                liked = self.folder_meta.get((sid,folder.casefold()), {}).get('favorite')
+                label = (f'♥{liked} ' if liked else '') + PurePosixPath(folder).name
+                self.nav.insert(parent_key, 'end', iid=key, text=label, open=key in opened)
                 self.nav_map[key] = ({'source_id': sid, 'folder': folder}, PurePosixPath(folder).name)
+            def priority(key):
+                path=self.nav_map[key][0]['folder']
+                meta=self.folder_meta.get((sid,path.casefold()),{})
+                return not meta.get('pinned'),-meta.get('favorite',0)
+            for parent in parents:
+                children=sorted(self.nav.get_children(parent),key=priority)
+                self.nav.set_children(parent,*children)
         self.nav.insert('', 'end', iid='collections', text='课程 / 专题', open=True)
         for topic in self.store.collections():
             item = f'collection:{topic["id"]}'
             self.nav.insert('collections', 'end', iid=item, text=f'{topic["name"]}  ·  {topic["count"]}')
             self.nav_map[item] = ({'collection_id': topic['id']}, topic['name'])
         self.nav.insert('', 'end', iid='tags', text='标签', open=True)
-        for tag, count in self.store.tags():
-            item = 'tag:' + tag
-            self.nav.insert('tags', 'end', iid=item, text=f'# {tag}  ·  {count}')
-            self.nav_map[item] = ({'tag': tag}, f'# {tag}')
+        sid = self.scope.get('source_id')
+        self.refresh_tag_nav(sid if f'source:{sid}' in self.nav_map else None)
         if self.current_nav not in self.nav_map:
-            self.current_nav = 'favorites' if self.scope.get('favorite') else 'all'
+            source_key = f'source:{self.scope.get("source_id")}'
+            self.current_nav = 'favorites' if self.scope.get('favorite') else (source_key if source_key in self.nav_map else 'all')
             self.scope = self.nav_map[self.current_nav][0]
+            self.refresh_tag_nav(self.scope.get('source_id'))
         self.nav.selection_set(self.current_nav)
         self.nav.focus(self.current_nav)
         self.title_var.set(self.nav_map[self.current_nav][1])
 
+    def refresh_tag_nav(self,sid):
+        for child in self.nav.get_children('tags'):
+            self.nav_map.pop(child,None)
+            self.nav.delete(child)
+        name = self.nav_map[f'source:{sid}'][1] if sid is not None else '全部视频'
+        self.nav.item('tags',text=f'标签 · {name}')
+        for tag,count in self.store.tags(sid):
+            key = 'tag:' + tag
+            self.nav.insert('tags','end',iid=key,text=f'# {tag}  ·  {count}')
+            scope = {'tag':tag}
+            if sid is not None:
+                scope['source_id'] = sid
+            self.nav_map[key] = (scope,f'# {tag}')
+
     def refresh_all(self):
         self.flush_editor()
+        if self.player and self.player.winfo_exists():
+            self.player.sync_like()
         self.thumbnail_images.clear()
         self.refresh_nav()
         self.refresh_stats()
@@ -426,7 +514,7 @@ class Application(Actions, ThumbnailUI):
         self.flush_editor()
         selection = self.video_tree.selection()
         sid = self.scope.get('source_id')
-        hierarchical = sid is not None and not self.search_var.get().strip() and self.filter_state.get() not in STATES
+        hierarchical = sid is not None and 'tag' not in self.scope and not self.search_var.get().strip() and self.filter_state.get() not in STATES
         rows = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), recursive=not hierarchical, **self.scope)
         folders = self.store.child_folders(sid, self.scope.get('folder', '')) if hierarchical else []
         self.folder_rows = {f'folder:{sid}:{folder["relative_path"]}': folder for folder in folders}
@@ -434,21 +522,52 @@ class Application(Actions, ThumbnailUI):
             matches = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), **self.scope)
             matched_nodes = favorite_nodes(matches)
             # Use canonical paths from the complete favorite tree, even with a filter.
-            matched_counts = {key.casefold(): node['video_count'] for key, node in matched_nodes.items()}
-            self.folder_rows = {key: dict(node, video_count=matched_counts[key.casefold()])
+            matched = {key.casefold(): node for key, node in matched_nodes.items()}
+            self.folder_rows = {key: dict(node, video_count=matched[key.casefold()]['video_count'],
+                                          cover_ids=matched[key.casefold()].get('cover_ids', []))
                                 for key, node in self.favorite_nodes.items()
-                                if node['parent'] == self.current_nav and key.casefold() in matched_counts}
+                                if node['parent'] == self.current_nav and key.casefold() in matched}
             folder_path = self.scope.get('folder', '').casefold()
             rows = [v for v in matches if sid is not None and
                     v['relative_path'].rpartition('/')[0].casefold() == folder_path]
             folders = list(self.folder_rows.values())
             hierarchical = True
+        tag = self.scope.get('tag')
+        if (self.current_nav == 'favorites' or tag) and self.filter_state.get() not in STATES:
+            parents = {}
+            query = self.search_var.get().strip().casefold()
+            for key, (scope, name) in self.nav_map.items():
+                if not key.startswith('folder:'):
+                    continue
+                source, path = scope['source_id'], scope['folder']
+                if sid is not None and source != sid:
+                    continue
+                meta = self.folder_meta.get((source, path.casefold()), {})
+                matches = (tag.casefold() in [t.casefold() for t in meta.get('tags', [])]
+                           if tag else meta.get('favorite'))
+                if not matches or query not in path.casefold():
+                    continue
+                parent = path.rpartition('/')[0]
+                if (source, parent) not in parents:
+                    parents[source, parent] = {f['relative_path'].casefold(): f
+                        for f in self.store.child_folders(source, parent)}
+                folder = parents[source, parent].get(path.casefold())
+                if folder:
+                    self.folder_rows[key] = dict(folder, source_id=source, source_name=self.store.source(source)['name'])
+        for folder in self.folder_rows.values():
+            source = folder.get('source_id', folder.get('scope', {}).get('source_id', sid))
+            folder['source_id'] = source
+            folder.update(self.folder_meta.get((source, folder['relative_path'].casefold()), {}))
+        source_view = sid is not None and not self.scope.get('favorite') and 'collection_id' not in self.scope
+        self.folder_rows = dict(sorted(self.folder_rows.items(), key=lambda pair: (
+            not pair[1].get('pinned'), -pair[1].get('favorite',0))))
+        folders = list(self.folder_rows.values())
         if self.sort_column and 'collection_id' not in self.scope:
             key = {'source': 'source_name'}.get(self.sort_column, self.sort_column)
             rows.sort(key=lambda row: str(row[key]).casefold(), reverse=self.sort_reverse)
-        if sid is not None and 'collection_id' not in self.scope:
+        if 'collection_id' not in self.scope:
             # Stable grouping keeps the selected sort order within each group.
-            rows.sort(key=lambda row: not row['favorite'])
+            rows.sort(key=lambda row: -row['favorite'])
         self.rows = {str(row['id']): row for row in rows}
         self.edit_id = None
         children = self.video_tree.get_children()
@@ -457,9 +576,20 @@ class Application(Actions, ThumbnailUI):
         for item, folder in self.folder_rows.items():
             kind = folder.get('kind', '文件夹')
             source_name = folder.get('source_name') or self.store.source(sid)['name']
-            self.video_tree.insert('', 'end', iid=item, values=(f'▸  {folder["name"]}', f'{kind} · {folder["video_count"]} 个视频', '—', source_name), tags=('folder',))
+            self.video_tree.insert('', 'end', iid=item, values=(('↑ ' if folder.get('pinned') else '') + (f'♥{folder["favorite"]} ' if folder.get('favorite') else '') + f'▸  {folder["name"]}', ' · '.join(folder.get('tags', [])) or f'{kind} · {folder["video_count"]} 个视频' , (f'进入 {folder.get("opens",0)} 次' if folder['relative_path'] else '—'), source_name), tags=('folder',))
         for index, row in enumerate(rows):
             self.video_tree.insert('', 'end', iid=str(row['id']), image=self.placeholder, values=self.row_values(row), tags=(('odd',) if index % 2 else ()) + (('missing',) if row['missing'] else ()))
+        if source_view and self.folder_rows:
+            # Keep manual pins first, then favorites of either type, then ordinary entries.
+            def priority(item):
+                folder = self.folder_rows.get(item)
+                if folder and folder.get('pinned'):
+                    return (0,-folder.get('favorite',0))
+                record = folder or self.rows[item]
+                return (1,-record.get('favorite',0))
+
+            order = sorted(self.video_tree.get_children(), key=priority)
+            self.video_tree.set_children('', *order)
         selected = [item for item in selection if item in self.rows or item in self.folder_rows]
         self.video_tree.selection_set(selected)
         if selected:
@@ -472,7 +602,7 @@ class Application(Actions, ThumbnailUI):
                 self.gallery.canvas.yview_moveto(0)
         self.gallery.schedule()
         self.schedule_images()
-        self.list_count.set((f'{len(folders)} 个文件夹 · {len(rows):,} 个视频（当前层）' if hierarchical else f'{len(rows):,} 个视频  ·  Ctrl / Shift 多选') + ('  ·  专题内按学习顺序排列' if 'collection_id' in self.scope else ''))
+        self.list_count.set((f'{len(folders)} 个文件夹 · {len(rows):,} 个视频（当前层）' if hierarchical or folders else f'{len(rows):,} 个视频  ·  Ctrl / Shift 多选') + ('  ·  专题内按学习顺序排列' if 'collection_id' in self.scope else ''))
         self.up_button.configure(state='normal' if sid is not None and (self.scope.get('folder') or self.scope.get('favorite')) else 'disabled')
         if sid is not None:
             source = self.store.source(sid)
@@ -482,10 +612,12 @@ class Application(Actions, ThumbnailUI):
         else:
             self.subtitle_var.set('目录来自本机存档 · 播放时才检查文件是否可用')
             self.location_var.set(self.title_var.get())
+        if tag and sid is not None:
+            self.location_var.set(f'{source["name"]} / 标签 / {tag}')
         if self.scope.get('favorite'):
             self.location_var.set('我喜欢的' + (' / ' + self.store.source(sid)['name'] if sid is not None else '') +
                                   (' / ' + self.scope['folder'].replace('/', ' / ') if self.scope.get('folder') else ''))
-            self.list_count.set(f'{len(folders)} 个' + ('资料盘' if sid is None else '文件夹') + f' · {len(rows)} 个喜欢的视频（当前层）')
+            self.list_count.set(f'{len(folders)} 个' + ('资料盘或文件夹' if sid is None else '文件夹') + f' · {len(rows)} 个喜欢的视频（当前层）')
         if not rows and not folders:
             no_sources = not self.store.sources()
             self.empty_title.configure(text='让学习资料，有迹可循' if no_sources else '这里还没有视频')
@@ -506,7 +638,16 @@ class Application(Actions, ThumbnailUI):
 
     @staticmethod
     def row_values(row):
-        return (('♥ ' if row['favorite'] else '') + ('△ ' if row['missing'] else '') + row['name'], ' · '.join(row['tags']) or '—', row['state'], row['source_name'])
+        return ((f'♥{row["favorite"]} ' if row['favorite'] else '') + ('△ ' if row['missing'] else '') + row['name'], ' · '.join(row['tags']) or '—', row['state'], f"{row['source_name']} · 打开 {row.get('opens',0)} 次")
+
+    def record_video_open(self, video_id):
+        self.store.record_video_open(video_id)
+        item=str(video_id)
+        if item in self.rows:
+            row=self.rows[item]
+            row['opens']=row.get('opens',0)+1
+            self.video_tree.item(item,values=self.row_values(row))
+            self.gallery.schedule()
 
     def flush_editor(self):
         if self.edit_id is None:
@@ -530,9 +671,9 @@ class Application(Actions, ThumbnailUI):
         self.notes.delete('1.0', 'end')
         if one:
             video = self.store.video(ids[0])
-            self.favorite_button.configure(text='♥ 已喜欢 · 取消' if video['favorite'] else '♡ 喜欢')
+            self.favorite_button.configure(text=f'♥ 喜欢 {video["favorite"]} 次' if video['favorite'] else '♡ 喜欢')
             self.detail_name.set(video['name'])
-            self.detail_info.set(f'{video["source_name"]}  ·  {size_text(video["size"])}\n' + ('上次扫描未找到 · 存档已保留' if video['missing'] else '已收录 · 播放时检查可用性'))
+            self.detail_info.set(f'{video["source_name"]}  ·  {media_summary(video)}\n' + ('上次扫描未找到 · 存档已保留' if video['missing'] else '已收录 · 播放时检查可用性'))
             self.path_var.set(video['relative_path'])
             self.tags_var.set('，'.join(video['tags']))
             self.state_var.set(video['state'])
@@ -553,6 +694,8 @@ class Application(Actions, ThumbnailUI):
         self.state_combo.configure(state='readonly' if one else 'disabled')
         for button in self.selection_buttons:
             button.configure(state='normal' if ids else 'disabled')
+        if self.selected_folders():
+            self.selection_buttons[0].configure(state='normal')
         self.notes_button.configure(state='normal' if one else 'disabled')
         selected = self.video_tree.selection()
         if not ids and len(selected) == 1 and selected[0] in self.folder_rows:
@@ -560,6 +703,10 @@ class Application(Actions, ThumbnailUI):
             self.detail_name.set(folder['name'])
             self.detail_info.set(f'{folder.get("kind", "文件夹")} · {folder["video_count"]} 个视频（含子目录）\n双击或按回车进入，离线也能浏览。')
             self.path_var.set(folder['relative_path'])
+            if folder['relative_path']:
+                self.favorite_button.configure(state='normal', text=f'♥ 喜欢 {folder["favorite"]} 次' if folder.get('favorite') else '♡ 喜欢')
+                self.tag_picker_button.configure(state='normal')
+                self.tags_var.set('，'.join(folder.get('tags', [])))
 
     def on_video_selection(self, _=None):
         ids = self.selected_ids()
@@ -584,10 +731,38 @@ class Application(Actions, ThumbnailUI):
             messagebox.showerror('修改未保存', str(exc), parent=self.root)
             self.nav.selection_set(self.current_nav)
             return
+        destination = items[0]
+        previous = self.current_nav
+        if destination in self.folder_rows:
+            view = self.gallery.canvas if self.gallery_mode else self.video_tree
+            self.folder_positions[previous] = (destination, self.gallery_mode, view.yview()[0])
+        saved = self.folder_positions.get(destination)
+        previous_sid = self.scope.get('source_id')
         self.current_nav = items[0]
         self.scope, title = self.nav_map[items[0]]
+        if self.scope.get('source_id') != previous_sid:
+            self.refresh_tag_nav(self.scope.get('source_id'))
+        if self.scope.get('folder'):
+            sid,path = self.scope['source_id'],self.scope['folder']
+            self.store.record_folder_open(sid,path)
+            meta = self.folder_meta.setdefault((sid,path.casefold()), {})
+            meta['opens'] = meta.get('opens',0)+1
         self.title_var.set(title)
         self.refresh_videos()
+        if saved and saved[0] == previous and self.video_tree.exists(previous):
+            self.video_tree.selection_set(previous)
+            self.video_tree.focus(previous)
+            self.display_selection()
+            if self.gallery_mode:
+                self.gallery.pending_fraction = saved[2] if saved[1] else None
+                self.gallery.pending_item = previous
+                self.gallery.schedule()
+            else:
+                if saved[1]:
+                    self.video_tree.see(previous)
+                else:
+                    self.root.after_idle(lambda: self.video_tree.yview_moveto(saved[2])
+                                         if self.current_nav == destination else None)
 
     def navigate(self, item):
         if self.nav.exists(item):
@@ -625,6 +800,134 @@ class Application(Actions, ThumbnailUI):
             if item:
                 self.video_tree.selection_set(item)
                 self.activate_selection()
+
+    def add_like_count_menu(self,menu,*,vid=None,folder=None,player=None):
+        from tkinter.simpledialog import askinteger
+        def set_count(value=None):
+            video_id=player.current['id'] if player and vid is None else vid
+            if value is None:
+                current=(self.store.is_favorite(video_id) if folder is None else
+                         self.folder_meta.get((folder[0],folder[1].casefold()),{}).get('favorite',0))
+                value=askinteger('自定义喜欢次数','喜欢次数（0 表示不喜欢）',parent=menu.winfo_toplevel(),
+                                 initialvalue=current,minvalue=0,maxvalue=2**63-1)
+                if value is None:
+                    return
+            self.flush_editor()
+            if player and (player.before_like is None or player.before_like_video!=video_id):
+                player.remember_before_like(video_id)
+                player.before_like_video=video_id
+            self.store.set_like_count(value,vid=video_id,folder=folder)
+            self.refresh_all()
+        menu.add_command(label='喜欢设为 1 次',command=lambda:set_count(1))
+        menu.add_command(label='自定义喜欢次数…',command=set_count)
+
+    def nav_folder_menu(self, event):
+        item = self.nav.identify_row(event.y)
+        scope, _ = self.nav_map.get(item, ({}, ''))
+        folder = scope.get('folder')
+        if not folder:
+            return
+        sid = scope['source_id']
+        liked = self.folder_meta.get((sid,folder.casefold()), {}).get('favorite', False)
+
+        def apply(add):
+            self.flush_editor()
+            if add:
+                self.store.add_like(folders=[(sid,folder)])
+            else:
+                self.store.mark_folders([(sid,folder)],'favorite',False)
+            self.refresh_all()
+
+        self.nav_menu.delete(0, 'end')
+        self.nav_menu.add_command(label='喜欢 +1', command=lambda:apply(True))
+        self.add_like_count_menu(self.nav_menu,folder=(sid,folder))
+        if liked:
+            self.nav_menu.add_command(label='不喜欢（清零）',command=lambda:apply(False))
+        try:
+            self.nav_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.nav_menu.grab_release()
+        return 'break'
+
+    @guarded
+    def copy_files(self,cut):
+        from .file_ops import copy_paths
+        paths=[]
+        for key in self.video_tree.selection():
+            row=self.folder_rows.get(key) or self.rows.get(key)
+            if row and row['relative_path']:
+                paths.append(Path(self.store.source(row['source_id'])['root'])/row['relative_path'])
+        copy_paths(paths,cut)
+        self.notice(f'已{"剪切" if cut else "复制"} {len(paths)} 项，可在目标文件夹粘贴。')
+
+    @guarded
+    def paste_into(self,sid,path):
+        from .file_ops import paste_files
+        self.flush_editor()
+        try:
+            count=paste_files(self.store,sid,path,self.root.winfo_id())
+        finally:
+            self.refresh_all()
+        self.notice(f'粘贴完成：{count} 项。')
+
+    def review_video_removal(self):
+        rows=[]
+        for vid in self.selected_ids():
+            video=self.store.video(vid)
+            rows.append(Candidate(Path(video['root'])/video['relative_path'],video['size'],
+                                  video.get('width'),video.get('height'),0,vid,video['modified']))
+        review_removal(self,self.root,rows)
+
+    def folder_menu(self, item, event):
+        folder = self.folder_rows.get(item)
+        row = self.rows.get(item)
+        if item and item not in self.video_tree.selection():
+            self.video_tree.selection_set(item)
+            self.on_video_selection()
+        menu = tk.Menu(self.root, tearoff=False)
+        single = len(self.video_tree.selection())==1
+        if item and single:
+            menu.add_command(label='打开文件夹' if folder else '播放视频', command=self.activate_selection)
+            if row:
+                menu.add_command(label='打开所在文件夹',command=lambda:self.open_video(folder=True))
+        if row or (folder and folder['relative_path']):
+            menu.add_command(label='剪切',command=lambda:self.copy_files(True))
+            menu.add_command(label='复制',command=lambda:self.copy_files(False))
+        target=folder or self.scope
+        sid=target.get('source_id')
+        if sid is not None:
+            path=target.get('relative_path',target.get('folder',''))
+        elif row:
+            sid=row['source_id']
+            path=row['relative_path'].rpartition('/')[0]
+        if sid is not None:
+            menu.add_command(label='粘贴到此文件夹' if folder else '粘贴到当前目录',
+                             command=lambda:self.paste_into(sid,path))
+        if item and single and (row or (folder and folder['relative_path'])):
+            menu.add_separator()
+            record=folder or row
+            menu.add_command(label='喜欢 +1',command=self.toggle_favorite)
+            if folder:
+                self.add_like_count_menu(menu,folder=(folder['source_id'],folder['relative_path']))
+            else:
+                self.add_like_count_menu(menu,vid=int(item))
+            if record.get('favorite'):
+                menu.add_command(label='不喜欢（清零）',command=lambda:self.batch_favorite(False))
+            menu.add_command(label='编辑标签',command=self.choose_tags)
+        if single and folder and folder['relative_path']:
+            menu.add_command(label='取消置顶' if folder.get('pinned') else '置顶文件夹',
+                             command=lambda:self.pin_folders(not folder.get('pinned')))
+        if row and all(key in self.rows for key in self.video_tree.selection()):
+            menu.add_separator()
+            menu.add_command(label='删除所选视频…',command=self.review_video_removal)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+            if menu.winfo_ismapped():
+                menu.bind('<Unmap>', lambda _: menu.after_idle(menu.destroy))
+            else:
+                menu.after_idle(menu.destroy)
 
     def activate_selection(self):
         selected = self.video_tree.selection()

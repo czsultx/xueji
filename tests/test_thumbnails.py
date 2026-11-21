@@ -40,6 +40,13 @@ class ThumbnailTests(unittest.TestCase):
             store.set_favorite([vid], True)
             store.close()
             with sqlite3.connect(path) as db:
+                db.execute('DROP TABLE IF EXISTS video_like_bonus')
+                db.execute('DROP TABLE IF EXISTS folder_like_bonus')
+                db.execute('DROP TABLE IF EXISTS media_info')
+                db.execute('DROP TABLE IF EXISTS video_opens')
+                db.execute('DROP TABLE IF EXISTS folder_opens')
+                db.execute('DROP TABLE IF EXISTS folder_marks')
+                db.execute('DROP TABLE IF EXISTS folder_tags')
                 db.execute('DROP TABLE thumbnails')
                 db.execute('DROP TABLE playback')
                 db.execute('DROP TABLE video_configs')

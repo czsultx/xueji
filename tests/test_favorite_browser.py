@@ -47,7 +47,7 @@ class FavoriteBrowserTests(unittest.TestCase):
                     app.navigate(f'favfolder:{b}:课程')
                     app.video_tree.selection_set(next(iter(app.rows)))
                     app.on_video_selection()
-                    app.toggle_favorite()
+                    app.batch_favorite(False)
                     self.assertEqual(app.current_nav,'favorites')
                     self.assertEqual(len(app.folder_rows),1)
             finally:

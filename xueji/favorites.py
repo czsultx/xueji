@@ -10,6 +10,7 @@ def favorite_nodes(videos):
         nodes.setdefault(key, dict(name=video['source_name'], source_name=video['source_name'],
                                   relative_path='', kind='资料盘', parent='favorites', video_count=0,
                                   scope={'favorite': True, 'source_id': sid}))['video_count'] += 1
+        ancestors = [key]
         parent, path = key, ''
         for part in video['relative_path'].split('/')[:-1]:
             candidate = f'{path}/{part}' if path else part
@@ -19,4 +20,10 @@ def favorite_nodes(videos):
                                       relative_path=path, kind='文件夹', parent=parent, video_count=0,
                                       scope={'favorite': True, 'source_id': sid, 'folder': path}))['video_count'] += 1
             parent = key
+            ancestors.append(key)
+        if video.get('cover_id') is not None:
+            for ancestor in ancestors:
+                covers = nodes[ancestor].setdefault('cover_ids', [])
+                if len(covers) < 4:
+                    covers.append(video['cover_id'])
     return nodes

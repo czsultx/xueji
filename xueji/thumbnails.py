@@ -69,14 +69,14 @@ def validate_png(data):
         raise ValueError('缩略图像素不完整。')
 
 
-def extract_frame(path, cancelled=lambda: False, timeout=12):
+def extract_frame(path, cancelled=lambda: False, timeout=12, *, still=False):
     if cancelled():
         raise ThumbnailCancelled()
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError('视频暂不可用，请接入资料硬盘。')
     executable = find_ffmpeg()
-    for seek in ('5', '0'):
+    for seek in (('0',) if still else ('5', '0')):
         if cancelled():
             raise ThumbnailCancelled()
         command = [str(executable), '-hide_banner', '-loglevel', 'error', '-nostdin',

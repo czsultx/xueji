@@ -50,10 +50,34 @@ CREATE INDEX IF NOT EXISTS idx_tag ON tags(tag);
 CREATE TABLE IF NOT EXISTS video_configs (
  video_id INTEGER PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
  config_id TEXT NOT NULL UNIQUE, document TEXT NOT NULL);
-PRAGMA user_version=6;
+CREATE TABLE IF NOT EXISTS folder_marks (
+ source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+ path TEXT NOT NULL COLLATE NOCASE, favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1)),
+ pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)), PRIMARY KEY(source_id,path));
+CREATE TABLE IF NOT EXISTS folder_tags (
+ source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+ path TEXT NOT NULL COLLATE NOCASE, tag TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(source_id,path,tag));
+CREATE TABLE IF NOT EXISTS video_opens (
+ video_id INTEGER PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+ opens INTEGER NOT NULL CHECK(opens>=0));
+CREATE TABLE IF NOT EXISTS folder_opens (
+ source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+ path TEXT NOT NULL COLLATE NOCASE, opens INTEGER NOT NULL CHECK(opens>=0),
+ PRIMARY KEY(source_id,path));
+CREATE TABLE IF NOT EXISTS media_info (
+ video_id INTEGER PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+ size INTEGER NOT NULL, modified REAL NOT NULL, duration REAL NOT NULL CHECK(duration>=0),
+ width INTEGER NOT NULL CHECK(width>=0), height INTEGER NOT NULL CHECK(height>=0));
+CREATE TABLE IF NOT EXISTS video_like_bonus (
+ video_id INTEGER PRIMARY KEY REFERENCES favorites(video_id) ON DELETE CASCADE,
+ extra INTEGER NOT NULL CHECK(extra>0));
+CREATE TABLE IF NOT EXISTS folder_like_bonus (
+ source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE, path TEXT NOT NULL COLLATE NOCASE,
+ extra INTEGER NOT NULL CHECK(extra>0), PRIMARY KEY(source_id,path));
+PRAGMA user_version=10;
 """
-TABLES = ('sources', 'videos', 'tags', 'collections', 'collection_items', 'favorites', 'directories', 'thumbnails', 'playback', 'video_configs')
-VERSION_TABLES = {1: TABLES[:5], 2: TABLES[:6], 3: TABLES[:7], 4: TABLES[:8], 5: TABLES[:9], 6: TABLES}
+TABLES = ('sources', 'videos', 'tags', 'collections', 'collection_items', 'favorites', 'directories', 'thumbnails', 'playback', 'video_configs', 'folder_marks', 'folder_tags', 'video_opens', 'folder_opens', 'media_info', 'video_like_bonus', 'folder_like_bonus')
+VERSION_TABLES = {1: TABLES[:5], 2: TABLES[:6], 3: TABLES[:7], 4: TABLES[:8], 5: TABLES[:9], 6: TABLES[:10], 7: TABLES[:12], 8: TABLES[:14], 9: TABLES[:15], 10: TABLES}
 
 
 def clean_tags(tags):
@@ -89,7 +113,7 @@ class Store(VideoConfigs):
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA busy_timeout=5000')
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, 5, 6):
+        if version and version not in VERSION_TABLES:
             self.db.close()
             raise ValueError('数据库版本不受支持，请使用创建该存档的软件版本。')
         self.db.executescript(SCHEMA)
@@ -138,16 +162,28 @@ class Store(VideoConfigs):
             self.db.execute('UPDATE directories SET missing=1 WHERE source_id=?', (source_id,))
             self.db.executemany('''INSERT INTO directories(source_id,relative_path) VALUES (?,?)
                 ON CONFLICT(source_id,relative_path) DO UPDATE SET missing=0''', [(source_id, path) for path in folder_paths])
+            self.cache_media_info(source_id, entries)
             self.db.execute('UPDATE sources SET last_scan=? WHERE id=?',
                             (datetime.now().isoformat(timespec='seconds'), source_id))
             total, missing = self.db.execute('SELECT COUNT(*),COALESCE(SUM(missing),0) FROM videos WHERE source_id=?', (source_id,)).fetchone()
         return {'found': len(entries), 'new': total-old_count, 'missing': missing}
 
+    _media_join = ' LEFT JOIN media_info m ON m.video_id=v.id AND m.size=v.size AND m.modified=v.modified'
+
+    def cache_media_info(self, sid, entries):
+        self.db.executemany('''INSERT OR REPLACE INTO media_info
+            SELECT id,size,modified,?,?,? FROM videos WHERE source_id=? AND relative_path=? AND size=? AND modified=?''',
+            [(e.duration,e.width,e.height,sid,e.relative_path,e.size,e.modified) for e in entries
+             if getattr(e,'duration',0) or getattr(e,'width',0)])
+
     def videos(self, query='', source_id=None, folder=None, collection_id=None, tag=None, state=None, favorite=False, recursive=True):
-        sql = '''SELECT v.*,s.name AS source_name,s.root,
-                 EXISTS(SELECT 1 FROM favorites f WHERE f.video_id=v.id) AS favorite,
+        cover_column = 't.video_id AS cover_id,' if favorite else ''
+        sql = f'''SELECT v.*,m.duration,m.width,m.height,COALESCE((SELECT opens FROM video_opens WHERE video_id=v.id),0) AS opens,{cover_column}s.name AS source_name,s.root,
+                 COALESCE((SELECT 1+COALESCE(b.extra,0) FROM favorites f LEFT JOIN video_like_bonus b USING(video_id) WHERE f.video_id=v.id),0) AS favorite,
                  (SELECT json_group_array(tag) FROM tags WHERE video_id=v.id) AS tags_json
-                 FROM videos v JOIN sources s ON s.id=v.source_id'''
+                 FROM videos v JOIN sources s ON s.id=v.source_id''' + self._media_join
+        if favorite:
+            sql += self._thumbnail_join
         where, args = [], []
         if favorite:
             where.append('EXISTS(SELECT 1 FROM favorites f WHERE f.video_id=v.id)')
@@ -188,11 +224,13 @@ class Store(VideoConfigs):
         return rows
 
     def video(self, video_id):
-        row = self.db.execute('SELECT v.*,s.root,s.name AS source_name FROM videos v JOIN sources s ON v.source_id=s.id WHERE v.id=?', (video_id,)).fetchone()
+        row = self.db.execute('SELECT v.*,m.duration,m.width,m.height,s.root,s.name AS source_name FROM videos v JOIN sources s ON v.source_id=s.id' + self._media_join + ' WHERE v.id=?', (video_id,)).fetchone()
         if row is None:
             raise ValueError('视频存档不存在。')
         result = dict(row)
-        result['favorite'] = bool(self.db.execute('SELECT 1 FROM favorites WHERE video_id=?', (video_id,)).fetchone())
+        count = self.db.execute('SELECT opens FROM video_opens WHERE video_id=?',(video_id,)).fetchone()
+        result['opens'] = count[0] if count else 0
+        result['favorite'] = self.is_favorite(video_id)
         result['tags'] = [r[0] for r in self.db.execute('SELECT tag FROM tags WHERE video_id=? ORDER BY rowid', (video_id,))]
         return result
 
@@ -238,6 +276,45 @@ class Store(VideoConfigs):
             raise ValueError('学习状态无效。')
         with self.db:
             self.db.executemany('UPDATE videos SET state=? WHERE id=?', [(state, vid) for vid in video_ids])
+
+    def is_favorite(self, video_id):
+        row=self.db.execute('SELECT 1+COALESCE(extra,0) FROM favorites LEFT JOIN video_like_bonus USING(video_id) WHERE video_id=?',(video_id,)).fetchone()
+        return row[0] if row else 0
+
+    def set_like_count(self,count,*,vid=None,folder=None):
+        if type(count) is not int or not 0 <= count <= 2**63-1:
+            raise ValueError('喜欢次数必须是有效的非负整数。')
+        if (vid is None) == (folder is None):
+            raise ValueError('请选择一个视频或文件夹。')
+        with self.db:
+            if vid is not None:
+                if count:
+                    self.db.execute('INSERT OR IGNORE INTO favorites VALUES (?)',(vid,))
+                else:
+                    self.db.execute('DELETE FROM favorites WHERE video_id=?',(vid,))
+                self.db.execute('DELETE FROM video_like_bonus WHERE video_id=?',(vid,))
+                if count>1:
+                    self.db.execute('INSERT INTO video_like_bonus VALUES (?,?)',(vid,count-1))
+            else:
+                sid,path=folder
+                path=normalize_relative(path)
+                self.db.execute("""INSERT INTO folder_marks(source_id,path,favorite) VALUES (?,?,?)
+                    ON CONFLICT(source_id,path) DO UPDATE SET favorite=excluded.favorite""",(sid,path,int(count>0)))
+                self.db.execute('DELETE FROM folder_like_bonus WHERE source_id=? AND path=?',(sid,path))
+                if count>1:
+                    self.db.execute('INSERT INTO folder_like_bonus VALUES (?,?,?)',(sid,path,count-1))
+
+    def add_like(self, video_ids=(), folders=()):
+        with self.db:
+            for vid in video_ids:
+                if not self.db.execute('INSERT OR IGNORE INTO favorites VALUES (?)',(vid,)).rowcount:
+                    self.db.execute('INSERT INTO video_like_bonus VALUES (?,1) ON CONFLICT(video_id) DO UPDATE SET extra=extra+1',(vid,))
+            for sid,path in folders:
+                path=normalize_relative(path)
+                changed=self.db.execute('''INSERT INTO folder_marks(source_id,path,favorite) VALUES (?,?,1)
+                    ON CONFLICT(source_id,path) DO UPDATE SET favorite=1 WHERE favorite=0''',(sid,path)).rowcount
+                if not changed:
+                    self.db.execute('INSERT INTO folder_like_bonus VALUES (?,?,1) ON CONFLICT(source_id,path) DO UPDATE SET extra=extra+1',(sid,path))
 
     def set_favorite(self, video_ids, favorite):
         with self.db:
@@ -286,8 +363,56 @@ class Store(VideoConfigs):
         with self.db:
             self.db.executemany('DELETE FROM videos WHERE id=?', [(vid,) for vid in video_ids])
 
-    def tags(self):
-        return [(r[0], r[1]) for r in self.db.execute('SELECT tag,COUNT(*) FROM tags GROUP BY tag ORDER BY tag COLLATE NOCASE')]
+    def tags(self, source_id=None):
+        if source_id is None:
+            records = 'SELECT tag FROM tags UNION ALL SELECT tag FROM folder_tags'
+            args = ()
+        else:
+            records = """SELECT t.tag FROM tags t JOIN videos v ON v.id=t.video_id WHERE v.source_id=?
+                         UNION ALL SELECT tag FROM folder_tags WHERE source_id=?"""
+            args = (source_id,source_id)
+        query = f'SELECT tag,COUNT(*) FROM ({records}) GROUP BY tag COLLATE NOCASE ORDER BY tag COLLATE NOCASE'
+        return [tuple(row) for row in self.db.execute(query,args)]
+
+    def folder_metadata(self):
+        meta = {}
+        for sid, path, favorite, pinned in self.db.execute('SELECT f.source_id,f.path,f.favorite+COALESCE(b.extra,0),f.pinned FROM folder_marks f LEFT JOIN folder_like_bonus b USING(source_id,path)'):
+            meta[sid, path.casefold()] = dict(favorite=favorite, pinned=pinned)
+        for sid, path, tag in self.db.execute('SELECT * FROM folder_tags ORDER BY tag'):
+            meta.setdefault((sid, path.casefold()), {}).setdefault('tags', []).append(tag)
+        for sid,path,opens in self.db.execute('SELECT * FROM folder_opens'):
+            meta.setdefault((sid,path.casefold()), {})['opens'] = opens
+        return meta
+
+    def record_folder_open(self, sid, path):
+        with self.db:
+            self.db.execute('''INSERT INTO folder_opens VALUES (?,?,1) ON CONFLICT(source_id,path)
+                DO UPDATE SET opens=opens+1''', (sid,normalize_relative(path)))
+
+    def record_video_open(self, video_id):
+        with self.db:
+            self.db.execute('''INSERT INTO video_opens VALUES (?,1) ON CONFLICT(video_id)
+                DO UPDATE SET opens=opens+1''', (video_id,))
+
+    def mark_folders(self, folders, field, value):
+        if field not in ('favorite', 'pinned'):
+            raise ValueError('无效的文件夹标记。')
+        with self.db:
+            if field=='favorite' and not value:
+                self.db.executemany('DELETE FROM folder_like_bonus WHERE source_id=? AND path=?',folders)
+            self.db.executemany(f'''INSERT INTO folder_marks(source_id,path,{field}) VALUES (?,?,?)
+                ON CONFLICT(source_id,path) DO UPDATE SET {field}=excluded.{field}''',
+                [(sid, normalize_relative(path), int(value)) for sid, path in folders])
+
+    def tag_folders(self, folders, tags, replace=False):
+        tags = clean_tags(tags)
+        with self.db:
+            for sid, path in folders:
+                path = normalize_relative(path)
+                if replace:
+                    self.db.execute('DELETE FROM folder_tags WHERE source_id=? AND path=?', (sid,path))
+                self.db.executemany('INSERT OR IGNORE INTO folder_tags VALUES (?,?,?)',
+                                    [(sid,path,tag) for tag in tags])
 
     def folders(self, source_id):
         folders = {}
@@ -305,6 +430,20 @@ class Store(VideoConfigs):
                 include(row[0].rsplit('/', 1)[0])
         return sorted(folders.values(), key=str.casefold)
 
+    _thumbnail_join = ''' LEFT JOIN thumbnails t ON t.video_id=v.id AND t.size=v.size
+                          AND t.modified=v.modified AND t.relative_path=v.relative_path COLLATE NOCASE'''
+
+    def navigation_covers(self):
+        covers = {}
+        query = 'SELECT v.source_id,v.relative_path,t.video_id FROM videos v' + self._thumbnail_join
+        for sid,path,vid in self.db.execute(query+' WHERE t.video_id IS NOT NULL ORDER BY v.source_id,v.relative_path'):
+            parent = path.rpartition('/')[0]
+            while parent:
+                covers.setdefault((sid,parent.casefold()),vid)
+                parent = parent.rpartition('/')[0]
+            covers.setdefault((sid,''),vid)
+        return covers
+
     def child_folders(self, source_id, folder=''):
         prefix = normalize_relative(folder) + '/' if folder else ''
         children = {}
@@ -313,15 +452,18 @@ class Store(VideoConfigs):
                 continue
             remainder = path[len(prefix):]
             if remainder and '/' not in remainder:
-                children[remainder.casefold()] = {'name': remainder, 'relative_path': path, 'video_count': 0}
-        for row in self.db.execute('SELECT relative_path FROM videos WHERE source_id=?', (source_id,)):
-            path = row[0]
+                children[remainder.casefold()] = {'name': remainder, 'relative_path': path, 'video_count': 0, 'cover_ids': []}
+        sql = 'SELECT v.relative_path,t.video_id FROM videos v' + self._thumbnail_join
+        for path, cover_id in self.db.execute(sql + ' WHERE v.source_id=? ORDER BY v.relative_path', (source_id,)):
             if path.casefold().startswith(prefix.casefold()):
                 remainder = path[len(prefix):]
                 if '/' in remainder:
                     key = remainder.split('/', 1)[0].casefold()
                     if key in children:
-                        children[key]['video_count'] += 1
+                        child = children[key]
+                        child['video_count'] += 1
+                        if cover_id is not None and len(child['cover_ids']) < 4:
+                            child['cover_ids'].append(cover_id)
         return sorted(children.values(), key=lambda item: item['name'].casefold())
 
     def collections(self):
@@ -464,6 +606,11 @@ class Store(VideoConfigs):
                         raise ValueError('备份包含未规范化的视频路径。')
                     if record['state'] not in STATES or record['missing'] not in (0, 1) or record['size'] < 0:
                         raise ValueError('备份中的视频状态或文件大小无效。')
+                elif table in ('folder_marks', 'folder_tags', 'folder_opens', 'folder_like_bonus'):
+                    if normalize_relative(record['path']) != record['path']:
+                        raise ValueError('文件夹路径无效。')
+                    if table == 'folder_tags' and clean_tags([record['tag']]) != [record['tag']]:
+                        raise ValueError('文件夹标签无效。')
                 elif table == 'tags':
                     if clean_tags([record['tag']]) != [record['tag']]:
                         raise ValueError('备份中的标签无效。')

@@ -16,9 +16,13 @@ class Gallery(ttk.Frame):
         self.job = None
         self.images = []
         self.anchor = None
+        self.pending_fraction = None
         self.pending_item = None
         self.canvas.bind('<Configure>', self.schedule)
         self.canvas.bind('<MouseWheel>', self.wheel)
+        self.canvas.bind('<Button-1>', self.click_card)
+        self.canvas.bind('<Double-1>', self.open_card)
+        self.canvas.bind('<Button-3>', self.card_menu)
         self.canvas.bind('<Return>', lambda _: self.app.activate_selection())
         self.canvas.bind('<BackSpace>', lambda _: self.app.go_parent())
         self.canvas.bind('<Control-a>', self.select_all)
@@ -67,6 +71,38 @@ class Gallery(ttk.Frame):
             self.app.toggle_favorite()
         self.schedule()
 
+    def hit(self, event):
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        for shape in reversed(self.canvas.find_overlapping(x, y, x, y)):
+            for tag in self.canvas.gettags(shape):
+                kind, _, item = tag.partition(':')
+                if kind in ('card', 'heart'):
+                    return kind, item
+        return None, None
+
+    def click_card(self, event):
+        kind, item = self.hit(event)
+        if item:
+            self.choose(item, event, favorite=kind == 'heart')
+        return 'break'
+
+    def open_card(self, event):
+        kind, item = self.hit(event)
+        if kind == 'heart':
+            self.choose(item,event,favorite=True)
+        elif kind == 'card':
+            self.app.video_tree.selection_set(item)
+            self.app.video_tree.focus(item)
+            self.app.on_video_selection()
+            if self.app.video_tree.selection() == (item,):
+                self.app.activate_selection()
+        return 'break'
+
+    def card_menu(self, event):
+        _, item = self.hit(event)
+        self.app.folder_menu(item, event)
+        return 'break'
+
     def select_all(self, _):
         self.app.video_tree.selection_set(list(self.app.rows))
         self.app.on_video_selection()
@@ -93,7 +129,30 @@ class Gallery(ttk.Frame):
         r = 14
         return self.canvas.create_polygon(x+r,y,x+w-r,y,x+w,y,x+w,y+r,x+w,y+h-r,
             x+w,y+h,x+w-r,y+h,x+r,y+h,x,y+h,x,y+h-r,x,y+r,x,y,
-            smooth=True, fill=fill, outline=outline, width=2, tags=tag)
+            smooth=True, fill=fill, outline=outline, width=2, tags=(tag,))
+
+    def draw_folder_cover(self, folder, cx, cy, tag):
+        covers = []
+        for video_id in folder.get('cover_ids', ()):
+            images = self.app.cached_image(video_id)
+            if images:
+                covers.append(images[0])
+        if not covers:
+            self.canvas.create_rectangle(cx-32, cy-24, cx-2, cy-12,
+                                         fill='#B5C0F1', outline='', tags=(tag,))
+            self.rounded(cx-32, cy-16, 68, 48, '#CDD5F8', tag=tag)
+            return
+        for index, cover in enumerate(covers):
+            px, py = cx, cy
+            if len(covers) > 1:
+                cover = cover.subsample(2)
+                row, column = divmod(index, 2)
+                if column or index+1 < len(covers):
+                    px += 64 if column else -64
+                if len(covers) > 2:
+                    py += 36 if row else -36
+            self.images.append(cover)
+            self.canvas.create_image(px, py, image=cover, tags=(tag,))
 
     def draw(self):
         self.job = None
@@ -108,10 +167,16 @@ class Gallery(ttk.Frame):
         card_width = (width - 16 * columns) / columns
         height = math.ceil(len(items) / columns) * 262
         canvas.configure(scrollregion=(0, 0, width, max(height, canvas.winfo_height())), yscrollincrement=1)
+        restoring = self.pending_fraction is not None
+        if restoring:
+            canvas.yview_moveto(self.pending_fraction)
+            self.pending_fraction = None
         if self.pending_item in items:
             y = (items.index(self.pending_item) // columns) * 262
             top = canvas.canvasy(0)
-            if y < top:
+            if restoring and y < top + canvas.winfo_height() and y + 262 > top:
+                pass
+            elif y < top:
                 canvas.yview_moveto(y / max(height, 1))
             elif y + 262 > top + canvas.winfo_height():
                 canvas.yview_moveto(max(0, y + 262 - canvas.winfo_height()) / max(height, 1))
@@ -133,10 +198,10 @@ class Gallery(ttk.Frame):
                 self.rounded(x+10, y+10, card_width-20, 144, '#EDF1FA', tag=tag)
                 if image:
                     self.images.append(image[0])
-                    canvas.create_image(x+card_width/2, y+82, image=image[0], tags=tag)
+                    canvas.create_image(x+card_width/2, y+82, image=image[0], tags=(tag,))
                 else:
-                    canvas.create_text(x+card_width/2, y+69, text='▷', fill='#9FAEE0', font=('Segoe UI', 32), tags=tag)
-                    canvas.create_text(x+card_width/2, y+118, text='接入硬盘后可补充画面', fill='#8993A9', font=('Microsoft YaHei UI',9), tags=tag)
+                    canvas.create_text(x+card_width/2, y+69, text='▷', fill='#9FAEE0', font=('Segoe UI', 32), tags=(tag,))
+                    canvas.create_text(x+card_width/2, y+118, text='接入硬盘后可补充画面', fill='#8993A9', font=('Microsoft YaHei UI',9), tags=(tag,))
                 name, subtitle = row['name'], ' · '.join(row['tags']) or '暂无标签'
                 meta = row['source_name'] + '   /   ' + row['state']
                 if row['missing']:
@@ -144,21 +209,32 @@ class Gallery(ttk.Frame):
             else:
                 folder = app.folder_rows[item]
                 self.rounded(x+10,y+10,card_width-20,144,'#F1F3FE',tag=tag)
-                canvas.create_rectangle(x+card_width/2-32,y+58,x+card_width/2-2,y+70,fill='#B5C0F1',outline='',tags=tag)
-                self.rounded(x+card_width/2-32,y+66,68,48,'#CDD5F8',tag=tag)
+                self.draw_folder_cover(folder, x+card_width/2, y+82, tag)
                 name, subtitle = folder['name'], f'{folder["video_count"]} 个视频 · 含子目录'
+                name = ('↑ ' if folder.get('pinned') else '') + name
+                if folder.get('tags'):
+                    subtitle = ' · '.join('#'+tag_name for tag_name in folder['tags']) + ' · ' + subtitle
                 meta = folder.get('kind', '文件夹') + '   /   双击进入'
+            if row:
+                canvas.create_rectangle(x+10,y+132,x+card_width-10,y+154,fill='#344259',outline='',tags=(tag,))
+                canvas.create_text(x+card_width/2,y+143,text=app.media_summary(row),fill='white',
+                                   font=('Microsoft YaHei UI',9),tags=(tag,))
+                meta = f'打开 {row.get("opens",0)} 次 · ' + meta
+            elif folder['relative_path']:
+                meta = f'进入 {folder.get("opens",0)} 次 · ' + meta
+            kind = '视频' if row else folder.get('kind', '文件夹')
+            self.rounded(x+16, y+16, 58, 25, '#344259', tag=tag)
+            canvas.create_text(x+45, y+28, text=kind, fill='white',
+                               font=('Microsoft YaHei UI', 9, 'bold'), tags=(tag,))
             # Clip to two text lines without allowing long names to overlap metadata.
             short = name if len(name) <= 32 else name[:30]+'…'
             canvas.create_text(x+16,y+167,text=short,anchor='nw',width=card_width-32,
-                               font=('Microsoft YaHei UI',11,'bold'),fill='#25324A',tags=tag)
-            canvas.create_text(x+16,y+209,text=subtitle[:30],anchor='nw',font=('Microsoft YaHei UI',9),fill='#78849B',tags=tag)
-            canvas.create_text(x+16,y+227,text=meta[:36],anchor='nw',font=('Microsoft YaHei UI',8),fill='#9AA4B6',tags=tag)
-            canvas.tag_bind(tag,'<Button-1>',lambda event, key=item:self.choose(key,event))
-            canvas.tag_bind(tag,'<Double-1>',lambda event:self.app.activate_selection())
-            if row:
+                               font=('Microsoft YaHei UI',11,'bold'),fill='#25324A',tags=(tag,))
+            canvas.create_text(x+16,y+209,text=subtitle[:30],anchor='nw',font=('Microsoft YaHei UI',9),fill='#78849B',tags=(tag,))
+            canvas.create_text(x+16,y+227,text=meta[:36],anchor='nw',font=('Microsoft YaHei UI',8),fill='#9AA4B6',tags=(tag,))
+            if row or folder['relative_path']:
+                liked = row['favorite'] if row else folder.get('favorite')
                 heart = 'heart:'+item
                 self.rounded(x+card_width-45,y+16,30,28,'white',tag=heart)
-                canvas.create_text(x+card_width-30,y+30,text='♥' if row['favorite'] else '♡',
-                                   fill='#E97C91' if row['favorite'] else '#8490AC',font=('Segoe UI',16),tags=heart)
-                canvas.tag_bind(heart,'<Button-1>',lambda event,key=item:self.choose(key,event,True))
+                canvas.create_text(x+card_width-30,y+30,text=f'♥{liked}' if liked else '♡',
+                                   fill='#E97C91' if liked else '#8490AC',font=('Segoe UI',16),tags=(heart,))

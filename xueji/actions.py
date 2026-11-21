@@ -36,6 +36,15 @@ class Actions:
     def selected_ids(self):
         return [int(item) for item in self.video_tree.selection() if item in self.rows]
 
+    def selected_folders(self):
+        return [(folder['source_id'], folder['relative_path']) for item in self.video_tree.selection()
+                if (folder := self.folder_rows.get(item)) and folder['relative_path']]
+
+    @guarded
+    def pin_folders(self, pinned):
+        self.store.mark_folders(self.selected_folders(), 'pinned', pinned)
+        self.refresh_all()
+
     def choose_source(self):
         sid = self.scope.get('source_id')
         if sid is not None:
@@ -190,17 +199,28 @@ class Actions:
     @guarded
     def batch_tags(self):
         ids = self.selected_ids()
-        if not ids:
+        folders = self.selected_folders()
+        if not ids and not folders:
             return
         self.flush_editor()
         result = TagDialog(self.root, [tag for tag, _ in self.store.tags()], batch=True).result
         if result:
-            self.store.add_tags(ids, result)
+            self.store.tag_folders(folders, result)
+            if ids:
+                self.store.add_tags(ids, result)
             self.refresh_all()
-            self.notice(f'已为 {len(ids)} 个视频添加标签。')
+            self.notice(f'已为 {len(ids)+len(folders)} 项添加标签。')
 
     @guarded
     def choose_tags(self):
+        folders = self.selected_folders()
+        if folders and len(self.video_tree.selection()) == 1:
+            item = self.folder_rows[self.video_tree.selection()[0]]
+            result = TagDialog(self.root, [tag for tag, _ in self.store.tags()], initial=item.get('tags', [])).result
+            if result is not None:
+                self.store.tag_folders(folders, result, replace=True)
+                self.refresh_all()
+            return
         ids = self.selected_ids()
         if len(ids) != 1:
             return
@@ -214,23 +234,20 @@ class Actions:
 
     @guarded
     def toggle_favorite(self):
-        ids = self.selected_ids()
-        if len(ids) != 1:
-            return
-        self.flush_editor()
-        favorite = not self.store.video(ids[0])['favorite']
-        self.store.set_favorite(ids, favorite)
-        self.refresh_all()
-        self.notice('已加入“我喜欢的”。' if favorite else '已取消喜欢。')
+        self.batch_favorite(True)
 
     @guarded
     def batch_favorite(self, favorite):
         ids = self.selected_ids()
-        if ids:
+        folders = self.selected_folders()
+        if ids or folders:
             self.flush_editor()
-            self.store.set_favorite(ids, favorite)
+            if favorite:
+                self.store.add_like(ids,folders)
+            else:
+                self.store.mark_folders(folders,'favorite',False)
+                self.store.set_favorite(ids,False)
             self.refresh_all()
-            self.notice(f'已为 {len(ids)} 个视频' + ('标记喜欢。' if favorite else '取消喜欢。'))
 
     @guarded
     def batch_state(self):
@@ -335,6 +352,7 @@ class Actions:
         elif target.suffix.lower() in VIDEO_EXTENSIONS:
             if external:
                 os.startfile(str(target))
+                self.record_video_open(video['id'])
             else:
                 from .player import Player
                 try:

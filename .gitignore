@@ -14,3 +14,4 @@ dist/
 .env.*
 !.env.example
 *.log
+/video-versions.html

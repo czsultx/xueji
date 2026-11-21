@@ -32,6 +32,7 @@ class MPV:
             'mpv_create': ([],c.c_void_p),
             'mpv_initialize': ([c.c_void_p],c.c_int),
             'mpv_set_option_string': ([c.c_void_p,c.c_char_p,c.c_char_p],c.c_int),
+            'mpv_command': ([c.c_void_p,c.POINTER(c.c_char_p)],c.c_int),
             'mpv_command_async': ([c.c_void_p,c.c_uint64,c.POINTER(c.c_char_p)],c.c_int),
             'mpv_observe_property': ([c.c_void_p,c.c_uint64,c.c_char_p,c.c_int],c.c_int),
             'mpv_wait_event': ([c.c_void_p,c.c_double],c.POINTER(Event)),
@@ -76,6 +77,10 @@ class MPV:
         self.sequence+=1
         self.check(self.lib.mpv_command_async(self.handle,self.sequence,argv))
         self.pending[self.sequence]=args[0]
+
+    def screenshot(self,path):
+        args=(c.c_char_p*4)(b'screenshot-to-file',str(path).encode('utf-8'),b'video',None)
+        self.check(self.lib.mpv_command(self.handle,args))
 
     def load(self,path,start=0):
         self.values.clear()

@@ -10,6 +10,37 @@ from xueji.scanner import ScanEntry
 
 
 class GalleryTests(unittest.TestCase):
+    def test_real_double_click_after_card_redraw(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / 'library.sqlite3')
+            sid = store.add_source('disk', temp)
+            folder = 'Unit 1 [intro] {A}'
+            store.apply_scan(sid, [ScanEntry(folder+'/first clip.mp4', 1, 0)])
+            root = tk.Tk()
+            try:
+                app = Application(root, store)
+                app.navigate(f'source:{sid}')
+                root.update()
+                canvas = app.gallery.canvas
+
+                def double_click(start):
+                    for timestamp in (start, start+80):
+                        canvas.event_generate('<Motion>', x=65, y=85)
+                        canvas.event_generate('<ButtonPress-1>', x=65, y=85, time=timestamp)
+                        canvas.event_generate('<ButtonRelease-1>', x=65, y=85, time=timestamp+10)
+                        root.update()
+
+                double_click(1000)
+                self.assertEqual(app.scope.get('folder'), folder)
+                with patch.object(app, 'open_video') as play:
+                    double_click(3000)
+                    play.assert_called_once()
+                    self.assertEqual(app.selected_ids(), [store.videos()[0]['id']])
+            finally:
+                root.destroy()
+                store.close()
+
     def test_cards_select_favorite_navigate_and_toggle_details(self):
         with tempfile.TemporaryDirectory() as temp:
             store = Store(Path(temp) / 'catalog.sqlite3')
