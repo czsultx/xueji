@@ -137,9 +137,11 @@ class Actions:
         window.geometry(f'+{self.root.winfo_rootx()+200}+{self.root.winfo_rooty()+160}')
         window.grab_set()
 
+        cached_media = self.store.media_cache(sid)
+
         def worker():
             try:
-                entries = scan(source['root'], cancelled.is_set, lambda count: events.put(('progress', count)))
+                entries = scan(source['root'], cancelled.is_set, lambda count: events.put(('progress', count)), cached_media=cached_media)
                 events.put(('done', entries))
             except Exception as exc:
                 events.put(('error', exc))
@@ -163,7 +165,9 @@ class Actions:
                         try:
                             result = self.store.apply_scan(sid, value)
                             self.refresh_all()
-                            self.notice(f'存档已更新：发现 {result["found"]:,} 个视频，新增 {result["new"]:,} 个，上次扫描未找到 {result["missing"]:,} 个。')
+                            skipped = getattr(value, 'skipped', 0)
+                            skip_note = f'，跳过 {skipped} 个无权限项' if skipped else ''
+                            self.notice(f'存档已更新：发现 {result["found"]:,} 个视频，新增 {result["new"]:,} 个，上次扫描未找到 {result["missing"]:,} 个{skip_note}。')
                             self.generate_thumbnails(sid=sid, announce=False)
                         except (ValueError, sqlite3.Error) as exc:
                             messagebox.showerror('保存失败', f'{exc}\n原存档保持不变。', parent=self.root)

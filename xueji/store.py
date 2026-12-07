@@ -112,6 +112,11 @@ class Store(VideoConfigs):
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA busy_timeout=5000')
+        try:
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=NORMAL')
+        except sqlite3.OperationalError:
+            pass
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version and version not in VERSION_TABLES:
             self.db.close()
@@ -119,6 +124,10 @@ class Store(VideoConfigs):
         self.db.executescript(SCHEMA)
 
     def close(self):
+        try:
+            self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except sqlite3.Error:
+            pass
         self.db.close()
 
     def add_source(self, name, root):
@@ -175,6 +184,28 @@ class Store(VideoConfigs):
             SELECT id,size,modified,?,?,? FROM videos WHERE source_id=? AND relative_path=? AND size=? AND modified=?''',
             [(e.duration,e.width,e.height,sid,e.relative_path,e.size,e.modified) for e in entries
              if getattr(e,'duration',0) or getattr(e,'width',0)])
+
+    def media_cache(self, source_id):
+        rows = self.db.execute('''SELECT v.relative_path,v.size,v.modified,m.duration,m.width,m.height
+            FROM videos v JOIN media_info m ON m.video_id=v.id AND m.size=v.size AND m.modified=v.modified
+            WHERE v.source_id=?''', (source_id,))
+        return {(rel.casefold(), size, mod): (dur, w, h) for rel, size, mod, dur, w, h in rows}
+
+    def missing_media_info_count(self, source_id=None, folder=''):
+        sql = '''SELECT v.relative_path FROM videos v
+                 LEFT JOIN media_info m ON m.video_id=v.id AND m.size=v.size AND m.modified=v.modified
+                 WHERE v.missing=0 AND (m.video_id IS NULL OR m.duration<=0 OR m.width<=0 OR m.height<=0)'''
+        args = ()
+        if source_id is not None:
+            sql += ' AND v.source_id=?'
+            args = (source_id,)
+        folder_cf = folder.casefold()
+        count = 0
+        for (rel,) in self.db.execute(sql, args):
+            if source_id is not None and rel.rpartition('/')[0].casefold() != folder_cf:
+                continue
+            count += 1
+        return count
 
     def videos(self, query='', source_id=None, folder=None, collection_id=None, tag=None, state=None, favorite=False, recursive=True):
         cover_column = 't.video_id AS cover_id,' if favorite else ''

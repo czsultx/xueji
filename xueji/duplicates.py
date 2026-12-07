@@ -20,7 +20,7 @@ def duration_text(ms):
     return f'{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}.{fraction:03}'
 
 
-def candidates(db, precision, source_id=None, folder=''):
+def candidates(db, precision, source_id=None, folder='', *, same_resolution=False):
     query = """SELECT s.id,s.root,v.relative_path,v.size,m.duration,m.width,m.height,v.id,v.modified
                FROM videos v JOIN sources s ON s.id=v.source_id
                JOIN media_info m ON m.video_id=v.id AND m.size=v.size AND m.modified=v.modified
@@ -37,5 +37,6 @@ def candidates(db, precision, source_id=None, folder=''):
         ms = round(seconds*1000)
         bucket = int(seconds) if precision == 'seconds' else ms
         groups[sid,parent,bucket].append(Candidate(Path(root)/relative,size,width,height,ms,video_id,modified))
-    return [(key, sorted(rows,key=lambda r:(-r[2]*r[3],r[0].name.casefold())))
-            for key,rows in sorted(groups.items()) if len({(r[2],r[3]) for r in rows})>1]
+    return [(key, sorted(rows,key=lambda r:(-r[2]*r[3],-r[1],r[0].name.casefold())))
+            for key,rows in sorted(groups.items())
+            if (len(rows) > 1 if same_resolution else len({(r[2],r[3]) for r in rows}) > 1)]

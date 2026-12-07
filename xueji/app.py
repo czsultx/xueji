@@ -1,4 +1,7 @@
 """Chinese native desktop interface for an offline catalog."""
+import json
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import ttk, messagebox
 from pathlib import Path, PurePosixPath
@@ -51,18 +54,24 @@ class Application(Actions, ThumbnailUI):
         self.folder_rows = {}
         self.sort_column = None
         self.sort_reverse = False
+        self.prefs = self.load_prefs()
         self.init_images()
         self.setup_style()
         root.title('学迹 · 本地学习资料库')
         root.configure(background=BG)
         width = min(1460, root.winfo_screenwidth()-80)
         height = min(920, root.winfo_screenheight()-90)
-        root.geometry(f'{width}x{height}')
+        saved_geom = self.prefs.get('window_geometry')
+        root.geometry(saved_geom if isinstance(saved_geom, str) and 'x' in saved_geom else f'{width}x{height}')
         root.minsize(1100, 690)
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.build_menu()
         self.build_header()
         self.build_body()
+        if self.prefs.get('gallery_mode') is False:
+            self.toggle_view()
+        if self.prefs.get('details_visible') is True:
+            self.toggle_details()
         self.status_var = tk.StringVar(value='本机存档已就绪 · 硬盘离线时也可浏览和整理')
         footer = ttk.Frame(root, padding=(22, 10))
         footer.pack(side='bottom', fill='x', before=self.body)
@@ -71,6 +80,48 @@ class Application(Actions, ThumbnailUI):
         root.bind('<Control-s>', lambda _: self.save_details())
         root.bind('<F5>', lambda _: self.scan_source())
         self.refresh_all()
+
+    def _prefs_path(self):
+        return self.store.path.parent / 'ui-prefs.json'
+
+    def load_prefs(self):
+        try:
+            with self._prefs_path().open('r', encoding='utf-8') as stream:
+                data = json.load(stream)
+                return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_prefs(self):
+        path = self._prefs_path()
+        try:
+            if self.store.is_source_location(path):
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self.prefs, ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError:
+            pass
+
+    def open_mobile_link(self):
+        roots = []
+        if getattr(sys, 'frozen', False):
+            exe_dir = Path(sys.executable).parent
+            roots.extend([exe_dir, exe_dir / 'mobile', exe_dir.parent / 'mobile'])
+        else:
+            roots.append(Path(__file__).resolve().parents[1] / 'mobile')
+        for folder in roots:
+            for name in ('XueJi-Android-Link.exe', 'XueJi-Android-Link-1.3.exe', 'XueJi-Android-Link-1.2.exe'):
+                candidate = folder / name
+                if candidate.is_file():
+                    subprocess.Popen([str(candidate)], cwd=str(folder))
+                    self.notice('已打开手机连接窗口（局域网共享）。')
+                    return
+        script = Path(__file__).resolve().parents[1] / 'mobile' / 'share.py'
+        if not getattr(sys, 'frozen', False) and script.is_file():
+            subprocess.Popen([sys.executable, str(script)], cwd=str(script.parent))
+            self.notice('已启动手机连接服务（局域网共享）。')
+            return
+        messagebox.showinfo('未找到手机连接组件', '请将 XueJi-Android-Link.exe 放在程序同目录或 mobile 目录中再试。', parent=self.root)
 
     def setup_style(self):
         # Match the pixel-based layout to a consistent baseline at Windows DPI.
@@ -127,6 +178,8 @@ class Application(Actions, ThumbnailUI):
         backups.add_command(label='导出备份…', command=self.export_backup)
         backups.add_command(label='恢复备份…', command=self.restore_backup)
         menu.add_cascade(label='备份', menu=backups)
+        menu.add_separator()
+        menu.add_command(label='手机连接（局域网共享）…', command=self.open_mobile_link)
         menu.add_command(label='使用说明', command=self.about)
         self.app_menu = menu
 
@@ -173,7 +226,8 @@ class Application(Actions, ThumbnailUI):
         canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window, width=event.width))
 
         def wheel(event):
-            if (str(event.widget).startswith(str(detail)) and not isinstance(event.widget, tk.Text)
+            if (detail.winfo_exists() and event.widget.winfo_toplevel() == self.root
+                    and str(event.widget).startswith(str(detail)) and not isinstance(event.widget, tk.Text)
                     and detail.winfo_height() > canvas.winfo_height()):
                 canvas.yview_scroll(-int(event.delta / 120), 'units')
                 return 'break'
@@ -238,6 +292,7 @@ class Application(Actions, ThumbnailUI):
         self.search_var = tk.StringVar()
         self.search = ttk.Entry(search_row, textvariable=self.search_var)
         self.search.pack(side='left', fill='x', expand=True)
+        self.search.bind('<Escape>', lambda _: (self.search_var.set(''), 'break')[1])
         self.search_var.trace_add('write', self.schedule_search)
         ttk.Button(search_row, text='清空', command=lambda: self.search_var.set(''), width=4).pack(side='left', padx=(5, 8))
         self.filter_state = tk.StringVar(value='全部状态')
@@ -298,6 +353,10 @@ class Application(Actions, ThumbnailUI):
         self.video_tree.bind('<Double-1>', self.double_click)
         self.video_tree.bind('<Return>', lambda _: self.activate_selection())
         self.video_tree.bind('<BackSpace>', lambda _: self.go_parent())
+        self.video_tree.bind('<Control-c>', lambda _: self.gallery.shortcut_copy())
+        self.video_tree.bind('<Control-x>', lambda _: self.gallery.shortcut_cut())
+        self.video_tree.bind('<Control-v>', lambda _: self.gallery.shortcut_paste())
+        self.video_tree.bind('<Delete>', lambda _: self.gallery.shortcut_delete())
         self.empty = tk.Frame(area, background='white', padx=12, pady=14)
         self.empty_title = tk.Label(self.empty, text='让学习资料，有迹可循', font=('Microsoft YaHei UI', 16, 'bold'), background='white', foreground=INK)
         self.empty_title.pack(pady=(0, 10))
@@ -421,9 +480,8 @@ class Application(Actions, ThumbnailUI):
             scope,_ = self.nav_map.get(item,({},''))
             vid = self.nav_covers.get((scope.get('source_id'),scope.get('folder','').casefold()))
             if vid:
-                photos = self.cached_image(vid)
-                if photos:
-                    preview = photos[0].subsample(5)
+                preview = self.cached_variant(vid, 5)
+                if preview:
                     self.nav_images[item] = preview
                     self.nav.item(item,image=preview)
 
@@ -505,7 +563,7 @@ class Application(Actions, ThumbnailUI):
         self.flush_editor()
         if self.player and self.player.winfo_exists():
             self.player.sync_like()
-        self.thumbnail_images.clear()
+        self.clear_image_caches()
         self.refresh_nav()
         self.refresh_stats()
         self.refresh_videos()
@@ -575,7 +633,7 @@ class Application(Actions, ThumbnailUI):
             self.video_tree.delete(*children)
         for item, folder in self.folder_rows.items():
             kind = folder.get('kind', '文件夹')
-            source_name = folder.get('source_name') or self.store.source(sid)['name']
+            source_name = folder.get('source_name') or (self.store.source(sid)['name'] if sid is not None else '')
             self.video_tree.insert('', 'end', iid=item, values=(('↑ ' if folder.get('pinned') else '') + (f'♥{folder["favorite"]} ' if folder.get('favorite') else '') + f'▸  {folder["name"]}', ' · '.join(folder.get('tags', [])) or f'{kind} · {folder["video_count"]} 个视频' , (f'进入 {folder.get("opens",0)} 次' if folder['relative_path'] else '—'), source_name), tags=('folder',))
         for index, row in enumerate(rows):
             self.video_tree.insert('', 'end', iid=str(row['id']), image=self.placeholder, values=self.row_values(row), tags=(('odd',) if index % 2 else ()) + (('missing',) if row['missing'] else ()))
@@ -808,12 +866,13 @@ class Application(Actions, ThumbnailUI):
             if value is None:
                 current=(self.store.is_favorite(video_id) if folder is None else
                          self.folder_meta.get((folder[0],folder[1].casefold()),{}).get('favorite',0))
-                value=askinteger('自定义喜欢次数','喜欢次数（0 表示不喜欢）',parent=menu.winfo_toplevel(),
+                owner = player if (player and player.winfo_exists()) else self.root
+                value=askinteger('自定义喜欢次数','喜欢次数（0 表示不喜欢）',parent=owner,
                                  initialvalue=current,minvalue=0,maxvalue=2**63-1)
                 if value is None:
                     return
             self.flush_editor()
-            if player and (player.before_like is None or player.before_like_video!=video_id):
+            if player and (player.before_like is None or getattr(player,'before_like_video',None)!=video_id):
                 player.remember_before_like(video_id)
                 player.before_like_video=video_id
             self.store.set_like_count(value,vid=video_id,folder=folder)
@@ -864,8 +923,13 @@ class Application(Actions, ThumbnailUI):
     def paste_into(self,sid,path):
         from .file_ops import paste_files
         self.flush_editor()
+        def release_player(moving_paths):
+            if self.player and self.player.winfo_exists() and self.player.current:
+                playing = (Path(self.player.current['root']) / self.player.current['relative_path']).resolve()
+                if any(playing == p or playing.is_relative_to(p) for p in moving_paths):
+                    self.close_player()
         try:
-            count=paste_files(self.store,sid,path,self.root.winfo_id())
+            count=paste_files(self.store,sid,path,self.root.winfo_id(),on_before_move=release_player)
         finally:
             self.refresh_all()
         self.notice(f'粘贴完成：{count} 项。')
@@ -955,6 +1019,14 @@ class Application(Actions, ThumbnailUI):
         except Exception as exc:
             messagebox.showerror('修改未保存', f'{exc}\n请保存修改后再退出。', parent=self.root)
             return
+        try:
+            if self.root.state() == 'normal':
+                self.prefs['window_geometry'] = self.root.geometry()
+            self.prefs['gallery_mode'] = self.gallery_mode
+            self.prefs['details_visible'] = self.details_visible
+            self.save_prefs()
+        except tk.TclError:
+            pass
         if self.scan_active:
             self.cancel_scan()
         self.close_player()

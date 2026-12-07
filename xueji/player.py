@@ -29,14 +29,20 @@ class Player(tk.Toplevel):
         self.closed=False
         self.dragging=False
         self.full=False
+        self.full_dock_shown=False
+        self.full_dock_until=0.0
         self.job=None
         self.last_save=time.monotonic()
+        self.load_started=0.0
         self.position=0
         self.duration=0
+        self.muted=False
         self.playlist=[]
         self.before_like=None
+        self.before_like_video=None
         self.title('学迹 · 学习播放')
-        self.geometry('1160x740')
+        prefs=getattr(app,'prefs',{})
+        self.geometry(prefs.get('player_geometry','1160x740'))
         self.minsize(960,600)
         self.configure(bg='#F5F7FB')
         self.protocol('WM_DELETE_WINDOW',self.close)
@@ -49,6 +55,14 @@ class Player(tk.Toplevel):
             self.bind('<space>',self.space)
             self.bind('<Left>',lambda event:self.seek_key(event,-5))
             self.bind('<Right>',lambda event:self.seek_key(event,5))
+            self.bind('<Up>',lambda event:self.volume_key(event,5))
+            self.bind('<Down>',lambda event:self.volume_key(event,-5))
+            self.bind('<KeyPress-f>',lambda event:self.fullscreen_key(event))
+            self.bind('<KeyPress-F>',lambda event:self.fullscreen_key(event))
+            self.bind('<KeyPress-m>',lambda event:self.mute_key(event))
+            self.bind('<KeyPress-M>',lambda event:self.mute_key(event))
+            self.send('set','volume',float(self.volume.get()))
+            self.send('set','speed',self.speed.get())
             self.load(video_id)
             self.job=self.after(100,self.tick)
         except Exception:
@@ -71,8 +85,11 @@ class Player(tk.Toplevel):
         self.body.add(self.side,weight=0)
         self.surface=tk.Frame(left,bg='#10131B',width=760,height=420,takefocus=True)
         self.surface.pack(fill='both',expand=True)
+        self.surface.bind('<Button-1>',lambda _:self.surface.focus_set())
         self.surface.bind('<Double-1>',lambda _:self.toggle_fullscreen())
-        progress=ttk.Frame(left,padding=(4,10,4,0))
+        self.dock=ttk.Frame(left)
+        self.dock.pack(fill='x')
+        progress=ttk.Frame(self.dock,padding=(4,10,4,0))
         progress.pack(fill='x')
         self.progress=tk.DoubleVar(value=0)
         self.seek=ttk.Scale(progress,from_=0,to=1,variable=self.progress)
@@ -82,13 +99,13 @@ class Player(tk.Toplevel):
         self.seek.bind('<ButtonRelease-1>',self.seek_release)
         self.seek.bind('<KeyRelease-Left>',self.seek_keyboard)
         self.seek.bind('<KeyRelease-Right>',self.seek_keyboard)
-        timing=ttk.Frame(left,padding=(4,2,4,8))
+        timing=ttk.Frame(self.dock,padding=(4,2,4,8))
         timing.pack(fill='x')
         self.time_var=tk.StringVar(value='0:00 / 0:00')
         self.status=tk.StringVar(value='准备播放')
         ttk.Label(timing,textvariable=self.time_var,style='Muted.TLabel').pack(side='left')
         ttk.Label(timing,textvariable=self.status,style='Muted.TLabel').pack(side='right')
-        controls=ttk.Frame(left,padding=(0,0,0,8))
+        controls=ttk.Frame(self.dock,padding=(0,0,0,8))
         controls.pack(fill='x')
         self.prev=ttk.Button(controls,text='上一集',width=6,command=lambda:self.adjacent(-1))
         self.prev.pack(side='left')
@@ -102,20 +119,31 @@ class Player(tk.Toplevel):
 
         self.cover_button=ttk.Button(controls,text='设为封面',state='disabled',command=self.save_cover)
         self.cover_button.pack(side='left',padx=6)
+        self.full_btn=ttk.Button(controls,text='全屏',width=6,command=self.toggle_fullscreen)
+        self.full_btn.pack(side='right',padx=(6,0))
         ttk.Button(controls,text='字幕…',width=6,command=self.subtitle).pack(side='right')
-        self.speed=tk.StringVar(value='1.0')
+        prefs=getattr(self.app,'prefs',{})
+        saved_speed=str(prefs.get('player_speed','1.0'))
+        if saved_speed not in ('0.5','0.75','1.0','1.25','1.5','1.75','2.0','3.0'):
+            saved_speed='1.0'
+        self.speed=tk.StringVar(value=saved_speed)
         speed=ttk.Combobox(controls,textvariable=self.speed,values=['0.5','0.75','1.0','1.25','1.5','1.75','2.0','3.0'],state='readonly',width=5)
         speed.pack(side='right',padx=8)
-        speed.bind('<<ComboboxSelected>>',lambda _:self.send('set','speed',self.speed.get()))
+        speed.bind('<<ComboboxSelected>>',self.on_speed_selected)
         ttk.Label(controls,text='倍速').pack(side='right')
-        audio=ttk.Frame(left)
+        audio=ttk.Frame(self.dock)
         audio.pack(fill='x')
-        ttk.Label(audio,text='音量',style='Muted.TLabel').pack(side='left')
-        self.volume=tk.DoubleVar(value=70)
+        self.mute_btn=ttk.Button(audio,text='音量',width=4,command=self.toggle_mute)
+        self.mute_btn.pack(side='left')
+        saved_vol=float(prefs.get('player_volume',70))
+        saved_vol=max(0.0,min(100.0,saved_vol))
+        self.volume=tk.DoubleVar(value=saved_vol)
         ttk.Scale(audio,from_=0,to=100,variable=self.volume,length=150,
-                  command=lambda value:self.send('set','volume',float(value))).pack(side='left',padx=8)
-        ttk.Label(audio,text='空格暂停 · ← → 跳转5秒',style='Muted.TLabel').pack(side='right')
-        tag_bar=ttk.Frame(left)
+                  command=self.on_volume_change).pack(side='left',padx=8)
+        self.vol_label=ttk.Label(audio,text=f'{int(round(saved_vol))}%',style='Muted.TLabel',width=4)
+        self.vol_label.pack(side='left')
+        ttk.Label(audio,text='空格暂停 · ←→ 5秒 · ↑↓ 音量 · F/F11 全屏 · M 静音',style='Muted.TLabel').pack(side='right')
+        tag_bar=ttk.Frame(self.dock)
         tag_bar.pack(fill='x',pady=(4,0))
         self.like_button=ttk.Button(tag_bar,text='♡ 喜欢',command=self.toggle_like,state='disabled')
         self.like_menu=tk.Menu(self,tearoff=False)
@@ -136,7 +164,10 @@ class Player(tk.Toplevel):
         notebook.add(self.markers_panel,text='片段标记')
         self.path_var=tk.StringVar()
         ttk.Label(listing,textvariable=self.path_var,wraplength=245,style='Muted.TLabel').pack(anchor='w',pady=(0,12))
-        self.list_mode=tk.StringVar(self,'文字列表')
+        saved_mode=prefs.get('player_list_mode','文字列表')
+        if saved_mode not in ('文字列表','封面列表'):
+            saved_mode='文字列表'
+        self.list_mode=tk.StringVar(self,saved_mode)
         modes=ttk.Frame(listing)
         modes.pack(fill='x',pady=(0,6))
         for name in ('文字列表','封面列表'):
@@ -145,7 +176,8 @@ class Player(tk.Toplevel):
         self.return_button=ttk.Button(listing,text='返回原位置',command=self.return_before_like,state='disabled')
         self.return_button.pack(anchor='w',pady=(0,4))
         ttk.Style(self).configure('PlaylistCovers.Treeview',rowheight=54)
-        self.track_tree=ttk.Treeview(listing,show='tree',selectmode='browse')
+        self.track_tree=ttk.Treeview(listing,show='tree',selectmode='browse',
+                                     style='PlaylistCovers.Treeview' if saved_mode=='封面列表' else 'Treeview')
         self.track_tree.column('#0',width=200,minwidth=100)
         self.track_scroll=ttk.Scrollbar(listing,command=self.track_tree.yview)
         self.track_tree.configure(yscrollcommand=self.playlist_scrolled)
@@ -169,8 +201,27 @@ class Player(tk.Toplevel):
             except RuntimeError as exc:
                 self.status.set(str(exc))
 
+    def on_speed_selected(self, _=None):
+        self.send('set','speed',self.speed.get())
+        self.surface.focus_set()
+
+    def on_volume_change(self, value):
+        vol=max(0.0,min(100.0,float(value)))
+        self.vol_label.configure(text=f'{int(round(vol))}%')
+        if self.muted and vol > 0:
+            self.muted=False
+            self.mute_btn.configure(text='音量')
+            self.send('set','mute','no')
+        self.send('set','volume',vol)
+
+    def toggle_mute(self):
+        self.muted=not self.muted
+        self.mute_btn.configure(text='静音' if self.muted else '音量')
+        self.send('set','mute','yes' if self.muted else 'no')
+        self.status.set('已静音' if self.muted else f'音量 {int(round(self.volume.get()))}%')
+
     def load(self,video_id):
-        if self.loading:
+        if self.loading and self.current and self.current['id']==video_id and time.monotonic()-self.load_started < 2.0:
             self.status.set('正在加载，请稍候…')
             return
         video=self.app.store.video(video_id)
@@ -182,11 +233,13 @@ class Player(tk.Toplevel):
         if self.current and (self.current['source_id'],self.current['relative_path'].rpartition('/')[0]) != (
                 video['source_id'],video['relative_path'].rpartition('/')[0]):
             self.before_like=None
+            self.before_like_video=None
             self.return_button.configure(state='disabled')
         self.current=video
         self.show_like(video['favorite'])
         self.ready=False
         self.loading=True
+        self.load_started=time.monotonic()
         self.cover_button.configure(state='disabled')
         self.position=self.duration=0
         self.name.set(video['name'])
@@ -288,7 +341,7 @@ class Player(tk.Toplevel):
             self.app.store.add_like([vid])
         else:
             self.app.store.set_favorite([vid],False)
-        self.show_like(self.app.store.is_favorite(vid))
+        self.show_like(self.app.store.is_favorite(self.current['id']))
         self.app.refresh_all()
 
     def edit_tags(self):
@@ -365,6 +418,9 @@ class Player(tk.Toplevel):
                 self.ready=True
                 self.loading=False
                 self.position=self.resume_start
+                self.send('set','speed',self.speed.get())
+                self.send('set','volume',float(self.volume.get()))
+                self.send('set','mute','yes' if self.muted else 'no')
                 self.send('set','pause','no')
                 self.status.set('已继续上次进度' if self.resume_start else '正在播放')
             elif kind=='error':
@@ -388,6 +444,8 @@ class Player(tk.Toplevel):
                 self.position=self.duration
             if time.monotonic()-self.last_save>=5:
                 self.save_progress()
+        if self.full:
+            self.update_fullscreen_dock()
         self.job=self.after(150,self.tick)
 
     def save_progress(self):
@@ -417,6 +475,27 @@ class Player(tk.Toplevel):
         if isinstance(event.widget,(tk.Text,tk.Entry,ttk.Entry,ttk.Combobox,ttk.Scale)):
             return
         return self.seek_relative(seconds)
+
+    def volume_key(self,event,delta):
+        if isinstance(event.widget,(tk.Text,tk.Entry,ttk.Entry,ttk.Combobox,ttk.Treeview)):
+            return
+        vol=max(0.0,min(100.0,float(self.volume.get())+delta))
+        self.volume.set(vol)
+        self.on_volume_change(vol)
+        self.status.set(f'音量 {int(round(vol))}%')
+        return 'break'
+
+    def fullscreen_key(self,event):
+        if isinstance(event.widget,(tk.Text,tk.Entry,ttk.Entry,ttk.Combobox)):
+            return
+        self.toggle_fullscreen()
+        return 'break'
+
+    def mute_key(self,event):
+        if isinstance(event.widget,(tk.Text,tk.Entry,ttk.Entry,ttk.Combobox)):
+            return
+        self.toggle_mute()
+        return 'break'
 
     def seek_press(self,event):
         if self.ready and self.duration>0:
@@ -483,20 +562,61 @@ class Player(tk.Toplevel):
         if path:
             self.send('sub-add',path,'select')
 
+    def update_fullscreen_dock(self):
+        try:
+            py=self.winfo_pointery()
+            bottom=self.winfo_rooty()+self.winfo_height()
+            near_bottom=(bottom-py)<=120 and py<=bottom
+        except tk.TclError:
+            near_bottom=False
+        now=time.monotonic()
+        if near_bottom or self.dragging:
+            self.full_dock_until=now+2.2
+            if not self.full_dock_shown:
+                self.dock.pack(fill='x')
+                self.full_dock_shown=True
+        elif self.full_dock_shown and now>=self.full_dock_until:
+            self.dock.pack_forget()
+            self.full_dock_shown=False
+
     def toggle_fullscreen(self):
         self.full=not self.full
         self.attributes('-fullscreen',self.full)
         if self.full:
             self.header.pack_forget()
             self.body.forget(self.side)
+            self.body.pack_configure(padx=0,pady=0)
+            self.dock.pack_forget()
+            self.full_dock_shown=False
+            self.full_btn.configure(text='退出全屏')
+            self.configure(bg='#10131B')
         else:
+            self.configure(bg='#F5F7FB')
+            self.body.pack_configure(padx=18,pady=(0,16))
             self.header.pack(fill='x',before=self.body)
             self.body.add(self.side,weight=0)
+            if not self.full_dock_shown:
+                self.dock.pack(fill='x')
+            self.full_dock_shown=True
+            self.full_btn.configure(text='全屏')
+        self.surface.focus_set()
 
     def close(self):
         if self.closed:
             return
         self.save_progress()
+        prefs=getattr(self.app,'prefs',None)
+        if isinstance(prefs,dict):
+            prefs['player_volume']=round(float(self.volume.get()),1)
+            prefs['player_speed']=self.speed.get()
+            prefs['player_list_mode']=self.list_mode.get()
+            if not self.full:
+                try:
+                    prefs['player_geometry']=self.geometry()
+                except tk.TclError:
+                    pass
+            if hasattr(self.app,'save_prefs'):
+                self.app.save_prefs()
         self.closed=True
         if self.image_job is not None:
             self.after_cancel(self.image_job)
@@ -505,7 +625,7 @@ class Player(tk.Toplevel):
         if self.engine:
             thread=self.engine.close()
             if thread:
-                thread.join(.25)
+                thread.join(2.0)
         self.destroy()
         if getattr(self.app,'player',None) is self:
             self.app.player=None

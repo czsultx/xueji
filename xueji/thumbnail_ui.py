@@ -1,7 +1,9 @@
 """Cached images and explicit, cancellable frame extraction."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import gc
 from collections import OrderedDict
+import os
 import queue
 import threading
 import tkinter as tk
@@ -14,6 +16,7 @@ from .thumbnails import extract_frame, find_ffmpeg, ThumbnailCancelled
 class ThumbnailUI:
     def init_images(self):
         self.thumbnail_images = OrderedDict()
+        self.thumbnail_variants = OrderedDict()
         self.image_pending = False
         self.image_job = None
         self.root.bind('<Destroy>', self.cancel_image_callback, add='+')
@@ -21,6 +24,10 @@ class ThumbnailUI:
         self.placeholder.put('#E6ECEF', to=(0, 0, 86, 48))
         self.placeholder.put('#9AACB5', to=(34, 15, 52, 33))
         self.detail_photo = None
+
+    def clear_image_caches(self):
+        self.thumbnail_images.clear()
+        self.thumbnail_variants.clear()
 
     def cached_image(self, video_id):
         if video_id not in self.thumbnail_images:
@@ -34,9 +41,23 @@ class ThumbnailUI:
                     pass
             self.thumbnail_images[video_id] = images
         self.thumbnail_images.move_to_end(video_id)
-        while len(self.thumbnail_images) > 128:
+        while len(self.thumbnail_images) > 320:
             self.thumbnail_images.popitem(last=False)
         return self.thumbnail_images[video_id]
+
+    def cached_variant(self, video_id, factor):
+        key = (video_id, factor)
+        if key in self.thumbnail_variants:
+            self.thumbnail_variants.move_to_end(key)
+            return self.thumbnail_variants[key]
+        images = self.cached_image(video_id)
+        if not images:
+            return None
+        photo = images[0].subsample(factor)
+        self.thumbnail_variants[key] = photo
+        while len(self.thumbnail_variants) > 512:
+            self.thumbnail_variants.popitem(last=False)
+        return photo
 
     def schedule_images(self, *_):
         if not self.image_pending:
@@ -54,6 +75,8 @@ class ThumbnailUI:
     def show_visible_images(self):
         self.image_job = None
         self.image_pending = False
+        if getattr(self, 'gallery_mode', False):
+            return
         visible = {self.video_tree.identify_row(y)
                    for y in range(0, self.video_tree.winfo_height(), 20)}
         for item in visible:
@@ -112,30 +135,44 @@ class ThumbnailUI:
                     pass
 
         finished = threading.Event()
+        workers = min(4, max(1, (os.cpu_count() or 2) // 2), len(jobs))
+
+        def run_job(job):
+            if cancelled.is_set():
+                return
+            try:
+                path = resolve_video(job['root'], job['relative_path'])
+                info = path.stat()
+                if info.st_size != job['size'] or info.st_mtime != job['modified']:
+                    raise ValueError('文件已变化，请手动更新目录')
+                data = extract_frame(path, cancelled.is_set)
+                post((job, data))
+            except ThumbnailCancelled:
+                return
+            except Exception:
+                post((job, None))
 
         def worker():
             try:
-                for job in jobs:
-                    if cancelled.is_set():
-                        break
-                    try:
-                        path = resolve_video(job['root'], job['relative_path'])
-                        info = path.stat()
-                        if info.st_size != job['size'] or info.st_mtime != job['modified']:
-                            raise ValueError('文件已变化，请手动更新目录')
-                        data = extract_frame(path, cancelled.is_set)
-                        post((job, data))
-                    except ThumbnailCancelled:
-                        break
-                    except Exception:
-                        post((job, None))
+                if workers == 1:
+                    for job in jobs:
+                        if cancelled.is_set():
+                            break
+                        run_job(job)
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [pool.submit(run_job, job) for job in jobs]
+                        for fut in futures:
+                            if cancelled.is_set():
+                                break
+                            fut.result()
             finally:
                 finished.set()
 
         counts = [0, 0]
 
         def poll():
-            for _ in range(4):
+            for _ in range(8):
                 try:
                     job, data = events.get_nowait()
                 except queue.Empty:
@@ -151,7 +188,7 @@ class ThumbnailUI:
                 window.grab_release()
                 window.destroy()
                 self.scan_active = False
-                self.thumbnail_images.clear()
+                self.clear_image_caches()
                 self.refresh_videos()
                 self.notice(f'图片缓存{"已取消" if cancelled.is_set() else "完成"}：保存 {counts[0]} 张，未能读取 {counts[1]} 个。已缓存图片可离线查看。')
             else:

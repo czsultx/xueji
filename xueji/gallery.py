@@ -1,7 +1,7 @@
 """Virtualized cover grid backed by the existing catalog selection model."""
 import math
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, font as tkfont
 
 
 class Gallery(ttk.Frame):
@@ -18,6 +18,10 @@ class Gallery(ttk.Frame):
         self.anchor = None
         self.pending_fraction = None
         self.pending_item = None
+        self.title_font = tkfont.Font(root=self, family='Microsoft YaHei UI', size=10, weight='bold')
+        self.sub_font = tkfont.Font(root=self, family='Microsoft YaHei UI', size=9)
+        self.meta_font = tkfont.Font(root=self, family='Microsoft YaHei UI', size=8)
+        self.heart_font = tkfont.Font(root=self, family='Segoe UI', size=11, weight='bold')
         self.canvas.bind('<Configure>', self.schedule)
         self.canvas.bind('<MouseWheel>', self.wheel)
         self.canvas.bind('<Button-1>', self.click_card)
@@ -26,9 +30,73 @@ class Gallery(ttk.Frame):
         self.canvas.bind('<Return>', lambda _: self.app.activate_selection())
         self.canvas.bind('<BackSpace>', lambda _: self.app.go_parent())
         self.canvas.bind('<Control-a>', self.select_all)
+        self.canvas.bind('<Control-c>', self.shortcut_copy)
+        self.canvas.bind('<Control-x>', self.shortcut_cut)
+        self.canvas.bind('<Control-v>', self.shortcut_paste)
+        self.canvas.bind('<Delete>', self.shortcut_delete)
         for key in ('Left', 'Right', 'Up', 'Down'):
             self.canvas.bind('<'+key+'>', lambda event, direction=key: self.arrow(direction, event))
         self.bind('<Destroy>', self.cleanup)
+
+    def shortcut_copy(self, _=None):
+        if self.app.video_tree.selection():
+            self.app.copy_files(False)
+        return 'break'
+
+    def shortcut_cut(self, _=None):
+        if self.app.video_tree.selection():
+            self.app.copy_files(True)
+        return 'break'
+
+    def shortcut_paste(self, _=None):
+        sid = self.app.scope.get('source_id')
+        if sid is not None and not self.app.scope.get('favorite') and 'collection_id' not in self.app.scope:
+            self.app.paste_into(sid, self.app.scope.get('folder', ''))
+        return 'break'
+
+    def shortcut_delete(self, _=None):
+        if self.app.selected_ids() and all(k in self.app.rows for k in self.app.video_tree.selection()):
+            self.app.review_video_removal()
+        return 'break'
+
+    @staticmethod
+    def fit_lines(text, font, max_px, max_lines=1):
+        if max_px <= 20 or not text:
+            return ''
+        if font.measure(text) <= max_px:
+            return text
+        if max_lines <= 1:
+            ellipsis = '…'
+            ew = font.measure(ellipsis)
+            lo, hi = 0, len(text)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if font.measure(text[:mid]) + ew <= max_px:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return text[:lo] + ellipsis
+        lines = []
+        rest = text
+        for line_idx in range(max_lines):
+            if not rest:
+                break
+            if font.measure(rest) <= max_px:
+                lines.append(rest)
+                break
+            if line_idx == max_lines - 1:
+                lines.append(Gallery.fit_lines(rest, font, max_px, 1))
+                break
+            lo, hi = 1, len(rest)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if font.measure(rest[:mid]) <= max_px:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            lines.append(rest[:lo])
+            rest = rest[lo:].lstrip()
+        return '\n'.join(lines)
 
     def cleanup(self, event):
         if event.widget == self and self.job:
@@ -89,8 +157,8 @@ class Gallery(ttk.Frame):
     def open_card(self, event):
         kind, item = self.hit(event)
         if kind == 'heart':
-            self.choose(item,event,favorite=True)
-        elif kind == 'card':
+            return 'break'
+        if kind == 'card':
             self.app.video_tree.selection_set(item)
             self.app.video_tree.focus(item)
             self.app.on_video_selection()
@@ -132,11 +200,12 @@ class Gallery(ttk.Frame):
             smooth=True, fill=fill, outline=outline, width=2, tags=(tag,))
 
     def draw_folder_cover(self, folder, cx, cy, tag):
-        covers = []
-        for video_id in folder.get('cover_ids', ()):
-            images = self.app.cached_image(video_id)
-            if images:
-                covers.append(images[0])
+        cover_ids = list(folder.get('cover_ids', ()))
+        if len(cover_ids) == 1:
+            images = self.app.cached_image(cover_ids[0])
+            covers = [images[0]] if images else []
+        else:
+            covers = [img for vid in cover_ids if (img := self.app.cached_variant(vid, 2)) is not None]
         if not covers:
             self.canvas.create_rectangle(cx-32, cy-24, cx-2, cy-12,
                                          fill='#B5C0F1', outline='', tags=(tag,))
@@ -145,7 +214,6 @@ class Gallery(ttk.Frame):
         for index, cover in enumerate(covers):
             px, py = cx, cy
             if len(covers) > 1:
-                cover = cover.subsample(2)
                 row, column = divmod(index, 2)
                 if column or index+1 < len(covers):
                     px += 64 if column else -64
@@ -226,15 +294,20 @@ class Gallery(ttk.Frame):
             self.rounded(x+16, y+16, 58, 25, '#344259', tag=tag)
             canvas.create_text(x+45, y+28, text=kind, fill='white',
                                font=('Microsoft YaHei UI', 9, 'bold'), tags=(tag,))
-            # Clip to two text lines without allowing long names to overlap metadata.
-            short = name if len(name) <= 32 else name[:30]+'…'
-            canvas.create_text(x+16,y+167,text=short,anchor='nw',width=card_width-32,
-                               font=('Microsoft YaHei UI',11,'bold'),fill='#25324A',tags=(tag,))
-            canvas.create_text(x+16,y+209,text=subtitle[:30],anchor='nw',font=('Microsoft YaHei UI',9),fill='#78849B',tags=(tag,))
-            canvas.create_text(x+16,y+227,text=meta[:36],anchor='nw',font=('Microsoft YaHei UI',8),fill='#9AA4B6',tags=(tag,))
+            text_w = max(80, int(card_width) - 32)
+            short = self.fit_lines(name, self.title_font, text_w, max_lines=2)
+            sub_fit = self.fit_lines(subtitle, self.sub_font, text_w, max_lines=1)
+            meta_fit = self.fit_lines(meta, self.meta_font, text_w, max_lines=1)
+            canvas.create_text(x+16, y+163, text=short, anchor='nw',
+                               font=self.title_font, fill='#25324A', tags=(tag,))
+            canvas.create_text(x+16, y+207, text=sub_fit, anchor='nw', font=self.sub_font, fill='#78849B', tags=(tag,))
+            canvas.create_text(x+16, y+225, text=meta_fit, anchor='nw', font=self.meta_font, fill='#9AA4B6', tags=(tag,))
             if row or folder['relative_path']:
                 liked = row['favorite'] if row else folder.get('favorite')
                 heart = 'heart:'+item
-                self.rounded(x+card_width-45,y+16,30,28,'white',tag=heart)
-                canvas.create_text(x+card_width-30,y+30,text=f'♥{liked}' if liked else '♡',
-                                   fill='#E97C91' if liked else '#8490AC',font=('Segoe UI',16),tags=(heart,))
+                heart_label = f'♥ {liked}' if liked else '♡'
+                pill_w = max(34, self.heart_font.measure(heart_label) + 16)
+                px = x + card_width - 14 - pill_w
+                self.rounded(px, y+16, pill_w, 26, 'white', '#F4C6CF' if liked else '#E1E7F2', tag=heart)
+                canvas.create_text(px + pill_w/2, y+29, text=heart_label,
+                                   fill='#E95E7A' if liked else '#8490AC', font=self.heart_font, tags=(heart,))

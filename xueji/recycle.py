@@ -1,4 +1,5 @@
 """Remove only the confirmed catalog entry and optionally recycle its matching media file."""
+import os
 import stat
 from pathlib import Path
 from .paths import resolve_video
@@ -7,12 +8,12 @@ from .paths import resolve_video
 def remove_candidate(store, candidate, recycle):
     video=store.video(candidate.video_id)
     path=Path(video['root'])/video['relative_path']
-    if (path,video['size'],video['modified']) != (candidate.path,candidate.size,candidate.modified):
+    if (os.path.normcase(str(path)),video['size'],video['modified']) != (os.path.normcase(str(candidate.path)),candidate.size,candidate.modified):
         raise ValueError('存档已变化，请重新查重。')
     if recycle:
         from send2trash.win.modern import send2trash
         target=resolve_video(video['root'],video['relative_path'])
-        if target!=path or not target.is_file():
+        if os.path.normcase(str(target))!=os.path.normcase(str(path.absolute())) or not target.is_file():
             raise ValueError('文件已移动、已离线或路径已重定向。')
         info=target.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
