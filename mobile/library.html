@@ -1,0 +1,72 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f4;color:#182624;font:16px system-ui,sans-serif}main{max-width:760px;margin:auto;padding:18px 16px 60px}h1{font-size:26px;margin:12px 0;overflow-wrap:anywhere}h2{font-size:17px;margin:24px 0 10px}button,a{font:inherit;color:inherit;cursor:pointer}button{background:white;border:1px solid #cbd7d3;border-radius:14px;padding:9px 12px}button:active{background:#d9ebe4}a{text-decoration:none}.bar{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 16px}.item{background:#fff;border-bottom:1px solid #e0e6e3;padding:10px;display:flex;align-items:center;gap:10px;min-height:68px}.item img{width:70px;height:48px;object-fit:cover;border-radius:6px}.item .body{flex:1;min-width:0;overflow-wrap:anywhere}.more{padding:7px;border:0}small{display:block;color:#5d6d68;margin-top:4px}dialog{width:min(94%,480px);max-height:85vh;border:0;border-radius:20px;padding:20px;color:#182624}dialog::backdrop{background:#101b18a8}dialog button{margin:3px}textarea,input,select{font:inherit;width:100%;padding:9px;margin:3px 0 8px;border-radius:8px;border:1px solid #c1cec7}label{display:block}#message{position:fixed;bottom:18px;left:8%;right:8%;text-align:center;color:white;background:#184d41;border-radius:12px;padding:12px;z-index:8}#message:empty{display:none}
+</style><main id="app"></main><dialog id="sheet"></dialog><aside id="message"></aside>
+<script>
+const app=document.querySelector('#app'),sheet=document.querySelector('#sheet'),msg=document.querySelector('#message');
+let view={},home,clipboard,serial=0,noticeTimer;let compact=localStorage.getItem('layout')==='text';
+const E=(tag,text,cl)=>{let n=document.createElement(tag);if(text!=null)n.textContent=text;if(cl)n.className=cl;return n};
+function note(s){msg.textContent=s;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>msg.textContent='',3500)}
+async function api(op,params={}){let r=await fetch('/library',{method:'POST',headers:{'Content-Type':'application/json','X-XueJi':'catalog'},body:JSON.stringify({...params,op})});if(r.status===403)throw Error('共享已关闭或配对已过期，请重新连接');let j=await r.json();if(!r.ok)throw Error(j.error||'操作失败');return j}
+function button(parent,label,fn){let b=E('button',label);b.onclick=async()=>{b.disabled=true;try{await fn()}catch(e){alert(e.message)}finally{b.disabled=false}};parent.append(b);return b}
+function modal(title){sheet.replaceChildren(E('h2',title));if(!sheet.open)sheet.showModal();button(sheet,'关闭',()=>sheet.close())}
+function field(label,value='',type='input'){let l=E('label',label),f=E(type);f.value=value;l.append(f);sheet.append(l);return f}
+function row(name,info,open,more,cover,url){let el=E('div',null,'item');if(cover&&!compact){let img=E('img');img.loading='lazy';img.src='/cover/'+cover;img.onerror=()=>img.remove();el.append(img)}let body=E(url?'a':'div',null,'body');if(url)body.href=url;else body.onclick=()=>Promise.resolve(open()).catch(e=>alert(e.message));body.append(E('strong',name),E('small',info));el.append(body);if(more)button(el,'•••',more).className='more';app.append(el)}
+function go(v){history.replaceState({...view,scroll:scrollY},'');history.pushState(v,'','#'+encodeURIComponent(JSON.stringify(v)));view=v;scrollTo(0,0);return render()}
+function back(){history.back()}
+function mutate(op,p){return api(op,p).then(()=>{sheet.close();note('已保存到电脑');return render()})}
+function confirmAct(label,fn){if(confirm(label))return fn()}
+function tags(s){return s.split(/[,，、\n]+/).map(x=>x.trim()).filter(Boolean)}
+function size(n){return (n/1048576).toFixed(1)+' MB'}
+function time(n){n=Math.floor(n||0);return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')}
+function clip(sid,relative,cut){clipboard={source:sid,relative,cut};sheet.close();note('已选中，进入目标文件夹后点粘贴');render()}
+function videoMenu(v){
+ modal(v.name);sheet.append(E('p',size(v.size)+' · '+(v.width||'?')+' × '+(v.height||'?')+' · '+time(v.duration)+' · 打开 '+v.opens+' 次'));
+ button(sheet,'喜欢 +1 · '+v.favorite,()=>mutate('like',{id:v.id}));
+ button(sheet,'设喜欢次数',()=>{let n=prompt('喜欢次数（0 为不喜欢）',v.favorite);if(n!==null)return mutate('count',{id:v.id,value:n})});
+ let t=field('标签（逗号分隔）',v.tags.join('，')),notes=field('笔记',v.notes,'textarea'),st=field('学习状态','','select');
+ for(let s of ['未学','在学','已学'])st.add(new Option(s,s));st.value=v.state;
+ button(sheet,'保存资料',()=>mutate('edit',{id:v.id,tags:tags(t.value),notes:notes.value,state:st.value}));
+ if(home.collections.length){let c=field('合集','','select');for(let x of home.collections)c.add(new Option(x.name,x.id));button(sheet,'加入合集',()=>mutate('collection_add',{id:v.id,collection:+c.value}))}
+ if(view.collection){for(let [label,op,down] of [['移出合集','collection_remove'],['向前移','collection_move',false],['向后移','collection_move',true]])button(sheet,label,()=>mutate(op,{collection:view.collection,id:v.id,down}))}
+ button(sheet,'复制',()=>clip(v.source_id,v.relative_path,false));button(sheet,'剪切',()=>clip(v.source_id,v.relative_path,true));
+ button(sheet,'移入电脑回收站',()=>confirmAct('将电脑原文件「'+v.name+'」移入回收站？',()=>mutate('trash',{id:v.id,stamp:[v.source_id,v.relative_path,v.size,v.modified]})));
+}
+function folderMenu(d){let p={source:d.source||view.source,folder:d.relative_path};modal(d.name);
+ button(sheet,'喜欢 +1',()=>mutate('folder_like',p));button(sheet,'设喜欢次数',()=>{let n=prompt('喜欢次数',d.favorite||0);if(n!==null)return mutate('folder_count',{...p,value:n})});
+ button(sheet,d.pinned?'取消置顶':'置顶',()=>mutate('folder_pin',{...p,value:!d.pinned}));
+ let t=field('文件夹标签',(d.tags||[]).join('，'));button(sheet,'保存标签',()=>mutate('folder_tags',{...p,tags:tags(t.value)}));
+ button(sheet,'复制',()=>clip(p.source,p.folder,false));button(sheet,'剪切',()=>clip(p.source,p.folder,true));
+ button(sheet,'删除文件夹',()=>confirmAct('将电脑上的整个「'+p.folder+'」及其所有内容移入回收站？',()=>mutate('trash_folder',{source:p.source,relative:p.folder})))}
+function sourceMenu(s){modal(s?s.name:'添加资料源');let n=field('资料源名称',s?.name||''),r=field('电脑上的目录',s?.root||'');
+ button(sheet,'保存资料源',()=>mutate(s?'source_edit':'source_add',{source:s?.id,name:n.value,root:r.value}));
+ if(s){button(sheet,'扫描目录',()=>mutate('source_scan',{source:s.id}));button(sheet,'移除资料源',()=>confirmAct('移除资料源及其学迹记录？硬盘文件将保留。',()=>mutate('source_delete',{source:s.id})))}}
+function duplicateMenu(){modal('同文件夹视频查重');let scope=field('查找范围','','select');scope.add(new Option('当前文件夹','folder'));scope.add(new Option('整个资料源','all'));let precision=field('时长精度','','select');precision.add(new Option('秒','seconds'));precision.add(new Option('毫秒','ms'));
+ button(sheet,'列出结果',async()=>{let groups=await api('duplicates',{...view,precision:precision.value,all:scope.value==='all'});modal('查重结果 · '+groups.length+' 组');let items=[];for(let group of groups){let box=E('section');sheet.append(box);for(let v of group){let l=E('label'),c=E('input');c.type='checkbox';c.style.width='auto';l.append(c,document.createTextNode(v.name+' · '+v.width+'×'+v.height+' · '+size(v.size)));box.append(l);items.push({c,v,group})}box.append(E('hr'))}
+ for(let [label,key] of [['选中较低分辨率',v=>v.width*v.height],['选中较小文件',v=>v.size]])button(sheet,label,()=>{for(let {c,v,group} of items)c.checked=key(v)<Math.max(...group.map(key))});
+ button(sheet,'删除所选原文件',async()=>{let selected=items.filter(x=>x.c.checked);if(!selected.length||!confirm('将选中的 '+selected.length+' 个电脑原文件移入回收站？'))return;
+ for(let {v,c} of selected){await api('trash',{id:v.id,stamp:v.stamp});c.checked=false;c.disabled=true}sheet.close();await render()})})}
+async function render(){
+ let seq=++serial;let data=await api('home');if(seq!==serial)return;home=data;
+ let v=view,library=Boolean(v.source||v.favorite||v.collection||v.recursive);
+ let list=library?await api('list',v):null;if(seq!==serial)return;
+ app.replaceChildren();let bar=E('div',null,'bar');
+ if(library)button(bar,'‹ 返回',back);
+ let source=home.sources.find(x=>x.id===v.source),col=home.collections.find(x=>x.id===v.collection);
+ app.append(bar,E('h1',v.folder?.split('/').pop()||v.q||v.tag||col?.name||(v.favorite?'喜欢':source?.name)||'我的资料库'));
+ let tools=E('div',null,'bar');app.append(tools);
+ if(!library){
+ button(tools,'♥ 喜欢',()=>go({favorite:true,recursive:true}));button(tools,'搜索',()=>search());button(tools,'备份与恢复',()=>{modal('电脑资料库备份');button(sheet,'创建备份',()=>mutate('backup',{}));button(sheet,'备份到指定位置',()=>{let path=prompt('电脑上的新 .xueji 文件绝对路径');if(path)return mutate('backup',{path})});button(sheet,'恢复已有备份',()=>{let path=prompt('电脑上的 .xueji 备份绝对路径');if(path)return confirmAct('用 '+path+' 替换当前资料库？',()=>mutate('restore',{path}))});for(let name of home.backups)button(sheet,'恢复 '+name,()=>confirmAct('用 '+name+' 替换电脑当前资料库？',()=>mutate('restore',{name})))});
+ app.append(E('h2','资料源'));for(let s of home.sources)row(s.name,s.count+' 个视频',()=>go({source:s.id}),()=>sourceMenu(s));button(app,'添加资料源',()=>sourceMenu());
+ app.append(E('h2','合集'));for(let c of home.collections)row(c.name,c.count+' 个视频',()=>go({collection:c.id,recursive:true}),()=>{modal(c.name);let f=field('合集名称',c.name);button(sheet,'保存',()=>mutate('collection_rename',{collection:c.id,name:f.value}));button(sheet,'删除合集',()=>confirmAct('删除该合集？',()=>mutate('collection_delete',{collection:c.id})))});
+ button(app,'新建合集',()=>{let name=prompt('合集名称');if(name)return mutate('collection_new',{name})});return}
+ button(tools,compact?'切换封面':'切换文字',()=>{compact=!compact;localStorage.setItem('layout',compact?'text':'cover');return render()});button(tools,'搜索',search);button(tools,'筛选',()=>{modal('筛选');for(let s of ['未学','在学','已学'])button(sheet,s,()=>{sheet.close();return go({...v,state:s,recursive:true})});for(let [tag,n] of list.tags)button(sheet,tag+' · '+n,()=>{sheet.close();return go({...v,tag,recursive:true})})});
+ if(v.source){button(tools,'查重',duplicateMenu);if(clipboard)button(tools,'粘贴',async()=>{if(!confirm('将「'+clipboard.relative+'」'+(clipboard.cut?'移动':'复制')+'到当前文件夹？'))return;await api('paste',{...clipboard,destination:v.source,destFolder:v.folder||''});clipboard=null;await render()})}
+ for(let d of list.folders)row('📁 '+d.name,[d.pinned?'置顶':'','♥ '+(d.favorite||0),d.video_count!=null?d.video_count+' 个视频':'文件夹',...(d.tags||[])].filter(Boolean).join(' · '),async()=>{await api('folder_open',{source:d.source||v.source,folder:d.relative_path});await go({source:d.source||v.source,folder:d.relative_path})},()=>folderMenu(d),d.cover_ids[0]);
+ for(let r of list.videos)row(r.name,['♥ '+r.favorite,time(r.duration),...r.tags].join(' · '),null,()=>videoMenu(r),r.id,'/play/'+r.id+'?queue='+encodeURIComponent(JSON.stringify(v)));
+ if(!list.folders.length&&!list.videos.length)app.append(E('p','没有匹配的项目'));
+}
+function search(){let q=prompt('搜索视频名、路径、笔记或标签',view.q||'');if(q!==null)return go({...view,q,recursive:true})}
+window.onpopstate=e=>{view=e.state||{};render().then(()=>scrollTo(0,view.scroll||0)).catch(e=>note(e.message))};
+window.refreshLibrary=()=>{let y=scrollY;return render().then(()=>scrollTo(0,y)).catch(e=>note(e.message))};view=history.state||{};refreshLibrary();
+</script></html>
