@@ -72,7 +72,7 @@ def catalog(s, p):
             stamp=fingerprint(s.video(r.video_id))) for r in rows] for key,rows in groups]
     if op.startswith('source_'):
         if op=='source_delete': s.delete_source(sid)
-        elif op=='source_scan': s.apply_scan(sid,scan(s.source(sid)['root']))
+        elif op=='source_scan': s.apply_scan(sid,scan(s.source(sid)['root'],cached_media=s.media_cache(sid)))
         elif op in ('source_add','source_edit'):
             path=Path(p['root'])
             if not path.is_absolute() or len(path.drive)!=2 or not path.is_dir(): raise ValueError('请输入电脑上的有效本地磁盘目录')

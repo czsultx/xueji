@@ -1,0 +1,106 @@
+param(
+    [string]$OutApk = (Join-Path $PSScriptRoot 'XueJi-Android.apk')
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$sdk = Join-Path $root '.build\android'
+$out = Join-Path $sdk 'out'
+
+if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) {
+    if (Test-Path 'D:\soft\jdk\bin\javac.exe') { $env:JAVA_HOME = 'D:\soft\jdk' }
+}
+$javac = Join-Path $env:JAVA_HOME 'bin\javac.exe'
+$jar = Join-Path $env:JAVA_HOME 'bin\jar.exe'
+$keytool = Join-Path $env:JAVA_HOME 'bin\keytool.exe'
+if (-not (Test-Path $javac)) { throw 'JDK not found. Set JAVA_HOME to a JDK installation.' }
+$env:PATH = "$(Join-Path $env:JAVA_HOME 'bin');$env:PATH"
+
+$androidJar = Join-Path $sdk 'platform\android-35\android.jar'
+$btDir = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory | Select-Object -First 1 -ExpandProperty FullName
+$aapt2 = Join-Path $btDir 'aapt2.exe'
+$d8 = Join-Path $btDir 'd8.bat'
+$zipalign = Join-Path $btDir 'zipalign.exe'
+$apksigner = Join-Path $btDir 'apksigner.bat'
+$vlcDir = Join-Path $sdk 'libvlc'
+$vlcJar = Join-Path $vlcDir 'classes.jar'
+
+foreach ($req in @($androidJar, $aapt2, $d8, $zipalign, $apksigner, $vlcJar)) {
+    if (-not (Test-Path $req)) { throw "Missing build tool or dependency: $req" }
+}
+
+if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+New-Item -ItemType Directory -Force -Path "$out\classes", "$out\dex", "$out\gen" | Out-Null
+
+Write-Output '1/6 Compiling resources...'
+& $aapt2 compile --dir (Join-Path $vlcDir 'res') -o (Join-Path $out 'vlc-res.zip')
+if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile libvlc res failed' }
+$resInputs = @((Join-Path $out 'vlc-res.zip'))
+$appRes = Join-Path $PSScriptRoot 'res'
+if (Test-Path $appRes) {
+    & $aapt2 compile --dir $appRes -o (Join-Path $out 'app-res.zip')
+    if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile app res failed' }
+    $resInputs += (Join-Path $out 'app-res.zip')
+}
+
+& $aapt2 link -I $androidJar --manifest (Join-Path $PSScriptRoot 'AndroidManifest.xml') `
+    -A (Join-Path $vlcDir 'assets') --auto-add-overlay `
+    --extra-packages org.videolan --java (Join-Path $out 'gen') `
+    -o (Join-Path $out 'base.apk') @resInputs
+if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
+
+Write-Output '2/6 Compiling Java sources...'
+$sources = @(Get-ChildItem $PSScriptRoot -Filter '*.java' | Select-Object -ExpandProperty FullName)
+$genSources = @(Get-ChildItem (Join-Path $out 'gen') -Recurse -Filter '*.java' | Select-Object -ExpandProperty FullName)
+& $javac --release 11 -encoding UTF-8 -cp "$androidJar;$vlcJar" -d (Join-Path $out 'classes') @sources @genSources
+if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
+
+& $jar cf (Join-Path $out 'app.jar') -C (Join-Path $out 'classes') .
+if ($LASTEXITCODE -ne 0) { throw 'jar failed' }
+
+Write-Output '3/6 Converting bytecode to DEX (d8)...'
+& $d8 --release --min-api 29 --lib $androidJar --output (Join-Path $out 'dex') (Join-Path $out 'app.jar') $vlcJar
+if ($LASTEXITCODE -ne 0) { throw 'd8 failed' }
+
+Write-Output '4/6 Assembling APK with classes.dex and libvlc native libs...'
+$py = if (Test-Path (Join-Path $root '.build\venv\Scripts\python.exe')) { Join-Path $root '.build\venv\Scripts\python.exe' } else { 'python' }
+$mergeScript = @'
+import sys, zipfile
+from pathlib import Path
+
+base_apk, dex_dir, jni_dir, out_apk = map(Path, sys.argv[1:5])
+with zipfile.ZipFile(base_apk, 'r') as zin, zipfile.ZipFile(out_apk, 'w') as zout:
+    for info in zin.infolist():
+        data = zin.read(info.filename)
+        zout.writestr(info.filename, data, compress_type=info.compress_type)
+    for dex in sorted(dex_dir.glob('*.dex')):
+        zout.write(dex, dex.name, compress_type=zipfile.ZIP_DEFLATED)
+    for so in sorted(jni_dir.rglob('*.so')):
+        rel = so.relative_to(jni_dir).as_posix()
+        zout.write(so, f'lib/{rel}', compress_type=zipfile.ZIP_DEFLATED)
+'@
+$mergeFile = Join-Path $out 'merge_apk.py'
+Set-Content -Path $mergeFile -Value $mergeScript -Encoding UTF8
+& $py $mergeFile (Join-Path $out 'base.apk') (Join-Path $out 'dex') (Join-Path $vlcDir 'jni') (Join-Path $out 'unsigned.apk')
+if ($LASTEXITCODE -ne 0) { throw 'APK assembly failed' }
+
+Write-Output '5/6 Aligning and signing APK...'
+& $zipalign -f -p 4 (Join-Path $out 'unsigned.apk') (Join-Path $out 'aligned.apk')
+if ($LASTEXITCODE -ne 0) { throw 'zipalign failed' }
+
+$ks = Join-Path $sdk 'xueji-mobile.jks'
+if (-not (Test-Path $ks)) {
+    & $keytool -genkeypair -keystore $ks -alias mobile -keyalg RSA -keysize 2048 -validity 10000 `
+        -storepass xuejimobile -keypass xuejimobile -dname 'CN=XueJi Mobile, OU=XueJi, O=XueJi, L=Local, ST=Local, C=CN'
+    if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
+}
+
+& $apksigner sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false `
+    --ks $ks --ks-key-alias mobile --ks-pass pass:xuejimobile --key-pass pass:xuejimobile `
+    --out $OutApk (Join-Path $out 'aligned.apk')
+if ($LASTEXITCODE -ne 0) { throw 'apksigner sign failed' }
+
+Write-Output '6/6 Verifying APK signature and metadata...'
+& $apksigner verify --verbose $OutApk
+if ($LASTEXITCODE -ne 0) { throw 'apksigner verify failed' }
+& $aapt2 dump badging $OutApk | Select-Object -First 10
+Write-Output "Built successfully: $OutApk"
