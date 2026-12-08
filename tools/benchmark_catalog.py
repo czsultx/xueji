@@ -13,54 +13,55 @@ import tkinter as tk
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from xueji.app import Application
 from xueji.store import Store
-from make_icon import png
+from tools.make_icon import png
 
 
 def benchmark(count):
     with tempfile.TemporaryDirectory(prefix='xueji-benchmark-') as temp:
         base = Path(temp)
         store = Store(base / 'synthetic.sqlite3')
-        sources = [store.add_source(f'模拟盘{i+1}', str(base / f'absent-drive-{i}')) for i in range(4)]
-        rows = []
-        folders = set()
-        for i in range(count):
-            sid = sources[i % 4]
-            course = (i // 4) // 50
-            folder = f'课程{course:05}/章节{(i//4)%5}'
-            name = f'视频{i:06}.mp4'
-            rows.append((i+1, sid, f'{folder}/{name}', name, 512*1024*1024,
-                         f'内容摘要 {i}，用于性能测试', '在学' if i % 3 == 0 else '未学'))
-            folders.update([(sid,folder.split('/')[0]), (sid,folder)])
-        with store.db:
-            store.db.executemany('INSERT INTO videos(id,source_id,relative_path,name,size,notes,state) VALUES(?,?,?,?,?,?,?)',rows)
-            store.db.executemany('INSERT INTO directories(source_id,relative_path) VALUES(?,?)',sorted(folders))
-            store.db.executemany('INSERT INTO tags(video_id,tag) VALUES(?,?)',
-                                 [(i+1, f'标签{i%12}') for i in range(count)])
-            store.db.executemany('INSERT INTO favorites(video_id) VALUES(?)',[(i+1,) for i in range(0,count,10)])
-        pixels = bytearray()
-        for y in range(144):
-            for x in range(256):
-                pixels.extend((x, y, (x+y)%256, 255))
-        frame = png(256,144,pixels)
-        with store.db:
-            store.db.executemany('INSERT INTO thumbnails(video_id,image,size,modified,relative_path) VALUES(?,?,?,?,?)',
-                                 [(r[0],frame,r[4],0,r[2]) for r in rows[:512]])
-        del rows
-        root = tk.Tk()
-        root.attributes('-alpha',0)
-        root.geometry('1400x820+0+0')
-        errors = []
-        root.report_callback_exception = lambda *args: errors.append(str(args[1]))
-        timings = {}
-        def measure(name, action, repetitions=3):
-            values = []
-            for _ in range(repetitions):
-                started = time.perf_counter()
-                action()
-                root.update()
-                values.append(round((time.perf_counter()-started)*1000,1))
-            timings[name] = {'median_ms':statistics.median(values),'samples_ms':values}
+        root = None
         try:
+            sources = [store.add_source(f'模拟盘{i+1}', str(base / f'absent-drive-{i}')) for i in range(4)]
+            rows = []
+            folders = set()
+            for i in range(count):
+                sid = sources[i % 4]
+                course = (i // 4) // 50
+                folder = f'课程{course:05}/章节{(i//4)%5}'
+                name = f'视频{i:06}.mp4'
+                rows.append((i+1, sid, f'{folder}/{name}', name, 512*1024*1024,
+                             f'内容摘要 {i}，用于性能测试', '在学' if i % 3 == 0 else '未学'))
+                folders.update([(sid,folder.split('/')[0]), (sid,folder)])
+            with store.db:
+                store.db.executemany('INSERT INTO videos(id,source_id,relative_path,name,size,notes,state) VALUES(?,?,?,?,?,?,?)',rows)
+                store.db.executemany('INSERT INTO directories(source_id,relative_path) VALUES(?,?)',sorted(folders))
+                store.db.executemany('INSERT INTO tags(video_id,tag) VALUES(?,?)',
+                                     [(i+1, f'标签{i%12}') for i in range(count)])
+                store.db.executemany('INSERT INTO favorites(video_id) VALUES(?)',[(i+1,) for i in range(0,count,10)])
+            pixels = bytearray()
+            for y in range(144):
+                for x in range(256):
+                    pixels.extend((x, y, (x+y)%256, 255))
+            frame = png(256,144,pixels)
+            with store.db:
+                store.db.executemany('INSERT INTO thumbnails(video_id,image,size,modified,relative_path) VALUES(?,?,?,?,?)',
+                                     [(r[0],frame,r[4],0,r[2]) for r in rows[:512]])
+            del rows
+            root = tk.Tk()
+            root.attributes('-alpha',0)
+            root.geometry('1400x820+0+0')
+            errors = []
+            root.report_callback_exception = lambda *args: errors.append(str(args[1]))
+            timings = {}
+            def measure(name, action, repetitions=3):
+                values = []
+                for _ in range(repetitions):
+                    started = time.perf_counter()
+                    action()
+                    root.update()
+                    values.append(round((time.perf_counter()-started)*1000,1))
+                timings[name] = {'median_ms':statistics.median(values),'samples_ms':values}
             started = time.perf_counter()
             app = Application(root,store)
             root.geometry('1400x820+0+0')
@@ -86,7 +87,8 @@ def benchmark(count):
                         cached_covers=min(count,512), database_mb=round(store.path.stat().st_size/1048576,2),
                         timings=timings)
         finally:
-            root.destroy()
+            if root is not None:
+                root.destroy()
             store.close()
             gc.collect()
 

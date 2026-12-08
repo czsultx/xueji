@@ -16,10 +16,10 @@ class Form(tk.Toplevel):
         self.bind('<Escape>', lambda _: self.destroy())
         self.protocol('WM_DELETE_WINDOW', self.destroy)
 
-    def finish(self, first=None, submit_on_return=True):
+    def finish(self, first=None, submit_on_return=True, confirm_text='确定'):
         buttons = ttk.Frame(self.body)
         buttons.pack(fill='x', pady=(22, 0))
-        ttk.Button(buttons, text='确定', style='Primary.TButton', command=self.submit).pack(side='right')
+        ttk.Button(buttons, text=confirm_text, style='Primary.TButton', command=self.submit).pack(side='right')
         ttk.Button(buttons, text='取消', command=self.destroy).pack(side='right', padx=(0, 10))
         if submit_on_return:
             self.bind('<Return>', lambda _: self.submit())
@@ -218,4 +218,43 @@ class TagDialog(Form):
         if not self.add_new():
             return
         self.result = [self.options[key] for key in sorted(self.selected)]
+        self.destroy()
+
+
+class MilkDialog(Form):
+    def __init__(self, parent, video_name, *, position=0.0, counts=None, initial_note='',
+                 title='🥛 记录一杯牛奶', confirm_text='确认记录 🥛', time_label=None):
+        from datetime import datetime
+        from .formatting import clock_text
+        from .store import MAX_MILK_NOTE_LEN
+        self.max_len = MAX_MILK_NOTE_LEN
+        super().__init__(parent, title)
+        ttk.Label(self.body, text=video_name, style='Heading.TLabel', wraplength=480).pack(anchor='w')
+        when = time_label or datetime.now().strftime('%Y-%m-%d %H:%M')
+        ttk.Label(
+            self.body,
+            text=f'记录时间：{when}  ·  视频位置：{clock_text(position)}',
+            style='Muted.TLabel',
+        ).pack(anchor='w', pady=(8, 2))
+        if counts is not None:
+            ttk.Label(
+                self.body,
+                text=f'本视频统计：本年 {counts["year"]} 杯  ·  累计 {counts["total"]} 杯',
+                style='Muted.TLabel',
+            ).pack(anchor='w', pady=(0, 14))
+        else:
+            ttk.Frame(self.body, height=12).pack()
+        ttk.Label(self.body, text='备注（可选，直接回车即可确认）').pack(anchor='w')
+        self.note_var = tk.StringVar(value=initial_note)
+        entry = ttk.Entry(self.body, textvariable=self.note_var, width=52)
+        entry.pack(fill='x', pady=(6, 0))
+        entry.selection_range(0, 'end')
+        self.finish(entry, confirm_text=confirm_text)
+
+    def submit(self):
+        note = self.note_var.get().strip()
+        if len(note) > self.max_len:
+            messagebox.showwarning('检查输入', f'备注最多 {self.max_len} 个字符。', parent=self)
+            return
+        self.result = note
         self.destroy()

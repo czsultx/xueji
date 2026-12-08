@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{{TITLE}} · 学迹</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-system,'PingFang SC','Microsoft YaHei UI',sans-serif;min-height:100%}
+.topbar{display:flex;align-items:center;gap:10px;padding:max(12px,env(safe-area-inset-top)) 14px 12px;background:rgba(15,21,32,.92);backdrop-filter:blur(12px);border-bottom:1px solid rgba(255,255,255,.08);position:sticky;top:0;z-index:5}
+.topbar h1{margin:0;font-size:15.5px;font-weight:650;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.btn{border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.08);color:#fff;border-radius:18px;padding:7px 13px;font:600 13px system-ui,sans-serif;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.btn:active{background:rgba(115,134,255,.28)}
+.btn.accent{background:#5B6EF5;color:#fff;border-color:transparent}
+.btn.liked{background:rgba(251,113,133,.22);border-color:rgba(251,113,133,.65);color:#FDA4AF}
+.btn.milked{background:rgba(251,191,36,.22);border-color:rgba(251,191,36,.65);color:#FDE68A}
+.modal{position:fixed;inset:0;background:rgba(5,8,14,.76);display:none;align-items:center;justify-content:center;padding:18px;z-index:40;backdrop-filter:blur(6px)}
+.modal.open{display:flex}
+.modal-box{width:100%;max-width:400px;background:#131A28;border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:20px;box-shadow:0 18px 48px rgba(0,0,0,.55)}
+.modal-box h3{margin:0 0 6px;font-size:16.5px;color:#fff}
+.modal-sub{font-size:13px;color:#9BA8BE;line-height:1.5;margin-bottom:12px}
+.modal-input{width:100%;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:#fff;font:14px system-ui,sans-serif;outline:none}
+.modal-input:focus{border-color:#7386FF}
+.modal-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+#stage{position:relative;width:100%;background:#000;aspect-ratio:16/9;max-height:76vh;overflow:hidden;user-select:none;touch-action:manipulation}
+#stage:fullscreen,#stage:-webkit-full-screen{width:100vw;height:100vh;max-height:none;aspect-ratio:auto}
+#v{width:100%;height:100%;display:block;object-fit:contain;background:#000}
+#stage.fill #v{object-fit:cover}
+.chrome{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;transition:opacity .2s ease}
+.chrome.hidden{opacity:0}
+.chrome.hidden *{pointer-events:none!important}
+.scrim-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px 20px;background:linear-gradient(180deg,rgba(5,11,14,.85),transparent);pointer-events:auto}
+.scrim-top .ftitle{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.center-row{display:flex;align-items:center;justify-content:center;gap:24px;pointer-events:auto}
+.cbtn{width:46px;height:46px;border-radius:50%;border:1px solid rgba(255,255,255,.2);background:rgba(12,22,26,.72);color:#fff;font:700 13px system-ui,sans-serif;cursor:pointer;display:grid;place-items:center}
+.cbtn.main{width:62px;height:62px;font-size:22px;border:2px solid #7386FF;background:rgba(19,26,40,.85)}
+.scrim-bot{padding:18px 12px max(10px,env(safe-area-inset-bottom));background:linear-gradient(0deg,rgba(8,11,18,.94),rgba(8,11,18,.55) 65%,transparent);pointer-events:auto}
+.seek-row{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.time{font:12px ui-monospace,monospace;color:#CFD8E6;min-width:42px;text-align:center}
+#seek{flex:1;accent-color:#7386FF;height:4px;cursor:pointer}
+.act-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.spacer{flex:1}
+#hud{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);padding:9px 16px;border-radius:14px;background:rgba(15,21,32,.9);border:1px solid rgba(255,255,255,.18);font:600 14px system-ui,sans-serif;color:#fff;pointer-events:none;opacity:0;transition:opacity .16s}
+#hud.show{opacity:1}
+.panel{max-width:820px;margin:14px auto;padding:0 14px 28px}
+.card{background:#131A28;border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:15px;margin-bottom:12px}
+.card h2{margin:0 0 10px;font-size:15px;color:#E8EEF9}
+.meta{color:#9BA8BE;font-size:13px;line-height:1.6}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.rates{display:flex;gap:6px;flex-wrap:wrap}
+.rate.active{background:#5B6EF5;color:#fff;border-color:transparent}
+.marker-item{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;background:rgba(255,255,255,.05);margin-top:6px;cursor:pointer}
+.marker-time{font:700 12.5px ui-monospace,monospace;color:#7386FF}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <button class="btn" type="button" id="backBtn">‹ 返回</button>
+  <h1>{{TITLE}}</h1>
+  <a class="btn accent" href="{{DL_URL}}">下载</a>
+</header>
+<section id="stage">
+  <video id="v" playsinline webkit-playsinline preload="metadata" poster="/cover/{{VIDEO_ID}}" src="/video/{{VIDEO_ID}}"></video>
+  <div id="hud"></div>
+  <div id="chrome" class="chrome">
+    <div class="scrim-top">
+      <span class="ftitle">{{TITLE}}</span>
+      <button id="fitBtn" class="btn" type="button">适应</button>
+    </div>
+    <div class="center-row">
+      <button class="cbtn" type="button" id="rewBtn">-10s</button>
+      <button id="playBtn" class="cbtn main" type="button">▶</button>
+      <button class="cbtn" type="button" id="fwdBtn">+10s</button>
+    </div>
+    <div class="scrim-bot">
+      <div class="seek-row">
+        <span id="cur" class="time">00:00</span>
+        <input id="seek" type="range" min="0" max="1000" value="0">
+        <span id="dur" class="time">00:00</span>
+      </div>
+      <div class="act-row">
+        <button id="miniPlay" class="btn" type="button">播放</button>
+        <span class="spacer"></span>
+        <button id="milkBarBtn" class="btn" type="button">🥛</button>
+        <button id="speedBtn" class="btn" type="button">1.0×</button>
+        <button id="fsBtn" class="btn accent" type="button">⛶ 全屏</button>
+      </div>
+    </div>
+  </div>
+</section>
+<main class="panel">
+  <div class="card">
+    <h2>播放控制与资料</h2>
+    <div id="meta" class="meta">正在读取视频信息…</div>
+    <div class="actions">
+      <button id="likeBtn" class="btn" type="button">♡ 喜欢</button>
+      <button id="milkBtn" class="btn" type="button">🥛 牛奶</button>
+      <button id="fsCardBtn" class="btn" type="button">⛶ 横屏全屏</button>
+      <a class="btn" href="{{DL_URL}}">保存到手机「下载」</a>
+    </div>
+  </div>
+  <div class="card">
+    <h2>播放速度</h2>
+    <div id="rates" class="rates"></div>
+  </div>
+  <div id="markerCard" class="card" style="display:none">
+    <h2>片段标记</h2>
+    <div id="markers"></div>
+  </div>
+</main>
+<div id="milkModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="milkTitle">
+  <div class="modal-box">
+    <h3 id="milkTitle">🥛 记录一杯牛奶</h3>
+    <div id="milkSub" class="modal-sub"></div>
+    <input id="milkNote" class="modal-input" type="text" maxlength="500" placeholder="写一句备注（可选）">
+    <div class="modal-acts">
+      <button id="milkCancel" class="btn" type="button">取消</button>
+      <button id="milkConfirm" class="btn accent" type="button">确认记录 🥛</button>
+    </div>
+  </div>
+</div>
+<script>
+const vid = {{VIDEO_ID}};
+const v = document.getElementById('v');
+const stage = document.getElementById('stage');
+const chrome = document.getElementById('chrome');
+const hud = document.getElementById('hud');
+const seek = document.getElementById('seek');
+const cur = document.getElementById('cur');
+const dur = document.getElementById('dur');
+const playBtn = document.getElementById('playBtn');
+const miniPlay = document.getElementById('miniPlay');
+const fsBtn = document.getElementById('fsBtn');
+const fitBtn = document.getElementById('fitBtn');
+const speedBtn = document.getElementById('speedBtn');
+const milkBtn = document.getElementById('milkBtn');
+const milkBarBtn = document.getElementById('milkBarBtn');
+const milkModal = document.getElementById('milkModal');
+const milkSub = document.getElementById('milkSub');
+const milkNote = document.getElementById('milkNote');
+const milkCancel = document.getElementById('milkCancel');
+const milkConfirm = document.getElementById('milkConfirm');
+
+const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
+let rate = 1;
+let info = null;
+let dragging = false;
+let hideTimer = null;
+let hudTimer = null;
+let lastTap = 0;
+let lastSave = 0;
+let milkPos = 0;
+let milkBusy = false;
+
+function fmt(s) {
+  s = Math.max(0, Math.floor(s || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h
+    ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+    : `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+function toast(text) {
+  hud.textContent = text;
+  hud.classList.add('show');
+  clearTimeout(hudTimer);
+  hudTimer = setTimeout(() => hud.classList.remove('show'), 950);
+}
+
+function showChrome(keep) {
+  chrome.classList.remove('hidden');
+  clearTimeout(hideTimer);
+  if (!keep && !v.paused && !dragging) {
+    hideTimer = setTimeout(() => chrome.classList.add('hidden'), 4500);
+  }
+}
+
+function syncPlayUi() {
+  const playing = !v.paused && !v.ended;
+  playBtn.textContent = v.ended ? '↻' : playing ? '❚❚' : '▶';
+  miniPlay.textContent = v.ended ? '重播' : playing ? '暂停' : '播放';
+}
+
+function togglePlay() {
+  if (v.paused || v.ended) {
+    v.play().catch(() => {});
+  } else {
+    v.pause();
+  }
+  showChrome();
+}
+
+function jump(delta) {
+  if (!isFinite(v.duration)) return;
+  v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + delta));
+  toast(delta > 0 ? `快进 ${delta} 秒 »` : `« 快退 ${-delta} 秒`);
+  showChrome();
+}
+
+function setRate(r) {
+  rate = r;
+  v.playbackRate = r;
+  speedBtn.textContent = r + '×';
+  renderRates();
+  toast('播放速度 ' + r + '×');
+  showChrome();
+}
+
+function cycleSpeed() {
+  setRate(RATES[(RATES.indexOf(rate) + 1) % RATES.length]);
+}
+
+function renderRates() {
+  const box = document.getElementById('rates');
+  box.replaceChildren();
+  for (const r of RATES) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn rate' + (r === rate ? ' active' : '');
+    b.textContent = r + '×';
+    b.onclick = () => setRate(r);
+    box.append(b);
+  }
+}
+
+function isFs() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+async function toggleFullscreen() {
+  try {
+    if (isFs()) {
+      await (document.exitFullscreen?.() || document.webkitExitFullscreen?.());
+      screen.orientation?.unlock?.();
+    } else if (stage.requestFullscreen) {
+      await stage.requestFullscreen();
+      screen.orientation?.lock?.('landscape').catch(() => {});
+    } else if (stage.webkitRequestFullscreen) {
+      stage.webkitRequestFullscreen();
+    } else if (v.webkitEnterFullscreen) {
+      v.webkitEnterFullscreen();
+    }
+  } catch (e) {}
+  showChrome();
+}
+
+async function callApi(op, payload = {}, keepalive = false) {
+  try {
+    const r = await fetch('/library', {
+      method: 'POST',
+      keepalive,
+      headers: {'Content-Type': 'application/json', 'X-XueJi': 'catalog'},
+      body: JSON.stringify({...payload, op, id: vid}),
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveProgress(keepalive = false) {
+  if (!info || !isFinite(v.duration) || v.duration <= 0) return;
+  lastSave = Date.now();
+  callApi('progress', {stamp: info.stamp, position: v.currentTime, duration: v.duration}, keepalive);
+}
+
+function applyInfo(d) {
+  info = d;
+  const lb = document.getElementById('likeBtn');
+  lb.textContent = d.favorite > 0 ? `♥ 已喜欢 · ${d.favorite}` : '♡ 喜欢';
+  lb.className = 'btn' + (d.favorite > 0 ? ' liked' : '');
+  const mk = d.milk || {year: 0, total: 0};
+  if (mk.total > 0) {
+    milkBtn.textContent = mk.year === mk.total
+      ? `🥛 牛奶 · ${mk.year}`
+      : `🥛 牛奶 · 本年 ${mk.year} / 总 ${mk.total}`;
+    milkBtn.className = 'btn milked';
+  } else {
+    milkBtn.textContent = '🥛 牛奶';
+    milkBtn.className = 'btn';
+  }
+  milkBarBtn.textContent = mk.year > 0 ? `🥛 ${mk.year}` : '🥛';
+  milkBarBtn.className = 'btn' + (mk.total > 0 ? ' milked' : '');
+  const parts = [
+    (d.size / 1048576).toFixed(1) + ' MB',
+    d.width ? `${d.width}×${d.height}` : '',
+    d.tags?.length ? '标签：' + d.tags.join(' / ') : '',
+    d.notes ? '笔记：' + d.notes : '',
+  ].filter(Boolean);
+  document.getElementById('meta').textContent = parts.join('  ·  ') || '已连接电脑资料库';
+
+  const card = document.getElementById('markerCard');
+  const list = document.getElementById('markers');
+  if (d.markers?.length) {
+    card.style.display = '';
+    list.replaceChildren();
+    for (const m of d.markers) {
+      const row = document.createElement('div');
+      row.className = 'marker-item';
+      const timeEl = document.createElement('span');
+      timeEl.className = 'marker-time';
+      timeEl.textContent = fmt(m.time);
+      const titleEl = document.createElement('span');
+      titleEl.textContent = m.title || '未命名标记';
+      row.append(timeEl, titleEl);
+      row.onclick = () => {
+        v.currentTime = m.time;
+        v.play().catch(() => {});
+        toast('跳转到 ' + fmt(m.time));
+      };
+      list.append(row);
+    }
+  } else {
+    card.style.display = 'none';
+  }
+}
+
+document.getElementById('backBtn').onclick = () => {
+  if (history.length > 1) history.back();
+  else location.href = '/';
+};
+document.getElementById('rewBtn').onclick = () => jump(-10);
+document.getElementById('fwdBtn').onclick = () => jump(10);
+playBtn.onclick = togglePlay;
+miniPlay.onclick = togglePlay;
+speedBtn.onclick = cycleSpeed;
+fsBtn.onclick = toggleFullscreen;
+document.getElementById('fsCardBtn').onclick = toggleFullscreen;
+document.getElementById('likeBtn').onclick = async () => {
+  const d = await callApi('like');
+  if (d) applyInfo(d);
+};
+
+async function openMilkModal() {
+  if (isFs()) {
+    await toggleFullscreen();
+  }
+  milkPos = isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0;
+  const mk = info?.milk || {year: 0, total: 0};
+  milkSub.textContent = `当前视频位置：${fmt(milkPos)}  ·  本视频本年 ${mk.year} 杯 / 累计 ${mk.total} 杯`;
+  milkNote.value = '';
+  milkConfirm.disabled = false;
+  milkBusy = false;
+  milkModal.classList.add('open');
+  setTimeout(() => milkNote.focus(), 60);
+}
+
+function closeMilkModal() {
+  milkModal.classList.remove('open');
+}
+
+async function submitMilk() {
+  if (milkBusy) return;
+  milkBusy = true;
+  milkConfirm.disabled = true;
+  const d = await callApi('milk', {position: milkPos, note: milkNote.value.trim()});
+  milkBusy = false;
+  milkConfirm.disabled = false;
+  if (d) {
+    applyInfo(d);
+    closeMilkModal();
+    const y = d.milk?.year ?? 1;
+    toast(`🥛 已记录一杯牛奶（${fmt(milkPos)}）· 今年第 ${y} 杯`);
+  } else {
+    toast('记录失败，请检查电脑连接');
+  }
+}
+
+milkBtn.onclick = openMilkModal;
+milkBarBtn.onclick = openMilkModal;
+milkCancel.onclick = closeMilkModal;
+milkConfirm.onclick = submitMilk;
+milkModal.onclick = e => { if (e.target === milkModal) closeMilkModal(); };
+milkNote.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); submitMilk(); }
+  else if (e.key === 'Escape') { closeMilkModal(); }
+});
+fitBtn.onclick = () => {
+  const fill = stage.classList.toggle('fill');
+  fitBtn.textContent = fill ? '铺满' : '适应';
+  toast(fill ? '铺满全屏（无黑边）' : '适应屏幕');
+  showChrome();
+};
+
+document.addEventListener('fullscreenchange', () => {
+  const f = isFs();
+  fsBtn.textContent = f ? '⤢ 退出' : '⛶ 全屏';
+  if (!f) screen.orientation?.unlock?.();
+  showChrome();
+});
+document.addEventListener('webkitfullscreenchange', () => {
+  fsBtn.textContent = isFs() ? '⤢ 退出' : '⛶ 全屏';
+});
+
+stage.addEventListener('click', e => {
+  if (e.target.closest('button,input,a')) return;
+  const now = Date.now();
+  const rect = stage.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width;
+  if (now - lastTap < 280) {
+    lastTap = 0;
+    if (x < 0.35) jump(-10);
+    else if (x > 0.65) jump(10);
+    else togglePlay();
+    return;
+  }
+  lastTap = now;
+  setTimeout(() => {
+    if (lastTap === now) {
+      if (chrome.classList.contains('hidden')) showChrome();
+      else if (!v.paused) chrome.classList.add('hidden');
+    }
+  }, 290);
+});
+
+seek.addEventListener('input', () => {
+  dragging = true;
+  if (isFinite(v.duration)) cur.textContent = fmt((v.duration * seek.value) / 1000);
+});
+seek.addEventListener('change', () => {
+  if (isFinite(v.duration)) v.currentTime = (v.duration * seek.value) / 1000;
+  dragging = false;
+  showChrome();
+});
+
+const requestedPos = Number(new URLSearchParams(location.search).get('pos') || '0');
+
+v.addEventListener('loadedmetadata', () => {
+  dur.textContent = fmt(v.duration);
+  if (requestedPos > 0 && requestedPos < v.duration - 1) {
+    v.currentTime = requestedPos;
+  } else if (info?.progress?.position > 0 && info.progress.position < v.duration - 2) {
+    v.currentTime = info.progress.position;
+  }
+});
+v.addEventListener('timeupdate', () => {
+  if (!dragging && isFinite(v.duration) && v.duration > 0) {
+    seek.value = Math.round((v.currentTime / v.duration) * 1000);
+    cur.textContent = fmt(v.currentTime);
+    dur.textContent = fmt(v.duration);
+  }
+  if (!v.paused && Date.now() - lastSave > 15000) saveProgress(false);
+});
+v.addEventListener('play', () => { syncPlayUi(); showChrome(); });
+v.addEventListener('pause', () => { syncPlayUi(); showChrome(true); saveProgress(false); });
+v.addEventListener('ended', () => { syncPlayUi(); showChrome(true); });
+
+window.addEventListener('pagehide', () => saveProgress(true));
+renderRates();
+callApi('open').then(d => {
+  if (d) {
+    applyInfo(d);
+    if (isFinite(v.duration) && d.progress?.position > 0 && d.progress.position < v.duration - 2) {
+      v.currentTime = d.progress.position;
+    }
+  }
+});
+</script>
+</body>
+</html>

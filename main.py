@@ -1,21 +1,96 @@
 """Windows desktop entrypoint, single instance per catalog directory."""
 import argparse
 import ctypes
+from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
-import tkinter as tk
-from tkinter import messagebox
 import traceback
+
+_MAX_ERROR_LOG_BYTES = 2 * 1024 * 1024
 
 
 def catalog_key(directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     identity = directory.stat()
-    return hashlib.sha256(f'{identity.st_dev}:{identity.st_ino}'.encode()).hexdigest()[:24]
+    if identity.st_ino:
+        token = f'{identity.st_dev}:{identity.st_ino}'
+    else:
+        token = os.path.normcase(str(directory.resolve()))
+    return hashlib.sha256(token.encode()).hexdigest()[:24]
+
+
+def _append_error_log(log, exc_type, exc, tb):
+    try:
+        if log.exists() and log.stat().st_size > _MAX_ERROR_LOG_BYTES:
+            rotated = log.with_suffix('.log.old')
+            try:
+                os.replace(log, rotated)
+            except OSError:
+                pass
+        with log.open('a', encoding='utf8') as stream:
+            stream.write(f'\n--- {datetime.now().isoformat(timespec="seconds")} ---\n')
+            traceback.print_exception(exc_type, exc, tb, file=stream)
+    except OSError:
+        pass
+
+
+def _show_message(title, message, *, error=False):
+    if os.name == 'nt':
+        try:
+            flags = 0x10 if error else 0x40
+            ctypes.windll.user32.MessageBoxW(None, str(message), str(title), flags)
+            return
+        except (OSError, AttributeError):
+            pass
+    import tkinter as tk
+    from tkinter import messagebox
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        (messagebox.showerror if error else messagebox.showinfo)(title, message, parent=root)
+    finally:
+        root.destroy()
+
+
+def _run_classic_tk(data_dir):
+    import tkinter as tk
+    from tkinter import messagebox
+    from xueji.store import Store
+    from xueji.app import Application
+
+    store = None
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        store = Store(data_dir / 'library.sqlite3')
+        Application(root, store)
+        icon = Path(getattr(sys, '_MEIPASS', Path(__file__).parent)) / 'assets' / 'app.ico'
+        if icon.exists():
+            root.iconbitmap(str(icon))
+
+        def handle_error(exc_type, exc, tb):
+            log = data_dir / 'error.log'
+            if not store.is_source_location(log):
+                _append_error_log(log, exc_type, exc, tb)
+            messagebox.showerror('操作未完成', f'{exc}\n\n错误记录：{log}', parent=root)
+
+        root.report_callback_exception = handle_error
+        root.deiconify()
+        root.mainloop()
+        return 0
+    except Exception as exc:
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+        messagebox.showerror('无法启动学迹', f'{exc}\n\n资料目录：{data_dir}', parent=root)
+        root.destroy()
+        return 1
 
 
 def main():
@@ -23,11 +98,21 @@ def main():
     parser.add_argument('--data-dir', type=Path, help='自定义本机存档目录')
     parser.add_argument('--smoke-test', action='store_true', help='使用临时数据执行自检')
     parser.add_argument('--report', type=Path, help='自检结果 JSON 路径')
+    parser.add_argument('--classic', action='store_true', help='使用经典 Tkinter 界面启动')
+    parser.add_argument('--player-worker', action='store_true', help='内部参数：运行独立暗夜播放器子进程')
+    parser.add_argument('--db', type=Path, help='内部参数：播放器子进程数据库路径')
     args = parser.parse_args()
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (OSError, AttributeError):
         pass
+
+    if args.player_worker:
+        if not args.db:
+            return 2
+        from xueji.player_worker import run_worker
+        return run_worker(args.db)
+
     if args.smoke_test:
         report_stream = None
         if args.report:
@@ -42,20 +127,23 @@ def main():
                     print('Report already exists or cannot be created; no file was overwritten.', file=sys.stderr)
                 return 2
         try:
-            from xueji.smoke import run_smoke
-            report = run_smoke()
-        except Exception:
-            report = {'ok': False, 'error': traceback.format_exc()}
-        if report_stream:
-            with report_stream:
+            try:
+                from xueji.smoke import run_smoke
+                report = run_smoke()
+            except Exception:
+                report = {'ok': False, 'error': traceback.format_exc()}
+            if report_stream:
                 report_stream.write(json.dumps(report, ensure_ascii=False, indent=2))
+        finally:
+            if report_stream:
+                report_stream.close()
         if sys.stdout:
             print(json.dumps(report, ensure_ascii=True))
         return 0 if report['ok'] else 1
+
     data_dir = args.data_dir or Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'XueJi'
     mutex = None
-    root = tk.Tk()
-    root.withdraw()
+    kernel = None
     try:
         if os.name == 'nt':
             kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -67,36 +155,23 @@ def main():
             if not mutex:
                 raise OSError('无法创建资料库实例锁。')
             if ctypes.get_last_error() == 183:
-                messagebox.showinfo('学迹已在运行', '这个资料库已经打开，请使用现有的学迹窗口。', parent=root)
-                root.destroy()
+                _show_message('学迹已在运行', '这个资料库已经打开，请使用现有的学迹窗口。')
                 return 0
-        from xueji.store import Store
-        from xueji.app import Application
-        store = Store(data_dir / 'library.sqlite3')
-        app = Application(root, store)
-        icon = Path(getattr(sys, '_MEIPASS', Path(__file__).parent)) / 'assets' / 'app.ico'
-        if icon.exists():
-            root.iconbitmap(str(icon))
 
-        def handle_error(exc_type, exc, tb):
-            log = data_dir / 'error.log'
+        if not args.classic:
             try:
-                with log.open('a', encoding='utf8') as stream:
-                    traceback.print_exception(exc_type, exc, tb, file=stream)
-            except OSError:
+                from xueji.web_desktop import run_desktop
+                return run_desktop(data_dir)
+            except ImportError:
                 pass
-            messagebox.showerror('操作未完成', f'{exc}\n\n错误记录：{log}', parent=root)
-
-        root.report_callback_exception = handle_error
-        root.deiconify()
-        root.mainloop()
-        return 0
+        return _run_classic_tk(data_dir)
     except Exception as exc:
-        messagebox.showerror('无法启动学迹', f'{exc}\n\n资料目录：{data_dir}', parent=root)
-        root.destroy()
+        log = data_dir / 'error.log'
+        _append_error_log(log, type(exc), exc, exc.__traceback__)
+        _show_message('无法启动学迹', f'{exc}\n\n资料目录：{data_dir}\n错误记录：{log}', error=True)
         return 1
     finally:
-        if mutex:
+        if mutex and kernel:
             kernel.CloseHandle(mutex)
 
 

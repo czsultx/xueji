@@ -154,7 +154,7 @@ def run_smoke():
             assert app.video_tree.get_children() == (first,)
             app.video_tree.selection_set(first)
             app.on_video_selection()
-            app.favorite_button.invoke()
+            app.batch_favorite(False)
             assert not app.video_tree.get_children()
             app.navigate('all')
             app.video_tree.selection_set(first)

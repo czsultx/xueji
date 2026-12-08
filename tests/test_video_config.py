@@ -19,6 +19,14 @@ class VideoConfigTests(unittest.TestCase):
             vid = store.videos()[0]['id']
             store.close()
             with closing(sqlite3.connect(path)) as db:
+                db.execute('DROP TABLE IF EXISTS milk_logs')
+                db.execute('DROP TABLE IF EXISTS video_like_bonus')
+                db.execute('DROP TABLE IF EXISTS folder_like_bonus')
+                db.execute('DROP TABLE IF EXISTS media_info')
+                db.execute('DROP TABLE IF EXISTS video_opens')
+                db.execute('DROP TABLE IF EXISTS folder_opens')
+                db.execute('DROP TABLE IF EXISTS folder_marks')
+                db.execute('DROP TABLE IF EXISTS folder_tags')
                 db.execute('DROP TABLE video_configs')
                 db.execute('PRAGMA user_version=5')
                 db.commit()
@@ -30,7 +38,7 @@ class VideoConfigTests(unittest.TestCase):
                 store.restore(archive)
                 self.assertEqual(store.markers(vid),[])
                 self.assertIsNone(store.marker_config_path(vid))
-                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0],6)
+                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0],11)
             finally:
                 store.close()
 

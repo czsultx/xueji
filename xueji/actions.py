@@ -11,6 +11,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+from . import __version__
 from .dialogs import SourceDialog, TextDialog, ChoiceDialog, TagDialog, NotesDialog
 from .paths import resolve_video, normalize_relative
 from .scanner import scan, ScanCancelled, VIDEO_EXTENSIONS
@@ -35,6 +36,15 @@ def guarded(method):
 class Actions:
     def selected_ids(self):
         return [int(item) for item in self.video_tree.selection() if item in self.rows]
+
+    def selected_folders(self):
+        return [(folder['source_id'], folder['relative_path']) for item in self.video_tree.selection()
+                if (folder := self.folder_rows.get(item)) and folder['relative_path']]
+
+    @guarded
+    def pin_folders(self, pinned):
+        self.store.mark_folders(self.selected_folders(), 'pinned', pinned)
+        self.refresh_all()
 
     def choose_source(self):
         sid = self.scope.get('source_id')
@@ -128,14 +138,19 @@ class Actions:
         window.geometry(f'+{self.root.winfo_rootx()+200}+{self.root.winfo_rooty()+160}')
         window.grab_set()
 
+        cached_media = self.store.media_cache(sid)
+
         def worker():
             try:
-                entries = scan(source['root'], cancelled.is_set, lambda count: events.put(('progress', count)))
+                entries = scan(source['root'], cancelled.is_set, lambda count: events.put(('progress', count)), cached_media=cached_media)
                 events.put(('done', entries))
             except Exception as exc:
                 events.put(('error', exc))
 
         def poll():
+            if not self.root.winfo_exists():
+                cancelled.set()
+                return
             try:
                 while True:
                     kind, value = events.get_nowait()
@@ -154,7 +169,9 @@ class Actions:
                         try:
                             result = self.store.apply_scan(sid, value)
                             self.refresh_all()
-                            self.notice(f'存档已更新：发现 {result["found"]:,} 个视频，新增 {result["new"]:,} 个，上次扫描未找到 {result["missing"]:,} 个。')
+                            skipped = getattr(value, 'skipped', 0)
+                            skip_note = f'，跳过 {skipped} 个无权限项' if skipped else ''
+                            self.notice(f'存档已更新：发现 {result["found"]:,} 个视频，新增 {result["new"]:,} 个，上次扫描未找到 {result["missing"]:,} 个{skip_note}。')
                             self.generate_thumbnails(sid=sid, announce=False)
                         except (ValueError, sqlite3.Error) as exc:
                             messagebox.showerror('保存失败', f'{exc}\n原存档保持不变。', parent=self.root)
@@ -190,17 +207,28 @@ class Actions:
     @guarded
     def batch_tags(self):
         ids = self.selected_ids()
-        if not ids:
+        folders = self.selected_folders()
+        if not ids and not folders:
             return
         self.flush_editor()
         result = TagDialog(self.root, [tag for tag, _ in self.store.tags()], batch=True).result
         if result:
-            self.store.add_tags(ids, result)
+            self.store.tag_folders(folders, result)
+            if ids:
+                self.store.add_tags(ids, result)
             self.refresh_all()
-            self.notice(f'已为 {len(ids)} 个视频添加标签。')
+            self.notice(f'已为 {len(ids)+len(folders)} 项添加标签。')
 
     @guarded
     def choose_tags(self):
+        folders = self.selected_folders()
+        if folders and len(self.video_tree.selection()) == 1:
+            item = self.folder_rows[self.video_tree.selection()[0]]
+            result = TagDialog(self.root, [tag for tag, _ in self.store.tags()], initial=item.get('tags', [])).result
+            if result is not None:
+                self.store.tag_folders(folders, result, replace=True)
+                self.refresh_all()
+            return
         ids = self.selected_ids()
         if len(ids) != 1:
             return
@@ -214,23 +242,20 @@ class Actions:
 
     @guarded
     def toggle_favorite(self):
-        ids = self.selected_ids()
-        if len(ids) != 1:
-            return
-        self.flush_editor()
-        favorite = not self.store.video(ids[0])['favorite']
-        self.store.set_favorite(ids, favorite)
-        self.refresh_all()
-        self.notice('已加入“我喜欢的”。' if favorite else '已取消喜欢。')
+        self.batch_favorite(True)
 
     @guarded
     def batch_favorite(self, favorite):
         ids = self.selected_ids()
-        if ids:
+        folders = self.selected_folders()
+        if ids or folders:
             self.flush_editor()
-            self.store.set_favorite(ids, favorite)
+            if favorite:
+                self.store.add_like(ids,folders)
+            else:
+                self.store.mark_folders(folders,'favorite',False)
+                self.store.set_favorite(ids,False)
             self.refresh_all()
-            self.notice(f'已为 {len(ids)} 个视频' + ('标记喜欢。' if favorite else '取消喜欢。'))
 
     @guarded
     def batch_state(self):
@@ -319,34 +344,61 @@ class Actions:
             self.store.move_in_collection(tid, ids[0], direction)
             self.refresh_videos()
 
-    @guarded
-    def open_video(self, folder=False, external=False):
-        self.flush_editor()
-        ids = self.selected_ids()
-        if len(ids) != 1:
-            return
-        video = self.store.video(ids[0])
+    def open_video_by_id(self, video_id, *, folder=False, external=False, parent=None, start_at=None):
+        owner = parent or self.root
+        video = self.store.video(video_id)
         target = resolve_video(video['root'], video['relative_path'])
         if not target.is_file():
-            messagebox.showinfo('视频暂不可用', f'请接入“{video["source_name"]}”对应的硬盘。\n\n{target}\n\n若盘符改变，请编辑资料源根目录；若文件已移动，请使用“重新定位”。本机存档不受影响。', parent=self.root)
+            messagebox.showinfo('视频暂不可用', f'请接入“{video["source_name"]}”对应的硬盘。\n\n{target}\n\n若盘符改变，请编辑资料源根目录；若文件已移动，请使用“重新定位”。本机存档不受影响。', parent=owner)
             return
         if folder:
             subprocess.Popen(['explorer.exe', '/select,', str(target)])
         elif target.suffix.lower() in VIDEO_EXTENSIONS:
             if external:
                 os.startfile(str(target))
+                self.record_video_open(video['id'])
             else:
                 from .player import Player
                 try:
                     if self.player and self.player.winfo_exists():
-                        self.player.load(video['id'])
+                        self.player.load(video['id'], start_at=start_at)
                         self.player.lift()
                     else:
-                        self.player = Player(self, video['id'])
+                        self.player = Player(self, video['id'], start_at=start_at)
                 except RuntimeError as exc:
-                    messagebox.showerror('播放器未能启动', f'{exc}\n可从“更多”使用系统默认播放器。', parent=self.root)
+                    messagebox.showerror('播放器未能启动', f'{exc}\n可从“更多”使用系统默认播放器。', parent=owner)
         else:
             raise ValueError('只能打开支持的视频格式。')
+
+    @guarded
+    def record_milk_for_selected(self):
+        self.flush_editor()
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        self.record_milk_for_video(ids[0])
+
+    @guarded
+    def record_milk_for_video(self, video_id, *, position=0.0, parent=None):
+        from .dialogs import MilkDialog
+        video = self.store.video(video_id)
+        counts = self.store.video_milk_counts(video_id)
+        note = MilkDialog(parent or self.root, video['name'], position=position, counts=counts).result
+        if note is None:
+            return False
+        self.store.add_milk_log(video_id, position=position, note=note)
+        updated = self.store.video_milk_counts(video_id)
+        self.refresh_milk_views()
+        self.notice(f'🥛 已记录「{video["name"]}」· 本年共 {updated["year"]} 杯')
+        return True
+
+    @guarded
+    def open_video(self, folder=False, external=False):
+        self.flush_editor()
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        self.open_video_by_id(ids[0], folder=folder, external=external)
 
     @guarded
     def relink_video(self):
@@ -400,7 +452,7 @@ class Actions:
             self.edit_id = None
             self.scope = {}
             self.current_nav = 'all'
-            self.refresh_all()
+            self.refresh_all(clear_images=True)
             messagebox.showinfo('恢复完成', f'资料库已恢复。\n\n恢复前副本保存在：\n{before}', parent=self.root)
 
     def close_player(self):
@@ -408,4 +460,4 @@ class Actions:
             self.player.close()
 
     def about(self):
-        messagebox.showinfo('关于学迹', f'学迹 1.10 · 本地学习资料库\n\n启动和浏览只读取本机存档，不扫描资料硬盘。\n手动更新才会访问资料目录；双击视频打开内置播放器，支持倍速与续播。\nCtrl / Shift 可多选；Ctrl+F 搜索；Ctrl+S 保存。\n标签支持选择或手动新增；喜欢的视频可在左侧集中查看。\n\n数据位置：\n{self.store.path}\n\n请定期通过“备份”菜单导出资料库。', parent=self.root)
+        messagebox.showinfo('关于学迹', f'学迹 {__version__} · 本地学习资料库\n\n启动和浏览只读取本机存档，不扫描资料硬盘。\n手动更新才会访问资料目录；双击视频打开内置播放器，支持倍速与续播。\nCtrl / Shift 可多选；Ctrl+F 搜索；Ctrl+S 保存。\n标签支持选择或手动新增；喜欢的视频可在左侧集中查看。\n\n数据位置：\n{self.store.path}\n\n请定期通过“备份”菜单导出资料库。', parent=self.root)

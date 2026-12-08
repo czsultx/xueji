@@ -5,44 +5,43 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 
-def timestamp(value):
-    total = max(0,int(value))
-    hours, rest = divmod(total,3600)
-    minutes, seconds = divmod(rest,60)
-    return f'{hours:02}:{minutes:02}:{seconds:02}'
+from .formatting import timestamp_text as timestamp
 
 
 class MarkerPanel(ttk.Frame):
     def __init__(self, notebook, player):
-        super().__init__(notebook,padding=8)
+        super().__init__(notebook, padding=10, style='Player.Panel.TFrame')
         self.player = player
         self.rows = []
         self.title_var = tk.StringVar()
-        ttk.Label(self,text='记下当前时刻，点击标记即可跳转',style='Muted.TLabel').pack(anchor='w',pady=(0,10))
-        ttk.Entry(self,textvariable=self.title_var,width=27).pack(fill='x')
-        ttk.Button(self,text='＋ 标记当前时刻',style='Primary.TButton',command=self.add).pack(fill='x',pady=(8,12))
-        listing_frame = ttk.Frame(self)
-        self.listing = ttk.Treeview(listing_frame,columns=('time','title'),show='headings',selectmode='browse',height=5)
-        self.listing.heading('time',text='时间')
-        self.listing.heading('title',text='名称')
-        self.listing.column('time',width=75,stretch=False)
-        self.listing.column('title',width=155)
-        scroll = ttk.Scrollbar(listing_frame,orient='vertical',command=self.listing.yview)
+        ttk.Label(self, text='记下当前时刻，点击标记即可跳转', style='Player.Muted.TLabel').pack(anchor='w', pady=(0, 8))
+        ttk.Entry(self, textvariable=self.title_var, width=27, style='Player.TEntry').pack(fill='x')
+        ttk.Button(self, text='＋ 标记当前时刻', style='Player.Primary.TButton', command=self.add).pack(fill='x', pady=(8, 10))
+        listing_frame = ttk.Frame(self, style='Player.Panel.TFrame')
+        self.listing = ttk.Treeview(
+            listing_frame, columns=('time', 'title'), show='headings',
+            selectmode='browse', height=5, style='Player.Treeview',
+        )
+        self.listing.heading('time', text='时间')
+        self.listing.heading('title', text='名称')
+        self.listing.column('time', width=72, stretch=False)
+        self.listing.column('title', width=155)
+        scroll = ttk.Scrollbar(listing_frame, orient='vertical', command=self.listing.yview, style='Player.Vertical.TScrollbar')
         self.listing.configure(yscrollcommand=scroll.set)
-        scroll.pack(side='right',fill='y')
-        self.listing.pack(fill='both',expand=True)
-        self.listing.bind('<ButtonRelease-1>',self.clicked)
-        self.listing.bind('<Return>',self.jump)
-        footer = ttk.Frame(self)
-        footer.pack(side='bottom',fill='x')
-        buttons = ttk.Frame(footer)
-        buttons.pack(fill='x',pady=10)
-        ttk.Button(buttons,text='改名',command=self.rename,width=6).pack(side='left')
-        ttk.Button(buttons,text='删除',command=self.remove,width=6).pack(side='left',padx=6)
-        ttk.Button(buttons,text='跳转',command=self.jump,width=6).pack(side='right')
-        ttk.Button(footer,text='查看独立配置文件',command=self.show_config).pack(fill='x')
-        ttk.Label(footer,text='配置由学迹维护，随资料库备份\n仅存本机，不修改原视频',style='Muted.TLabel').pack(anchor='w',pady=(10,0))
-        listing_frame.pack(fill='both',expand=True)
+        scroll.pack(side='right', fill='y')
+        self.listing.pack(fill='both', expand=True)
+        self.listing.bind('<ButtonRelease-1>', self.clicked)
+        self.listing.bind('<Return>', self.jump)
+        footer = ttk.Frame(self, style='Player.Panel.TFrame')
+        footer.pack(side='bottom', fill='x')
+        buttons = ttk.Frame(footer, style='Player.Panel.TFrame')
+        buttons.pack(fill='x', pady=10)
+        ttk.Button(buttons, text='改名', command=self.rename, width=6, style='Player.TButton').pack(side='left')
+        ttk.Button(buttons, text='删除', command=self.remove, width=6, style='Player.TButton').pack(side='left', padx=6)
+        ttk.Button(buttons, text='跳转', command=self.jump, width=6, style='Player.TButton').pack(side='right')
+        ttk.Button(footer, text='查看独立配置文件', command=self.show_config, style='Player.TButton').pack(fill='x')
+        ttk.Label(footer, text='配置由学迹维护，随资料库备份\n仅存本机，不修改原视频', style='Player.Muted.TLabel').pack(anchor='w', pady=(8, 0))
+        listing_frame.pack(fill='both', expand=True)
 
     def refresh(self, sync=False):
         self.rows = self.player.app.store.markers(self.player.current['id'])
@@ -55,6 +54,8 @@ class MarkerPanel(ttk.Frame):
                 self.player.app.store.marker_config_path(self.player.current['id'])
             except (ValueError,OSError,sqlite3.Error):
                 self.player.status.set('标记可用，独立配置同步失败；可点“查看配置”重试')
+        if hasattr(self.player, 'sync_seek_markers'):
+            self.player.sync_seek_markers()
 
     def selected(self):
         items = self.listing.selection()
@@ -65,6 +66,8 @@ class MarkerPanel(ttk.Frame):
             self.player.app.store.save_markers(self.player.current['id'],rows)
             self.refresh()
             self.player.status.set('片段标记已保存到本机配置')
+            if hasattr(self.player.app, 'notify_change'):
+                self.player.app.notify_change('markers', self.player.current['id'])
         except (ValueError,OSError,sqlite3.Error) as exc:
             self.refresh()
             messagebox.showerror('标记保存提示',str(exc),parent=self.player)

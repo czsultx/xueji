@@ -9,6 +9,11 @@ import zlib
 
 WIDTH, HEIGHT = 256, 144
 MAX_IMAGE_BYTES = 512 * 1024
+_ALLOWED_CHUNKS = frozenset((
+    b'pHYs', b'tEXt', b'gAMA', b'sRGB', b'cHRM',
+    b'cICP', b'iCCP', b'mDCv', b'cLLi',
+))
+_FFMPEG_CACHE = {}
 
 
 class ThumbnailCancelled(Exception):
@@ -16,17 +21,33 @@ class ThumbnailCancelled(Exception):
 
 
 def find_ffmpeg():
-    if getattr(sys, 'frozen', False):
+    frozen = bool(getattr(sys, 'frozen', False))
+    cache_key = (frozen, getattr(sys, '_MEIPASS', None))
+    cached = _FFMPEG_CACHE.get(cache_key)
+    if cached is not None and cached.is_file():
+        return cached
+    if frozen:
         bundled = Path(sys._MEIPASS) / 'bin' / 'ffmpeg.exe'
         if bundled.is_file():
+            _FFMPEG_CACHE[cache_key] = bundled
             return bundled
+        raise FileNotFoundError('未找到内置视频缩略图组件，请使用完整的新版 EXE。')
     project = Path(__file__).resolve().parents[1]
+    for pattern in (
+        project / '.build' / 'ffmpeg.exe',
+    ):
+        if pattern.is_file():
+            _FFMPEG_CACHE[cache_key] = pattern
+            return pattern
     candidates = sorted((project / '.build' / 'media-packages' / 'imageio_ffmpeg' / 'binaries').glob('ffmpeg*.exe'))
     if candidates:
+        _FFMPEG_CACHE[cache_key] = candidates[0]
         return candidates[0]
     installed = shutil.which('ffmpeg')
     if installed:
-        return Path(installed)
+        found = Path(installed)
+        _FFMPEG_CACHE[cache_key] = found
+        return found
     raise FileNotFoundError('未找到视频缩略图组件，请使用完整的新版 EXE。')
 
 
@@ -55,7 +76,7 @@ def validate_png(data):
         elif kind == b'IEND':
             ended = length == 0 and end == len(data)
             break
-        elif kind not in (b'pHYs', b'tEXt', b'gAMA', b'sRGB', b'cHRM'):
+        elif kind not in _ALLOWED_CHUNKS:
             raise ValueError('缩略图包含不支持的数据块。')
         offset = end
     stride = WIDTH * (3 if color == 2 else 4) + 1
@@ -69,24 +90,32 @@ def validate_png(data):
         raise ValueError('缩略图像素不完整。')
 
 
-def extract_frame(path, cancelled=lambda: False, timeout=12):
+def extract_frame(path, cancelled=lambda: False, timeout=12, *, still=False):
     if cancelled():
         raise ThumbnailCancelled()
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError('视频暂不可用，请接入资料硬盘。')
     executable = find_ffmpeg()
-    for seek in ('5', '0'):
+    still_bytes = path.read_bytes() if (still and '%' in str(path)) else None
+    for seek in (('0',) if still else ('5', '0')):
         if cancelled():
             raise ThumbnailCancelled()
+        if still_bytes is not None:
+            input_args = ['-f', 'png_pipe', '-i', 'pipe:0']
+            stdin_mode = subprocess.PIPE
+        else:
+            input_args = ['-ss', seek, '-i', str(path)]
+            stdin_mode = subprocess.DEVNULL
         command = [str(executable), '-hide_banner', '-loglevel', 'error', '-nostdin',
-                   '-protocol_whitelist', 'file,pipe', '-ss', seek, '-i', str(path),
+                   '-protocol_whitelist', 'file,pipe', *input_args,
                    '-map', '0:v:0', '-frames:v', '1', '-an', '-sn', '-threads', '1',
                    '-vf', f'scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=0x20343e',
                    '-pix_fmt', 'rgb24', '-f', 'image2pipe', '-c:v', 'png', 'pipe:1']
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        process = subprocess.Popen(command, stdin=stdin_mode, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         started = time.monotonic()
+        pending_input = still_bytes
         try:
             while True:
                 if cancelled():
@@ -94,9 +123,11 @@ def extract_frame(path, cancelled=lambda: False, timeout=12):
                 if time.monotonic() - started > timeout:
                     raise TimeoutError('提取图片超时，原视频未改动。')
                 try:
-                    output, _ = process.communicate(timeout=.15)
+                    output, _ = process.communicate(input=pending_input, timeout=.15)
+                    pending_input = None
                     break
                 except subprocess.TimeoutExpired:
+                    pending_input = None
                     continue
             if cancelled():
                 raise ThumbnailCancelled()
@@ -106,5 +137,8 @@ def extract_frame(path, cancelled=lambda: False, timeout=12):
         finally:
             if process.poll() is None:
                 process.kill()
-            process.communicate()
+                try:
+                    process.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
     raise ValueError('未能读取视频画面，可能是格式不支持或文件损坏。')

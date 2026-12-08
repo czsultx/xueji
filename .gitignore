@@ -10,7 +10,12 @@ dist/
 *.sqlite
 *.db
 *.db-*
+*.apk
+*.exe
+*.jks
 .env
 .env.*
 !.env.example
 *.log
+*.log.old
+/video-versions.html

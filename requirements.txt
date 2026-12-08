@@ -1,0 +1,8 @@
+# XueJi runtime and packaging dependencies (Python 3.12+, Windows)
+pymediainfo==7.0.1
+send2trash==2.2.0
+pywin32==312
+qrcode==8.2
+imageio-ffmpeg==0.6.0
+pywebview==6.2.1
+pyinstaller==6.22.3

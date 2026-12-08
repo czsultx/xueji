@@ -1,0 +1,255 @@
+"""Tests for mobile/share.py and mobile/catalog.py (auth, HTTP streaming, RPC, safe mode)."""
+import http.client
+import io
+import json
+from pathlib import Path
+import secrets
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / 'mobile') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'mobile'))
+
+import share
+from tools.make_icon import png
+from xueji.scanner import ScanEntry
+from xueji.store import Store
+
+
+def _sample_thumb():
+    return png(256, 144, bytes([40, 80, 120, 255]) * (256 * 144))
+
+
+class _FakeSocket:
+    """In-memory socket adapter so Handler can be tested over real HTTP/1.1 wire bytes without OS ports."""
+    def __init__(self, request_bytes):
+        self._rfile = io.BytesIO(request_bytes)
+        self._wfile = io.BytesIO()
+
+    def makefile(self, mode, *_args, **_kwargs):
+        return self._rfile if 'r' in mode else self._wfile
+
+    def sendall(self, data):
+        self._wfile.write(data)
+
+    def close(self):
+        pass
+
+    def response_bytes(self):
+        return self._wfile.getvalue()
+
+
+class _FakeRespSocket:
+    def __init__(self, raw):
+        self._buf = io.BytesIO(raw)
+
+    def makefile(self, *_args, **_kwargs):
+        return self._buf
+
+
+class MobileServerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+        self.src = self.base / 'media'
+        (self.src / 'Course').mkdir(parents=True)
+        self.clip = self.src / 'Course' / 'lesson.mkv'
+        self.clip.write_bytes(b'0123456789ABCDEF')
+        self.empty_clip = self.src / 'Course' / 'empty.mp4'
+        self.empty_clip.write_bytes(b'')
+        self.db_path = self.base / 'library.sqlite3'
+        store = Store(self.db_path)
+        try:
+            self.sid = store.add_source('DiskA', str(self.src))
+            st1 = self.clip.stat()
+            st2 = self.empty_clip.stat()
+            store.apply_scan(self.sid, [
+                ScanEntry('Course/lesson.mkv', st1.st_size, st1.st_mtime, 120.0, 1920, 1080),
+                ScanEntry('Course/empty.mp4', st2.st_size, st2.st_mtime, 120.0, 1280, 720),
+            ])
+            vids = {v['name']: v for v in store.videos()}
+            self.vid = vids['lesson.mkv']['id']
+            self.empty_vid = vids['empty.mp4']['id']
+            store.set_thumbnail(vids['lesson.mkv'], _sample_thumb())
+        finally:
+            store.close()
+        self.server = SimpleNamespace(
+            db=self.db_path,
+            pin='12345678',
+            token=secrets.token_hex(32),
+            lock=threading.Lock(),
+            auth_lock=threading.Lock(),
+            attempts={},
+            allow_file_ops=False,
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def request(self, method, path, body=None, headers=None, client_ip='192.168.1.50'):
+        hdrs = {'Host': '192.168.1.10:8080', **(headers or {})}
+        payload = body if isinstance(body, (bytes, bytearray)) else (body.encode('utf-8') if body else b'')
+        if payload and 'Content-Length' not in hdrs:
+            hdrs['Content-Length'] = str(len(payload))
+        head = f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in hdrs.items()) + '\r\n'
+        sock = _FakeSocket(head.encode('utf-8') + payload)
+        share.Handler(sock, (client_ip, 50000), self.server)
+        resp = http.client.HTTPResponse(_FakeRespSocket(sock.response_bytes()), method=method)
+        resp.begin()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+
+    def api(self, payload, cookie=None):
+        hdrs = {
+            'Content-Type': 'application/json',
+            'X-XueJi': 'catalog',
+            'Cookie': cookie or f'other=1; session={self.server.token}',
+        }
+        status, _, data = self.request('POST', '/library', json.dumps(payload).encode('utf-8'), hdrs)
+        return status, json.loads(data.decode('utf-8'))
+
+    def test_auth_pairing_cookie_parsing_and_per_ip_rate_limit(self):
+        status, hdrs, _ = self.request('GET', '/')
+        self.assertEqual(status, 401)
+        self.assertEqual(hdrs.get('X-Frame-Options'), 'DENY')
+        self.assertIn("default-src 'self'", hdrs.get('Content-Security-Policy', ''))
+
+        # Per-IP rate limit: 8 wrong PINs lock out attacker IP, while another LAN IP can still pair
+        for _ in range(8):
+            status, _, _ = self.request(
+                'POST', '/pair', b'pin=00000000',
+                {'Content-Type': 'application/x-www-form-urlencoded'},
+                client_ip='192.168.1.99',
+            )
+            self.assertEqual(status, 403)
+        status, _, _ = self.request(
+            'POST', '/pair', f'pin={self.server.pin}'.encode(),
+            {'Content-Type': 'application/x-www-form-urlencoded'},
+            client_ip='192.168.1.99',
+        )
+        self.assertEqual(status, 429)
+
+        # Legitimate phone IP succeeds -> 303 redirect to / with HttpOnly SameSite=Strict cookie
+        status, hdrs, _ = self.request(
+            'POST', '/pair', f'pin={self.server.pin}'.encode(),
+            {'Content-Type': 'application/x-www-form-urlencoded'},
+            client_ip='192.168.1.50',
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(hdrs.get('Location'), '/')
+        self.assertIn('HttpOnly', hdrs.get('Set-Cookie', ''))
+        self.assertIn('SameSite=Strict', hdrs.get('Set-Cookie', ''))
+
+        # Multiple cookies on same LAN IP must still authenticate cleanly
+        status, _, body = self.request('GET', '/', headers={'Cookie': f'foo=bar; session={self.server.token}; baz=1'})
+        self.assertEqual(status, 200)
+        self.assertIn(b'parseHashView', body)
+
+    def test_video_range_streaming_mime_zero_byte_and_cover_etag(self):
+        cookie = {'Cookie': f'session={self.server.token}'}
+
+        # Play page rendered from player.html with no unresolved placeholders
+        status, _, body = self.request('GET', f'/play/{self.vid}', headers=cookie)
+        self.assertEqual(status, 200)
+        self.assertNotIn(b'{{TITLE}}', body)
+        self.assertIn(b'lesson.mkv', body)
+
+        # Cover returns PNG with ETag and supports 304 Not Modified
+        status, hdrs, _ = self.request('GET', f'/cover/{self.vid}', headers=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get('Content-Type'), 'image/png')
+        etag = hdrs.get('ETag')
+        self.assertTrue(etag)
+        status304, _, body304 = self.request('GET', f'/cover/{self.vid}', headers={**cookie, 'If-None-Match': etag})
+        self.assertEqual(status304, 304)
+        self.assertEqual(body304, b'')
+
+        # Video Range streaming + explicit MKV MIME
+        status, hdrs, chunk = self.request('GET', f'/video/{self.vid}', headers={**cookie, 'Range': 'bytes=4-9'})
+        self.assertEqual(status, 206)
+        self.assertEqual(chunk, b'456789')
+        self.assertEqual(hdrs.get('Content-Range'), 'bytes 4-9/16')
+        self.assertEqual(hdrs.get('Content-Type'), 'video/x-matroska')
+        self.assertEqual(hdrs.get('X-Content-Type-Options'), 'nosniff')
+
+        # Suffix range
+        status, _, suffix = self.request('GET', f'/video/{self.vid}', headers={**cookie, 'Range': 'bytes=-4'})
+        self.assertEqual(status, 206)
+        self.assertEqual(suffix, b'CDEF')
+
+        # Zero-byte file: 200 without Range, 416 with Range
+        status, _, empty_body = self.request('GET', f'/video/{self.empty_vid}', headers=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(empty_body, b'')
+        status, hdrs, _ = self.request('GET', f'/video/{self.empty_vid}', headers={**cookie, 'Range': 'bytes=0-'})
+        self.assertEqual(status, 416)
+        self.assertEqual(hdrs.get('Content-Range'), 'bytes */0')
+
+    def test_library_rpc_blank_marker_list_privacy_and_safe_mode_gate(self):
+        # Single-RPC list + include_home strips root and exposes has_thumb
+        status, data = self.api({'op': 'list', 'source': self.sid, 'folder': 'Course', 'include_home': True})
+        self.assertEqual(status, 200)
+        self.assertIn('home', data)
+        self.assertFalse(data['home']['allow_file_ops'])
+        by_name = {v['name']: v for v in data['videos']}
+        self.assertNotIn('root', by_name['lesson.mkv'])
+        self.assertTrue(by_name['lesson.mkv']['has_thumb'])
+        self.assertFalse(by_name['empty.mp4']['has_thumb'])
+
+        # Blank marker title succeeds with default timestamp label, and unmark removes single match
+        status, detail = self.api({'op': 'marker', 'id': self.vid, 'position': 65.0, 'title': ''})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(detail['markers']), 1)
+        self.assertEqual(detail['markers'][0]['title'], '标记 00:01:05')
+        status, detail = self.api({'op': 'unmark', 'id': self.vid, 'marker': detail['markers'][0]})
+        self.assertEqual(status, 200)
+        self.assertEqual(detail['markers'], [])
+
+        # Tags rejects bare string instead of splitting characters
+        status, err = self.api({'op': 'tags', 'id': self.vid, 'tags': 'Python'})
+        self.assertEqual(status, 400)
+        self.assertIn('error', err)
+
+        # Case-insensitive folder operations work
+        status, _ = self.api({'op': 'folder_like', 'source': self.sid, 'folder': 'course'})
+        self.assertEqual(status, 200)
+
+        # Safe mode blocks destructive/arbitrary host ops
+        for blocked in (
+            {'op': 'source_add', 'name': 'X', 'root': str(self.base)},
+            {'op': 'trash_folder', 'source': self.sid, 'relative': 'Course'},
+            {'op': 'backup', 'path': str(self.base / 'custom.xueji')},
+        ):
+            status, err = self.api(blocked)
+            self.assertEqual(status, 400, blocked)
+            self.assertIn('安全共享模式', err['error'])
+
+    def test_trash_folder_normalizes_path_and_verifies_recycle_success(self):
+        self.server.allow_file_ops = True
+        # If send2trash does not actually remove the folder, DB records must remain intact
+        with patch('send2trash.win.modern.send2trash', side_effect=lambda p: None):
+            status, _ = self.api({'op': 'trash_folder', 'source': self.sid, 'relative': r'Course'})
+            self.assertNotEqual(status, 200)
+        status, data = self.api({'op': 'list', 'source': self.sid, 'recursive': True})
+        self.assertEqual(len(data['videos']), 2)
+
+        # When send2trash removes the folder, backslash-formatted relative path still clears DB cleanly
+        nested = self.src / 'Course' / 'Sub'
+        nested.mkdir()
+        with patch('send2trash.win.modern.send2trash', side_effect=lambda p: shutil.rmtree(p)):
+            status, _ = self.api({'op': 'trash_folder', 'source': self.sid, 'relative': r'Course\Sub'})
+            self.assertEqual(status, 200)
+            status, _ = self.api({'op': 'trash_folder', 'source': self.sid, 'relative': 'Course'})
+            self.assertEqual(status, 200)
+        status, data = self.api({'op': 'list', 'source': self.sid, 'recursive': True})
+        self.assertEqual(data['videos'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()

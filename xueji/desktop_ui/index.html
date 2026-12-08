@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="xueji-token" content="__XUEJI_TOKEN__">
+<title>学迹 · 本地学习资料库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+          <rect x="2" y="2" width="24" height="24" rx="7" fill="url(#xjGrad)"/>
+          <path d="M11.5 9.4L19.2 14L11.5 18.6V9.4Z" fill="#fff"/>
+          <defs>
+            <linearGradient id="xjGrad" x1="2" y1="2" x2="26" y2="26">
+              <stop stop-color="#5B6EF5"/>
+              <stop offset="1" stop-color="#7B5CF6"/>
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+      <div class="brand-meta">
+        <div class="brand-name">学迹</div>
+        <div class="brand-sub"><span class="dot-ok"></span>本机离线存档</div>
+      </div>
+      <button class="icon-btn" id="themeBtn" type="button" title="切换浅色 / 暗夜主题">🌙</button>
+    </div>
+
+    <div class="nav-scroll" id="navScroll">
+      <div class="nav-group">
+        <button class="nav-item active" data-nav="all" id="navAll">
+          <span class="nav-ico">🎬</span><span class="nav-lbl">全部视频</span><span class="nav-badge" id="badgeAll">0</span>
+        </button>
+        <button class="nav-item" data-nav="favorites" id="navFav">
+          <span class="nav-ico fav">♥</span><span class="nav-lbl">我喜欢的</span><span class="nav-badge" id="badgeFav">0</span>
+        </button>
+        <button class="nav-item" data-nav="milk" id="navMilk">
+          <span class="nav-ico">🥛</span><span class="nav-lbl">牛奶记录</span><span class="nav-badge amber" id="badgeMilk">0</span>
+        </button>
+        <button class="nav-item" data-nav="duplicates" id="navDup">
+          <span class="nav-ico">✨</span><span class="nav-lbl">视频查重</span>
+        </button>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-sec-head">
+          <span>资料源</span>
+          <button class="mini-add" id="addSourceBtn" type="button" title="添加资料源">＋ 添加</button>
+        </div>
+        <div id="sourceNav"></div>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-sec-head">
+          <span>课程 / 专题</span>
+          <button class="mini-add" id="addColBtn" type="button" title="新建专题">＋ 新建</button>
+        </div>
+        <div id="colNav"></div>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-sec-head">
+          <span>标签</span>
+        </div>
+        <div class="tag-cloud" id="tagNav"></div>
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <button class="foot-btn" id="mobileLinkBtn" type="button"><span>📱</span><span>手机连接</span></button>
+      <button class="foot-btn" id="backupBtn" type="button"><span>💾</span><span>备份恢复</span></button>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar" id="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="upBtn" type="button" title="返回上一级 (Backspace)" disabled>←</button>
+        <nav class="crumbs" id="crumbs"></nav>
+      </div>
+      <div class="topbar-right" id="catalogControls">
+        <div class="search-box">
+          <span class="search-ico">⌕</span>
+          <input id="searchInput" type="text" placeholder="搜索视频、路径、标签或备注… (Ctrl+F)" autocomplete="off">
+          <button class="search-clear" id="searchClear" type="button" title="清空">✕</button>
+        </div>
+        <select class="ctrl-select" id="stateFilter" title="按学习状态筛选">
+          <option value="">全部状态</option>
+          <option value="未学">未学</option>
+          <option value="在学">在学</option>
+          <option value="已学">已学</option>
+        </select>
+        <select class="ctrl-select" id="sortSelect" title="排序方式">
+          <option value="name">名称 / 喜欢优先</option>
+          <option value="milk">牛奶次数最多</option>
+          <option value="opens">打开次数最多</option>
+          <option value="modified">最近修改</option>
+          <option value="duration">时长最长</option>
+          <option value="size">文件最大</option>
+        </select>
+        <div class="seg" role="group" aria-label="视图切换">
+          <button class="seg-btn active" id="viewGridBtn" type="button" title="大封面网格">⊞</button>
+          <button class="seg-btn" id="viewListBtn" type="button" title="详情列表">☰</button>
+        </div>
+        <button class="btn subtle" id="manageBtn" type="button" title="扫描目录或生成封面">管理 ▾</button>
+        <button class="icon-btn" id="detailToggleBtn" type="button" title="展开 / 收起视频详情">ⓘ</button>
+      </div>
+    </header>
+
+    <main class="stage" id="stage"></main>
+
+    <div class="selection-bar" id="selBar">
+      <span class="sel-count" id="selCount">已选 0 项</span>
+      <span class="sel-div"></span>
+      <button class="sel-act" data-act="like">♥ 喜欢</button>
+      <button class="sel-act" data-act="tags">🏷 标签</button>
+      <button class="sel-act" data-act="state">📘 状态</button>
+      <button class="sel-act" data-act="col">📚 专题</button>
+      <button class="sel-act danger" data-act="trash">🗑 移入回收站</button>
+      <button class="sel-act muted" data-act="clear">取消</button>
+    </div>
+
+    <div class="task-pill" id="taskPill">
+      <span class="spinner"></span>
+      <span class="task-text" id="taskText"></span>
+      <button class="task-cancel" id="taskCancelBtn" type="button">取消</button>
+    </div>
+  </div>
+
+  <aside class="detail-drawer" id="detailDrawer">
+    <div class="drawer-head">
+      <span class="drawer-title">视频详情</span>
+      <button class="icon-btn" id="closeDrawerBtn" type="button" title="关闭详情">✕</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+</div>
+
+<div class="ctx-menu" id="ctxMenu"></div>
+<div class="modal-backdrop" id="modalBackdrop">
+  <div class="modal-card" id="modalCard" role="dialog" aria-modal="true"></div>
+</div>
+<div class="toast-stack" id="toasts"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
