@@ -250,6 +250,35 @@ class MobileServerTests(unittest.TestCase):
         status, data = self.api({'op': 'list', 'source': self.sid, 'recursive': True})
         self.assertEqual(data['videos'], [])
 
+    def test_mobile_continue_watching_sorting_and_milk_backfill(self):
+        store = Store(self.db_path)
+        try:
+            v = store.video(self.vid)
+            store.save_playback(v, 30.0, 120.0)
+        finally:
+            store.close()
+
+        status, home = self.api({'op': 'home'})
+        self.assertEqual(status, 200)
+        self.assertEqual(home['counts']['continue_watching'], 1)
+        self.assertEqual(len(home['continue_videos']), 1)
+        self.assertAlmostEqual(home['continue_videos'][0]['play_position'], 30.0)
+
+        status, cw = self.api({'op': 'list', 'continue_watching': True})
+        self.assertEqual(status, 200)
+        self.assertEqual([x['id'] for x in cw['videos']], [self.vid])
+
+        status, by_size = self.api({'op': 'list', 'source': self.sid, 'recursive': True, 'sort': 'size'})
+        self.assertEqual(status, 200)
+        self.assertEqual(by_size['videos'][0]['name'], 'lesson.mkv')
+
+        status, mk = self.api({
+            'op': 'milk', 'id': self.vid, 'position': 15.0, 'note': '手机补记',
+            'recorded_at': '2025-10-01T21:00',
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(mk['milk_entry']['recorded_at'], '2025-10-01T21:00:00')
+
 
 if __name__ == '__main__':
     unittest.main()

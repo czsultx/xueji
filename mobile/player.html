@@ -112,6 +112,11 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
   <div class="modal-box">
     <h3 id="milkTitle">🥛 记录一杯牛奶</h3>
     <div id="milkSub" class="modal-sub"></div>
+    <input id="milkTime" class="modal-input" type="datetime-local" style="margin-bottom:8px">
+    <div style="display:flex;gap:6px;margin-bottom:10px">
+      <button id="milkNowBtn" class="btn" type="button" style="padding:4px 10px;font-size:12px">现在</button>
+      <button id="milkYestBtn" class="btn" type="button" style="padding:4px 10px;font-size:12px">昨天此时</button>
+    </div>
     <input id="milkNote" class="modal-input" type="text" maxlength="500" placeholder="写一句备注（可选）">
     <div class="modal-acts">
       <button id="milkCancel" class="btn" type="button">取消</button>
@@ -137,9 +142,16 @@ const milkBtn = document.getElementById('milkBtn');
 const milkBarBtn = document.getElementById('milkBarBtn');
 const milkModal = document.getElementById('milkModal');
 const milkSub = document.getElementById('milkSub');
+const milkTime = document.getElementById('milkTime');
 const milkNote = document.getElementById('milkNote');
 const milkCancel = document.getElementById('milkCancel');
 const milkConfirm = document.getElementById('milkConfirm');
+let milkInitTime = '';
+
+function toLocalDt(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 let rate = 1;
@@ -341,6 +353,8 @@ async function openMilkModal() {
   milkPos = isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0;
   const mk = info?.milk || {year: 0, total: 0};
   milkSub.textContent = `当前视频位置：${fmt(milkPos)}  ·  本视频本年 ${mk.year} 杯 / 累计 ${mk.total} 杯`;
+  milkInitTime = toLocalDt(new Date());
+  milkTime.value = milkInitTime;
   milkNote.value = '';
   milkConfirm.disabled = false;
   milkBusy = false;
@@ -356,7 +370,11 @@ async function submitMilk() {
   if (milkBusy) return;
   milkBusy = true;
   milkConfirm.disabled = true;
-  const d = await callApi('milk', {position: milkPos, note: milkNote.value.trim()});
+  const payload = {position: milkPos, note: milkNote.value.trim()};
+  if (milkTime.value && milkTime.value !== milkInitTime) {
+    payload.recorded_at = milkTime.value.length === 16 ? milkTime.value + ':00' : milkTime.value;
+  }
+  const d = await callApi('milk', payload);
   milkBusy = false;
   milkConfirm.disabled = false;
   if (d) {
@@ -371,6 +389,8 @@ async function submitMilk() {
 
 milkBtn.onclick = openMilkModal;
 milkBarBtn.onclick = openMilkModal;
+document.getElementById('milkNowBtn').onclick = () => { milkTime.value = toLocalDt(new Date()); };
+document.getElementById('milkYestBtn').onclick = () => { milkTime.value = toLocalDt(new Date(Date.now() - 86400000)); };
 milkCancel.onclick = closeMilkModal;
 milkConfirm.onclick = submitMilk;
 milkModal.onclick = e => { if (e.target === milkModal) closeMilkModal(); };

@@ -2,12 +2,19 @@
   const TOKEN = document.querySelector('meta[name="xueji-token"]')?.content || '';
   const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
+  const CHUNK_SIZE = 120;
+
   const state = {
     boot: null,
-    nav: { kind: 'all' }, // all | favorites | milk | duplicates | source | collection | tag
+    nav: { kind: 'all' }, // all | continue | favorites | milk | duplicates | mobile_share | source | collection | tag
     history: [],
     videos: [],
     folders: [],
+    catalogItems: [],
+    renderedCount: 0,
+    chunkObserver: null,
+    dragVideoId: null,
+    share: null,
     selected: new Set(), // 'v:<id>' or 'f:<sid>:<rel>'
     lastSelectedKey: null,
     viewMode: localStorage.getItem('xj_view') || 'grid',
@@ -96,11 +103,17 @@
     return `/cover/${vid}` + (state.coverBust ? `?v=${state.coverBust}` : '');
   }
 
+  function toLocalInputValue(d = new Date()) {
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
   function applyTheme(t) {
     state.theme = t === 'dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', state.theme);
     $('themeBtn').textContent = state.theme === 'dark' ? '☀️' : '🌙';
     localStorage.setItem('xj_theme', state.theme);
+    try { window.pywebview?.api?.set_theme?.(state.theme); } catch (_) {}
   }
 
   function applyViewMode(m) {
@@ -166,10 +179,29 @@
   function openMilkModal(video, position = 0) {
     openModal((card, close) => {
       card.append(el('h3', '', '🥛 记录一杯牛奶'));
-      const nowStr = new Date().toLocaleString('zh-CN', { hour12: false }).slice(0, 16);
+      const initialLocal = toLocalInputValue(new Date());
       const yc = video.milk?.year ?? video.milk_year ?? 0;
       const tc = video.milk?.total ?? video.milk_total ?? 0;
-      card.append(el('p', 'modal-sub', `${video.name}\n记录时间：${nowStr} · 位置：${fmtDur(position) || '0:00'} · 本年 ${yc} 杯 / 累计 ${tc} 杯`));
+      card.append(el('p', 'modal-sub', `${video.name}\n视频位置：${fmtDur(position) || '0:00'} · 本年 ${yc} 杯 / 累计 ${tc} 杯`));
+
+      const timeRow = el('div', 'modal-row');
+      timeRow.append(el('label', '', '记录日期与时间（可修改补记历史）'));
+      const dtInp = el('input', 'd-input');
+      dtInp.type = 'datetime-local';
+      dtInp.value = initialLocal;
+      const qRow = el('div', 'quick-date-row');
+      for (const [lbl, daysAgo] of [['现在', 0], ['昨天此时', 1], ['前天此时', 2]]) {
+        const qb = el('button', 'btn sm subtle', lbl);
+        qb.type = 'button';
+        qb.onclick = () => {
+          const d = new Date(Date.now() - daysAgo * 86400000);
+          dtInp.value = toLocalInputValue(d);
+        };
+        qRow.append(qb);
+      }
+      timeRow.append(dtInp, qRow);
+      card.append(timeRow);
+
       const row = el('div', 'modal-row');
       row.append(el('label', '', '备注（可选，直接回车即可确认）'));
       const inp = el('input', 'd-input');
@@ -177,6 +209,7 @@
       inp.placeholder = '写一句备注…';
       row.append(inp);
       card.append(row);
+
       const acts = el('div', 'modal-acts');
       const cBtn = el('button', 'btn', '取消');
       cBtn.onclick = close;
@@ -184,7 +217,11 @@
       const submit = async () => {
         okBtn.disabled = true;
         try {
-          const res = await api('milk_add', { video_id: video.id, position, note: inp.value.trim() });
+          const payload = { video_id: video.id, position, note: inp.value.trim() };
+          if (dtInp.value && dtInp.value !== initialLocal) {
+            payload.recorded_at = dtInp.value.length === 16 ? dtInp.value + ':00' : dtInp.value;
+          }
+          const res = await api('milk_add', payload);
           close();
           toast(`🥛 已记录「${video.name}」· 本年共 ${res.video_milk.year} 杯`);
           await refreshAll();
@@ -198,6 +235,136 @@
       acts.append(cBtn, okBtn);
       card.append(acts);
       setTimeout(() => inp.focus(), 40);
+    });
+  }
+
+  function openEditMilkModal(it) {
+    openModal((card, close) => {
+      card.append(el('h3', '', '✎ 编辑牛奶记录'));
+      card.append(el('p', 'modal-sub', it.video_name));
+      const tRow = el('div', 'modal-row');
+      tRow.append(el('label', '', '记录日期与时间'));
+      const dtInp = el('input', 'd-input');
+      dtInp.type = 'datetime-local';
+      dtInp.value = (it.recorded_at || '').slice(0, 16);
+      tRow.append(dtInp);
+
+      const nRow = el('div', 'modal-row');
+      nRow.append(el('label', '', '备注（留空可清空）'));
+      const noteInp = el('input', 'd-input');
+      noteInp.maxLength = 500;
+      noteInp.value = it.note || '';
+      nRow.append(noteInp);
+      card.append(tRow, nRow);
+
+      const acts = el('div', 'modal-acts');
+      const cBtn = el('button', 'btn', '取消');
+      cBtn.onclick = close;
+      const okBtn = el('button', 'btn primary', '保存修改');
+      const submit = async () => {
+        okBtn.disabled = true;
+        try {
+          const payload = { log_id: it.id, note: noteInp.value.trim() };
+          if (dtInp.value) payload.recorded_at = dtInp.value.length === 16 ? dtInp.value + ':00' : dtInp.value;
+          await api('milk_update', payload);
+          close();
+          toast('牛奶记录已更新');
+          await loadMilkView();
+        } catch (err) {
+          toast(err.message, true);
+          okBtn.disabled = false;
+        }
+      };
+      okBtn.onclick = submit;
+      noteInp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+      acts.append(cBtn, okBtn);
+      card.append(acts);
+      setTimeout(() => noteInp.focus(), 40);
+    });
+  }
+
+  async function openBackfillMilkModal() {
+    let allVideos = [];
+    try {
+      const res = await api('list', { sort: 'milk' });
+      allVideos = res.videos || [];
+    } catch (err) {
+      toast(err.message, true);
+      return;
+    }
+    if (!allVideos.length) {
+      toast('资料库中还没有视频，请先添加并扫描资料源', true);
+      return;
+    }
+    openModal((card, close) => {
+      card.append(el('h3', '', '🥛 补记历史牛奶'));
+      card.append(el('p', 'modal-sub', '选择视频与发生日期时间，自动计入年度统计与每日热力图。'));
+
+      const searchRow = el('div', 'modal-row');
+      searchRow.append(el('label', '', '筛选并选择视频'));
+      const qInp = el('input', 'd-input');
+      qInp.placeholder = '输入关键词筛选视频名…';
+      const vSel = el('select', 'd-input');
+      vSel.style.marginTop = '6px';
+      const fillOptions = (kw = '') => {
+        vSel.replaceChildren();
+        const needle = kw.trim().toLowerCase();
+        const matched = (needle ? allVideos.filter(v => v.name.toLowerCase().includes(needle)) : allVideos).slice(0, 120);
+        for (const v of matched) {
+          const o = document.createElement('option');
+          o.value = String(v.id);
+          o.textContent = v.name + (v.milk_total ? ` (累计 ${v.milk_total} 杯)` : '');
+          vSel.append(o);
+        }
+      };
+      fillOptions();
+      qInp.oninput = () => fillOptions(qInp.value);
+      searchRow.append(qInp, vSel);
+
+      const timeRow = el('div', 'modal-row');
+      timeRow.append(el('label', '', '记录日期与时间'));
+      const dtInp = el('input', 'd-input');
+      dtInp.type = 'datetime-local';
+      dtInp.value = toLocalInputValue(new Date());
+      const qRow = el('div', 'quick-date-row');
+      for (const [lbl, daysAgo] of [['现在', 0], ['昨天此时', 1], ['前天此时', 2], ['一周前', 7]]) {
+        const qb = el('button', 'btn sm subtle', lbl);
+        qb.type = 'button';
+        qb.onclick = () => { dtInp.value = toLocalInputValue(new Date(Date.now() - daysAgo * 86400000)); };
+        qRow.append(qb);
+      }
+      timeRow.append(dtInp, qRow);
+
+      const noteRow = el('div', 'modal-row');
+      noteRow.append(el('label', '', '备注（可选）'));
+      const noteInp = el('input', 'd-input');
+      noteInp.maxLength = 500;
+      noteInp.placeholder = '补记备注…';
+      noteRow.append(noteInp);
+
+      card.append(searchRow, timeRow, noteRow);
+
+      const acts = el('div', 'modal-acts');
+      const cBtn = el('button', 'btn', '取消');
+      cBtn.onclick = close;
+      const okBtn = el('button', 'btn amber', '确认补记 🥛');
+      okBtn.onclick = async () => {
+        if (!vSel.value) { toast('请先选择一个视频', true); return; }
+        okBtn.disabled = true;
+        try {
+          const rec = dtInp.value ? (dtInp.value.length === 16 ? dtInp.value + ':00' : dtInp.value) : null;
+          await api('milk_add', { video_id: Number(vSel.value), position: 0, note: noteInp.value.trim(), recorded_at: rec });
+          close();
+          toast('🥛 历史牛奶记录已补记');
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, true);
+          okBtn.disabled = false;
+        }
+      };
+      acts.append(cBtn, okBtn);
+      card.append(acts);
+      setTimeout(() => qInp.focus(), 40);
     });
   }
 
@@ -381,12 +548,20 @@
   }
 
   /* ---------- Sidebar Rendering ---------- */
+  function syncShareIndicator() {
+    const running = Boolean(state.share?.running);
+    $('shareDot')?.classList.toggle('on', running);
+    $('mobileLinkBtn')?.classList.toggle('active', state.nav.kind === 'mobile_share');
+  }
+
   function renderSidebar() {
     const b = state.boot;
     if (!b) return;
     $('badgeAll').textContent = b.counts.total;
+    $('badgeContinue').textContent = b.counts.continue_watching ?? 0;
     $('badgeFav').textContent = b.counts.favorites_total ?? b.counts.favorites;
     $('badgeMilk').textContent = b.counts.milk_year ?? 0;
+    syncShareIndicator();
 
     for (const btn of document.querySelectorAll('.sidebar .nav-item[data-nav]')) {
       btn.classList.toggle('active', btn.dataset.nav === state.nav.kind);
@@ -507,8 +682,9 @@
   function renderTopbar() {
     const crumbs = $('crumbs');
     crumbs.replaceChildren();
-    const isCatalog = !['milk', 'duplicates'].includes(state.nav.kind);
+    const isCatalog = !['milk', 'duplicates', 'mobile_share'].includes(state.nav.kind);
     $('catalogControls').style.display = isCatalog ? 'flex' : 'none';
+    $('sortSelect').style.display = (state.nav.kind === 'collection' || state.nav.kind === 'continue') ? 'none' : '';
     $('upBtn').disabled = !(state.nav.kind === 'source' && state.nav.folder);
 
     const pushCrumb = (label, fn, isCur = false) => {
@@ -520,9 +696,11 @@
     };
 
     if (state.nav.kind === 'all') pushCrumb('全部视频', null, true);
+    else if (state.nav.kind === 'continue') pushCrumb('⏱ 继续观看', null, true);
     else if (state.nav.kind === 'favorites') pushCrumb('♥ 我喜欢的', null, true);
     else if (state.nav.kind === 'milk') pushCrumb('🥛 牛奶记录与统计', null, true);
     else if (state.nav.kind === 'duplicates') pushCrumb('✨ 视频查重', null, true);
+    else if (state.nav.kind === 'mobile_share') pushCrumb('📱 手机连接与局域网共享', null, true);
     else if (state.nav.kind === 'tag') pushCrumb('# ' + state.nav.tag, null, true);
     else if (state.nav.kind === 'collection') {
       const col = state.boot?.collections.find(x => x.id === state.nav.collection_id);
@@ -559,18 +737,23 @@
   function updateSelectionUI() {
     const count = state.selected.size;
     $('selCount').textContent = `已选 ${count} 项`;
-    $('selBar').classList.toggle('show', count > 0 && !['milk', 'duplicates'].includes(state.nav.kind));
+    const showBar = count > 0 && !['milk', 'duplicates', 'mobile_share'].includes(state.nav.kind);
+    $('selBar').classList.toggle('show', showBar);
+    const vids = selectedVideoIds();
+    const colRem = $('selColRemoveBtn');
+    if (colRem) colRem.style.display = (state.nav.kind === 'collection' && vids.length > 0) ? '' : 'none';
     for (const node of document.querySelectorAll('[data-key]')) {
       node.classList.toggle('selected', state.selected.has(node.dataset.key));
     }
-    const vids = selectedVideoIds();
     if (vids.length === 1 && state.drawerOpen) {
       loadDetailDrawer(vids[0]);
     }
   }
 
   function handleSelect(key, e) {
-    const allKeys = [...document.querySelectorAll('[data-key]')].map(n => n.dataset.key);
+    const allKeys = state.catalogItems.length
+      ? state.catalogItems.map(it => it.key)
+      : [...document.querySelectorAll('[data-key]')].map(n => n.dataset.key);
     if (e.shiftKey && state.lastSelectedKey && allKeys.includes(state.lastSelectedKey)) {
       const a = allKeys.indexOf(state.lastSelectedKey);
       const b = allKeys.indexOf(key);
@@ -588,7 +771,51 @@
     updateSelectionUI();
   }
 
-  /* ---------- Catalog Rendering ---------- */
+  function disconnectChunkObserver() {
+    if (state.chunkObserver) {
+      state.chunkObserver.disconnect();
+      state.chunkObserver = null;
+    }
+  }
+
+  function buildProgressStrip(pos, dur) {
+    if (!dur || dur <= 0 || !pos || pos <= 0) return null;
+    const ratio = Math.max(0, Math.min(1, pos / dur));
+    const pct = Math.max(2, Math.min(100, Math.round(ratio * 100)));
+    const done = ratio >= 0.96 || (dur - pos) <= 3;
+    const wrap = el('div', 'cover-progress');
+    const fill = el('div', 'cover-progress-fill' + (done ? ' done' : ''));
+    fill.style.width = pct + '%';
+    wrap.append(fill);
+    return wrap;
+  }
+
+  async function moveCollectionItem(vid, direction) {
+    if (state.nav.kind !== 'collection') return;
+    await api('collection_move', { collection_id: state.nav.collection_id, video_id: vid, direction });
+    await loadCatalog();
+  }
+
+  async function removeFromCurrentCollection(ids) {
+    if (state.nav.kind !== 'collection' || !ids.length) return;
+    await api('collection_remove', { collection_id: state.nav.collection_id, ids });
+    toast(`已从专题移出 ${ids.length} 个视频`);
+    await refreshAll();
+  }
+
+  async function reorderCollectionDrag(fromVid, toVid) {
+    if (state.nav.kind !== 'collection' || fromVid === toVid) return;
+    const ids = state.videos.map(v => v.id);
+    const fromIdx = ids.indexOf(fromVid);
+    const toIdx = ids.indexOf(toVid);
+    if (fromIdx < 0 || toIdx < 0) return;
+    ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, fromVid);
+    await api('collection_reorder', { collection_id: state.nav.collection_id, ids });
+    await loadCatalog();
+  }
+
+  /* ---------- Catalog Rendering (Incremental Chunked Batching) ---------- */
   async function loadCatalog() {
     const params = {
       q: state.q,
@@ -596,6 +823,7 @@
       sort: state.sort,
     };
     if (state.nav.kind === 'source') { params.source_id = state.nav.source_id; params.folder = state.nav.folder || ''; }
+    else if (state.nav.kind === 'continue') params.continue_watching = true;
     else if (state.nav.kind === 'favorites') params.favorite = true;
     else if (state.nav.kind === 'collection') params.collection_id = state.nav.collection_id;
     else if (state.nav.kind === 'tag') params.tag = state.nav.tag;
@@ -608,7 +836,8 @@
     renderCatalog(data);
   }
 
-  function renderCatalog(data) {
+  function renderCatalog() {
+    disconnectChunkObserver();
     const stage = $('stage');
     stage.replaceChildren();
 
@@ -616,19 +845,29 @@
     const summaryParts = [];
     if (state.folders.length) summaryParts.push(`${state.folders.length} 个文件夹`);
     summaryParts.push(`${state.videos.length.toLocaleString()} 个视频`);
-    if (state.nav.kind === 'collection') summaryParts.push('按专题顺序排列');
+    if (state.nav.kind === 'collection') summaryParts.push('按专题顺序排列（可拖拽卡片或点上下按钮调整顺序）');
+    else if (state.nav.kind === 'continue') summaryParts.push('按最近观看排序 · 双击立即续播');
     meta.append(el('span', '', summaryParts.join(' · ')), el('span', '', '双击播放 · 右键更多操作 · Ctrl/Shift 多选'));
     stage.append(meta);
 
-    if (!state.folders.length && !state.videos.length) {
+    state.catalogItems = [
+      ...state.folders.map(f => ({ kind: 'folder', key: `f:${f.source_id}:${f.relative_path}`, data: f })),
+      ...state.videos.map((v, idx) => ({ kind: 'video', key: `v:${v.id}`, data: v, videoIndex: idx })),
+    ];
+    state.renderedCount = 0;
+
+    if (!state.catalogItems.length) {
       const noSources = !(state.boot?.sources?.length);
+      const isContinue = state.nav.kind === 'continue';
       const box = el('div', 'empty-state');
       box.append(
-        el('div', 'empty-ico', noSources ? '💿' : '🎞️'),
-        el('h3', '', noSources ? '让视频资料，有迹可循' : '这里还没有匹配的视频'),
-        el('p', '', noSources ? '添加一块硬盘或本地视频文件夹，扫描一次后，断开硬盘也能随时离线浏览与整理。' : '试试清空搜索条件、切换分类，或接入硬盘后扫描更新目录。'),
+        el('div', 'empty-ico', isContinue ? '⏱' : (noSources ? '💿' : '🎞️')),
+        el('h3', '', isContinue ? '暂时没有正在观看的视频' : (noSources ? '让视频资料，有迹可循' : '这里还没有匹配的视频')),
+        el('p', '', isContinue
+          ? '播放任意视频并留下观看进度后，会自动出现在这里方便一键续播。'
+          : (noSources ? '添加一块硬盘或本地视频文件夹，扫描一次后，断开硬盘也能随时离线浏览与整理。' : '试试清空搜索条件、切换分类，或接入硬盘后扫描更新目录。')),
       );
-      if (noSources) {
+      if (noSources && !isContinue) {
         const b = el('button', 'btn primary', '＋ 添加第一个资料源');
         b.onclick = () => openSourceModal();
         box.append(b);
@@ -637,15 +876,58 @@
       return;
     }
 
-    if (state.viewMode === 'list') {
-      renderListView(stage);
-      return;
+    const isList = state.viewMode === 'list';
+    let container;
+    if (isList) {
+      container = el('div', 'list-table');
+      const head = el('div', 'list-row head');
+      head.append(el('span', '', '封面'), el('span', '', '名称 / 路径'), el('span', '', '标签'), el('span', '', '状态'), el('span', '', '喜欢 / 牛奶'), el('span', '', state.nav.kind === 'collection' ? '专题顺序' : '资料源'));
+      container.append(head);
+    } else {
+      container = el('div', 'grid');
     }
+    stage.append(container);
 
-    const grid = el('div', 'grid');
-    for (const f of state.folders) grid.append(buildFolderCard(f));
-    for (const v of state.videos) grid.append(buildVideoCard(v));
-    stage.append(grid);
+    const sentinel = el('div', 'load-more-bar');
+    sentinel.style.display = 'none';
+    const sentinelText = el('span', '');
+    const loadMoreBtn = el('button', 'btn sm subtle', '立即加载更多');
+    loadMoreBtn.type = 'button';
+    sentinel.append(sentinelText, loadMoreBtn);
+    stage.append(sentinel);
+
+    const appendChunk = () => {
+      if (state.renderedCount >= state.catalogItems.length) return;
+      const end = Math.min(state.catalogItems.length, state.renderedCount + CHUNK_SIZE);
+      const frag = document.createDocumentFragment();
+      for (let i = state.renderedCount; i < end; i++) {
+        const it = state.catalogItems[i];
+        const node = it.kind === 'folder'
+          ? (isList ? buildFolderListRow(it.data) : buildFolderCard(it.data))
+          : (isList ? buildVideoListRow(it.data, it.videoIndex) : buildVideoCard(it.data, it.videoIndex));
+        if (state.selected.has(it.key)) node.classList.add('selected');
+        frag.append(node);
+      }
+      container.append(frag);
+      state.renderedCount = end;
+      if (state.renderedCount < state.catalogItems.length) {
+        sentinel.style.display = 'flex';
+        sentinelText.textContent = `已加载 ${state.renderedCount.toLocaleString()} / ${state.catalogItems.length.toLocaleString()} 项 · 下拉自动补齐`;
+      } else {
+        sentinel.style.display = 'none';
+        disconnectChunkObserver();
+      }
+    };
+
+    loadMoreBtn.onclick = appendChunk;
+    appendChunk();
+
+    if (state.renderedCount < state.catalogItems.length && typeof IntersectionObserver !== 'undefined') {
+      state.chunkObserver = new IntersectionObserver(entries => {
+        if (entries.some(e => e.isIntersecting)) appendChunk();
+      }, { root: stage, rootMargin: '420px 0px' });
+      state.chunkObserver.observe(sentinel);
+    }
   }
 
   function buildFolderCard(f) {
@@ -719,8 +1001,38 @@
     return card;
   }
 
-  function buildVideoCard(v) {
+  function attachCollectionDrag(node, v) {
+    node.draggable = true;
+    node.addEventListener('dragstart', e => {
+      state.dragVideoId = v.id;
+      node.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(v.id));
+    });
+    node.addEventListener('dragend', () => {
+      state.dragVideoId = null;
+      node.classList.remove('dragging');
+      for (const n of document.querySelectorAll('.drag-over')) n.classList.remove('drag-over');
+    });
+    node.addEventListener('dragover', e => {
+      if (state.dragVideoId == null || state.dragVideoId === v.id) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      node.classList.add('drag-over');
+    });
+    node.addEventListener('dragleave', () => node.classList.remove('drag-over'));
+    node.addEventListener('drop', e => {
+      e.preventDefault();
+      node.classList.remove('drag-over');
+      if (state.dragVideoId != null && state.dragVideoId !== v.id) {
+        reorderCollectionDrag(state.dragVideoId, v.id);
+      }
+    });
+  }
+
+  function buildVideoCard(v, idx = 0) {
     const key = `v:${v.id}`;
+    const inCol = state.nav.kind === 'collection';
     const card = el('div', 'card');
     card.dataset.key = key;
 
@@ -738,6 +1050,7 @@
     hov.append(el('div', 'play-circle', '▶'));
     cover.append(hov);
 
+    if (inCol) cover.append(el('span', 'pill-order', `#${idx + 1}`));
     const dur = fmtDur(v.duration);
     if (dur) cover.append(el('span', 'pill-dur', dur));
     const res = fmtRes(v.width, v.height);
@@ -762,10 +1075,19 @@
     tr.append(hb);
     cover.append(tr);
 
+    const pStrip = buildProgressStrip(v.play_position, v.play_duration);
+    if (pStrip) cover.append(pStrip);
+
     const body = el('div', 'card-body');
     body.append(el('div', 'card-title', v.name));
     const sub = el('div', 'card-sub');
-    const leftText = v.missing ? '原文件暂不可见' : `${v.source_name} · ${fmtSize(v.size)} · 打开 ${v.opens || 0} 次`;
+    let leftText;
+    if (v.missing) leftText = '原文件暂不可见';
+    else if (v.play_duration > 0 && v.play_position > 0 && state.nav.kind === 'continue') {
+      leftText = `已看 ${fmtDur(v.play_position)} / ${fmtDur(v.play_duration)} · ${v.source_name}`;
+    } else {
+      leftText = `${v.source_name} · ${fmtSize(v.size)} · 打开 ${v.opens || 0} 次`;
+    }
     sub.append(el('span', 'card-sub-left' + (v.missing ? ' missing-lbl' : ''), leftText));
     sub.append(el('span', `state-dot s-${v.state}`, v.state));
     body.append(sub);
@@ -773,6 +1095,21 @@
       const tRow = el('div', 'card-tags');
       for (const t of v.tags.slice(0, 3)) tRow.append(el('span', 'mini-tag', '#' + t));
       body.append(tRow);
+    }
+    if (inCol) {
+      const bar = el('div', 'col-move-bar');
+      const upB = el('button', 'col-mini-btn', '↑ 上移');
+      upB.type = 'button'; upB.disabled = idx === 0;
+      upB.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, -1); };
+      const dnB = el('button', 'col-mini-btn', '↓ 下移');
+      dnB.type = 'button'; dnB.disabled = idx >= state.videos.length - 1;
+      dnB.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, 1); };
+      const rmB = el('button', 'col-mini-btn danger', '移出');
+      rmB.type = 'button';
+      rmB.onclick = e => { e.stopPropagation(); removeFromCurrentCollection([v.id]); };
+      bar.append(upB, dnB, rmB);
+      body.append(bar);
+      attachCollectionDrag(card, v);
     }
     card.append(cover, body);
 
@@ -788,58 +1125,77 @@
     return ph;
   }
 
-  function renderListView(stage) {
-    const tbl = el('div', 'list-table');
-    const head = el('div', 'list-row head');
-    head.append(el('span', '', '封面'), el('span', '', '名称 / 路径'), el('span', '', '标签'), el('span', '', '状态'), el('span', '', '喜欢 / 牛奶'), el('span', '', '资料源'));
-    tbl.append(head);
+  function buildFolderListRow(f) {
+    const key = `f:${f.source_id}:${f.relative_path}`;
+    const row = el('div', 'list-row');
+    row.dataset.key = key;
+    const th = el('div', 'list-thumb', '📁');
+    const info = el('div');
+    info.append(el('div', 'list-name', (f.pinned ? '📌 ' : '') + f.name), el('div', 'list-sub', `${f.video_count ?? 0} 个视频`));
+    row.append(
+      th, info,
+      el('div', 'list-sub', (f.tags || []).map(t => '#' + t).join(' ') || '—'),
+      el('span', 'list-sub', '文件夹'),
+      el('span', 'list-sub', f.favorite ? `♥ ${f.favorite}` : '—'),
+      el('span', 'list-sub', f.source_name || ''),
+    );
+    row.onclick = e => handleSelect(key, e);
+    row.ondblclick = () => openFolderNav(f.source_id, f.relative_path);
+    return row;
+  }
 
-    for (const f of state.folders) {
-      const key = `f:${f.source_id}:${f.relative_path}`;
-      const row = el('div', 'list-row');
-      row.dataset.key = key;
-      const th = el('div', 'list-thumb', '📁');
-      const info = el('div');
-      info.append(el('div', 'list-name', (f.pinned ? '📌 ' : '') + f.name), el('div', 'list-sub', `${f.video_count ?? 0} 个视频`));
-      row.append(
-        th, info,
-        el('div', 'list-sub', (f.tags || []).map(t => '#' + t).join(' ') || '—'),
-        el('span', 'list-sub', '文件夹'),
-        el('span', 'list-sub', f.favorite ? `♥ ${f.favorite}` : '—'),
-        el('span', 'list-sub', f.source_name || ''),
-      );
-      row.onclick = e => handleSelect(key, e);
-      row.ondblclick = () => openFolderNav(f.source_id, f.relative_path);
-      tbl.append(row);
+  function buildVideoListRow(v, idx = 0) {
+    const key = `v:${v.id}`;
+    const inCol = state.nav.kind === 'collection';
+    const row = el('div', 'list-row');
+    row.dataset.key = key;
+    const th = el('div', 'list-thumb');
+    if (v.has_thumb) {
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.src = coverUrl(v.id);
+      th.append(img);
+    } else th.textContent = '▶';
+    const pStrip = buildProgressStrip(v.play_position, v.play_duration);
+    if (pStrip) th.append(pStrip);
+
+    const info = el('div');
+    const titlePrefix = inCol ? `#${idx + 1} ` : '';
+    const subParts = [
+      v.play_duration > 0 && v.play_position > 0 ? `已看 ${fmtDur(v.play_position)}/${fmtDur(v.play_duration)}` : (fmtDur(v.duration) || '--:--'),
+      fmtRes(v.width, v.height) || '',
+      fmtSize(v.size),
+    ].filter(Boolean).join(' · ');
+    info.append(el('div', 'list-name', titlePrefix + v.name), el('div', 'list-sub', subParts));
+    const badgeStr = [v.favorite ? `♥ ${v.favorite}` : '', v.milk_year ? `🥛 ${v.milk_year}` : ''].filter(Boolean).join('  ') || '—';
+
+    let lastCol;
+    if (inCol) {
+      lastCol = el('div', '');
+      lastCol.style.cssText = 'display:flex;gap:4px';
+      const u = el('button', 'btn sm subtle', '↑'); u.disabled = idx === 0;
+      u.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, -1); };
+      const d = el('button', 'btn sm subtle', '↓'); d.disabled = idx >= state.videos.length - 1;
+      d.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, 1); };
+      const r = el('button', 'btn sm danger', '✕');
+      r.onclick = e => { e.stopPropagation(); removeFromCurrentCollection([v.id]); };
+      lastCol.append(u, d, r);
+      attachCollectionDrag(row, v);
+    } else {
+      lastCol = el('span', 'list-sub', v.source_name);
     }
 
-    for (const v of state.videos) {
-      const key = `v:${v.id}`;
-      const row = el('div', 'list-row');
-      row.dataset.key = key;
-      const th = el('div', 'list-thumb');
-      if (v.has_thumb) {
-        const img = document.createElement('img');
-        img.loading = 'lazy';
-        img.src = coverUrl(v.id);
-        th.append(img);
-      } else th.textContent = '▶';
-      const info = el('div');
-      info.append(el('div', 'list-name', v.name), el('div', 'list-sub', `${fmtDur(v.duration) || '--:--'} · ${fmtRes(v.width, v.height) || ''} · ${fmtSize(v.size)}`));
-      const badgeStr = [v.favorite ? `♥ ${v.favorite}` : '', v.milk_year ? `🥛 ${v.milk_year}` : ''].filter(Boolean).join('  ') || '—';
-      row.append(
-        th, info,
-        el('div', 'list-sub', (v.tags || []).map(t => '#' + t).join(' ') || '—'),
-        el('span', `state-dot s-${v.state}`, v.state),
-        el('span', 'list-sub', badgeStr),
-        el('span', 'list-sub', v.source_name),
-      );
-      row.onclick = e => handleSelect(key, e);
-      row.ondblclick = () => playVideo(v.id);
-      row.oncontextmenu = e => openVideoContextMenu(e, v, key);
-      tbl.append(row);
-    }
-    stage.append(tbl);
+    row.append(
+      th, info,
+      el('div', 'list-sub', (v.tags || []).map(t => '#' + t).join(' ') || '—'),
+      el('span', `state-dot s-${v.state}`, v.state),
+      el('span', 'list-sub', badgeStr),
+      lastCol,
+    );
+    row.onclick = e => handleSelect(key, e);
+    row.ondblclick = () => playVideo(v.id);
+    row.oncontextmenu = e => openVideoContextMenu(e, v, key);
+    return row;
   }
 
   function openVideoContextMenu(e, v, key) {
@@ -850,7 +1206,8 @@
       { label: '🪟 系统默认播放器', fn: () => playVideo(v.id, null, true) },
       { label: '📂 打开所在文件夹', fn: () => openFolderOnDisk(v.id) },
       'sep',
-      { label: '🥛 记录一杯牛奶…', fn: () => openMilkModal(v, 0) },
+      { label: '🥛 记录一杯牛奶…', fn: () => openMilkModal(v, v.play_position || 0) },
+      { label: '📅 查看本视频牛奶时间线', fn: () => openVideoMilkTimeline(v) },
       { label: '♥ 喜欢 +1', fn: async () => { await api('batch_favorite', { ids: [v.id], add: true }); await refreshAll(); } },
       { label: '✎ 自定义喜欢次数…', fn: async () => {
         const n = await promptModal('自定义喜欢次数', '输入 0 表示取消喜欢', String(v.favorite || 0));
@@ -859,13 +1216,33 @@
       { label: 'ⓘ 查看 / 编辑详情', fn: () => { setDrawer(true); loadDetailDrawer(v.id); } },
       { label: '🏷 编辑标签…', fn: () => openTagPickerModal([v.id], [], v.tags || [], true) },
       { label: '🖼 重新生成封面', fn: () => startThumbs({ video_ids: [v.id], force: true }) },
+    ];
+    if (state.nav.kind === 'collection') {
+      items.push(
+        'sep',
+        { label: '⬆ 专题中上移', fn: () => moveCollectionItem(v.id, -1) },
+        { label: '⬇ 专题中下移', fn: () => moveCollectionItem(v.id, 1) },
+        { label: '↩ 移出当前专题', fn: () => removeFromCurrentCollection([v.id]) },
+      );
+    }
+    items.push(
       'sep',
       { label: '✂ 剪切', fn: () => copySelection(true) },
       { label: '📋 复制', fn: () => copySelection(false) },
       'sep',
       { label: '🗑 移入系统回收站…', danger: true, fn: () => trashSelectedVideos([v.id]) },
-    ];
+    );
     showCtx(e.clientX, e.clientY, items);
+  }
+
+  function openVideoMilkTimeline(video) {
+    state.milk.year = 'all';
+    state.milk.month = null;
+    state.milk.date = null;
+    state.milk.q = '';
+    state.milk.tab = 'timeline';
+    state.milk.videoFilter = { video_id: video.id, snapshot_key: null, label: video.name };
+    navigate({ kind: 'milk' });
   }
 
   /* ---------- Detail Drawer ---------- */
@@ -894,14 +1271,21 @@
         img.src = coverUrl(v.id);
         cov.append(img);
       } else cov.append(makeVideoPlaceholder());
+      if (v.playback?.duration > 0 && v.playback?.position > 0) {
+        const ps = buildProgressStrip(v.playback.position, v.playback.duration);
+        if (ps) cov.append(ps);
+      }
       body.append(cov);
 
       body.append(el('div', 'd-title', v.name));
       const metaParts = [v.source_name, fmtDur(v.duration), fmtRes(v.width, v.height), fmtSize(v.size), `打开 ${v.opens || 0} 次`].filter(Boolean);
+      if (v.playback?.duration > 0 && v.playback?.position > 0) {
+        metaParts.push(`已看 ${fmtDur(v.playback.position)} / ${fmtDur(v.playback.duration)}`);
+      }
       body.append(el('div', 'd-meta', metaParts.join(' · ') + (v.missing ? '\n⚠ 上次扫描未找到原文件（存档已保留）' : '')));
 
       const row1 = el('div', 'd-btn-row');
-      const playB = el('button', 'btn primary', '▶ 立即播放');
+      const playB = el('button', 'btn primary', v.playback?.position > 3 ? `▶ 继续播放 (${fmtDur(v.playback.position)})` : '▶ 立即播放');
       playB.style.flex = '1';
       playB.onclick = () => playVideo(v.id);
       const dirB = el('button', 'btn', '📂 目录');
@@ -920,6 +1304,11 @@
       milkB.onclick = () => openMilkModal(v, v.playback?.position || 0);
       row2.append(favB, milkB);
       body.append(row2);
+
+      const tlBtn = el('button', 'btn sm subtle', mk.total > 0 ? `📅 查看本视频牛奶时间线 (${mk.total} 条)` : '📅 查看本视频牛奶时间线');
+      tlBtn.style.cssText = 'width:100%;margin-bottom:14px';
+      tlBtn.onclick = () => openVideoMilkTimeline(v);
+      body.append(tlBtn);
 
       // Tags
       const tagF = el('div', 'd-field');
@@ -1051,9 +1440,14 @@
     const allB = el('button', 'year-pill' + (m.year === 'all' ? ' active' : ''), '全部年份');
     allB.onclick = () => { m.year = 'all'; m.month = null; m.date = null; loadMilkView(); };
     pills.append(allB);
+    const headRight = el('div', '');
+    headRight.style.cssText = 'display:flex;gap:8px;align-items:center';
+    const addOldB = el('button', 'btn amber sm', '＋ 补记牛奶');
+    addOldB.onclick = openBackfillMilkModal;
     const refB = el('button', 'btn subtle sm', '↻ 同步刷新');
     refB.onclick = () => loadMilkView();
-    head.append(pills, refB);
+    headRight.append(addOldB, refB);
+    head.append(pills, headRight);
     stage.append(head);
 
     // 4 KPI Cards
@@ -1278,11 +1672,8 @@
         card.append(info);
 
         const acts = el('div', 'tl-actions');
-        const editB = el('button', 'btn sm subtle', '备注');
-        editB.onclick = async () => {
-          const val = await promptModal('编辑牛奶备注', `${it.video_name} · ${it.recorded_at.replace('T', ' ')}`, it.note || '', '输入备注（留空可清空）');
-          if (val !== null) { await api('milk_update', { log_id: it.id, note: val.trim() }); toast('备注已更新'); loadMilkView(); }
-        };
+        const editB = el('button', 'btn sm subtle', '编辑');
+        editB.onclick = () => openEditMilkModal(it);
         const delB = el('button', 'btn sm danger', '删除');
         delB.onclick = async () => {
           if (await confirmModal('删除牛奶记录', `确定删除 ${it.recorded_at.replace('T', ' ')} 的记录？\n视频：${it.video_name}`, '删除', true)) {
@@ -1353,6 +1744,178 @@
       list.append(card);
     });
     stage.append(list);
+  }
+
+  /* ---------- Embedded LAN Mobile Share View ---------- */
+  async function loadShareView() {
+    disconnectChunkObserver();
+    try {
+      state.share = await api('share_status');
+      syncShareIndicator();
+      renderShareView();
+    } catch (err) {
+      toast('获取手机共享状态失败：' + err.message, true);
+    }
+  }
+
+  function copyText(text, label) {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast(`已复制${label}`)).catch(() => toast(`复制失败：${text}`, true));
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      toast(`已复制${label}`);
+    }
+  }
+
+  function renderShareView() {
+    const stage = $('stage');
+    stage.replaceChildren();
+    const s = state.share || {};
+    const wrap = el('div', 'share-wrap');
+    const hero = el('div', 'share-hero');
+
+    const top = el('div', 'share-top');
+    const left = el('div');
+    const pill = el('span', 'share-status-pill' + (s.running ? ' on' : ''));
+    pill.textContent = s.running ? '● 局域网共享运行中' : '○ 局域网共享未开启';
+    const title = el('h2', '', '📱 手机 / 平板局域网连接');
+    title.style.cssText = 'margin:10px 0 4px;font-size:20px';
+    const sub = el('div', 'panel-hint', `电脑和手机连入同一 Wi-Fi 后开启，共用当前资料库（${s.db_path || ''}），不上传云端。`);
+    left.append(pill, title, sub);
+
+    const toggleBtn = el('button', 'btn ' + (s.running ? 'danger' : 'primary'), s.running ? '⏹ 停止共享' : '▶ 开启手机共享');
+    toggleBtn.style.cssText = 'height:42px;padding:0 20px;font-size:14px';
+    top.append(left, toggleBtn);
+    hero.append(top);
+
+    // Config row: IP + Preferred Port
+    const cfg = el('div', 'share-form-grid');
+    const ipField = el('div');
+    ipField.append(el('div', 'd-label', '局域网 IP 地址'));
+    const ipSel = el('select', 'd-input');
+    const ips = s.ips || [];
+    if (!ips.length) {
+      const o = document.createElement('option');
+      o.value = ''; o.textContent = '未检测到局域网 IP（请检查网络连接）';
+      ipSel.append(o);
+    } else {
+      for (const ip of ips) {
+        const o = document.createElement('option');
+        o.value = ip; o.textContent = ip;
+        if (ip === s.host) o.selected = true;
+        ipSel.append(o);
+      }
+    }
+    ipSel.disabled = Boolean(s.running);
+    ipField.append(ipSel);
+
+    const portField = el('div');
+    portField.append(el('div', 'd-label', '优先端口（0=随机）'));
+    const portInp = el('input', 'd-input');
+    portInp.type = 'number';
+    portInp.min = '0';
+    portInp.max = '65535';
+    portInp.value = String(s.preferred_port ?? 8080);
+    portInp.disabled = Boolean(s.running);
+    portField.append(portInp);
+    cfg.append(ipField, portField);
+    hero.append(cfg);
+
+    // Safe mode toggle (works live even while running!)
+    const sw = el('label', 'switch-row');
+    const swText = el('div');
+    const swT = el('div', '', '允许手机端管理文件与资料源');
+    swT.style.cssText = 'font-weight:600;font-size:13.5px';
+    const swSub = el('div', 'panel-hint', '默认关闭（保护模式）：手机端可浏览、播放、续播、喜欢、打标签与记录牛奶；开启后允许移动/删除文件及修改资料源。');
+    swText.append(swT, swSub);
+    const swChk = document.createElement('input');
+    swChk.type = 'checkbox';
+    swChk.checked = Boolean(s.allow_file_ops);
+    swChk.onchange = async () => {
+      try {
+        state.share = await api('share_set_file_ops', { allow_file_ops: swChk.checked });
+        toast(swChk.checked ? '已开启手机端完整管理权限' : '已切回安全保护模式');
+      } catch (err) {
+        toast(err.message, true);
+        swChk.checked = !swChk.checked;
+      }
+    };
+    sw.append(swText, swChk);
+    hero.append(sw);
+
+    toggleBtn.onclick = async () => {
+      toggleBtn.disabled = true;
+      try {
+        if (s.running) {
+          state.share = await api('share_stop');
+          toast('手机局域网共享已关闭');
+        } else {
+          state.share = await api('share_start', {
+            host: ipSel.value,
+            preferred_port: Number(portInp.value || 8080),
+            allow_file_ops: swChk.checked,
+          });
+          toast(`共享已开启：${state.share.address}`);
+        }
+        syncShareIndicator();
+        renderShareView();
+      } catch (err) {
+        toast(err.message, true);
+        toggleBtn.disabled = false;
+      }
+    };
+
+    if (s.running) {
+      const grid = el('div', 'share-grid');
+      const qrBox = el('div', 'qr-card');
+      const svgHost = el('div');
+      svgHost.innerHTML = s.qr_svg || '';
+      qrBox.append(svgHost, el('div', 'qr-cap', '使用手机相机或学迹 Android 扫码直连'));
+
+      const infoCol = el('div', 'share-info-col');
+
+      const addrBox = el('div', 'share-code-box');
+      const addrL = el('div');
+      addrL.append(el('div', 'share-code-lbl', '局域网地址（手机浏览器或 Android App 输入）'), el('div', 'share-code-val', s.address || ''));
+      const copyAddr = el('button', 'btn sm subtle', '复制地址');
+      copyAddr.onclick = () => copyText(s.address, '局域网地址');
+      addrBox.append(addrL, copyAddr);
+
+      const pinBox = el('div', 'share-code-box');
+      const pinL = el('div');
+      const spacedPin = (s.pin || '').replace(/(\d{4})(\d{4})/, '$1  $2');
+      pinL.append(el('div', 'share-code-lbl', '8 位一次性配对码'), el('div', 'share-code-val pin', spacedPin));
+      const pinActs = el('div');
+      pinActs.style.cssText = 'display:flex;gap:6px';
+      const copyPin = el('button', 'btn sm subtle', '复制');
+      copyPin.onclick = () => copyText(s.pin, '配对码');
+      const regenPin = el('button', 'btn sm subtle', '↻ 换码');
+      regenPin.onclick = async () => {
+        try {
+          state.share = await api('share_regenerate_pin');
+          toast('已生成新的配对码（旧设备需重新配对）');
+          renderShareView();
+        } catch (err) { toast(err.message, true); }
+      };
+      pinActs.append(copyPin, regenPin);
+      pinBox.append(pinL, pinActs);
+
+      const tip = el('div', 'share-discovery-tip');
+      tip.textContent = `📡 局域网自动发现已启动（设备名：${s.hostname || '本机'} · UDP ${s.discovery_port || 41888}），手机打开学迹 App 可自动搜到本机免输 IP。`;
+
+      const webTip = el('div', 'panel-hint', `也可在手机浏览器直接访问：${s.url}，输入上方 8 位配对码即可浏览和播放。`);
+      infoCol.append(addrBox, pinBox, tip, webTip);
+      grid.append(qrBox, infoCol);
+      hero.append(grid);
+    }
+
+    wrap.append(hero);
+    stage.append(wrap);
   }
 
   /* ---------- Duplicate Finder View ---------- */
@@ -1570,6 +2133,7 @@
     renderSidebar();
     if (nav.kind === 'milk') await loadMilkView();
     else if (nav.kind === 'duplicates') await loadDuplicatesView();
+    else if (nav.kind === 'mobile_share') await loadShareView();
     else await loadCatalog();
   }
 
@@ -1579,6 +2143,7 @@
     renderTopbar();
     if (state.nav.kind === 'milk') await loadMilkView();
     else if (state.nav.kind === 'duplicates') await loadDuplicatesView();
+    else if (state.nav.kind === 'mobile_share') await loadShareView();
     else await loadCatalog();
     if (state.drawerOpen && state.detailVideoId) loadDetailDrawer(state.detailVideoId);
   }
@@ -1589,12 +2154,13 @@
     applyTheme(next);
     api('save_prefs', { prefs: { theme: next } }).catch(() => {});
   };
-  $('viewGridBtn').onclick = () => { applyViewMode('grid'); if (!['milk', 'duplicates'].includes(state.nav.kind)) renderCatalog({}); };
-  $('viewListBtn').onclick = () => { applyViewMode('list'); if (!['milk', 'duplicates'].includes(state.nav.kind)) renderCatalog({}); };
+  $('viewGridBtn').onclick = () => { applyViewMode('grid'); if (!['milk', 'duplicates', 'mobile_share'].includes(state.nav.kind)) renderCatalog(); };
+  $('viewListBtn').onclick = () => { applyViewMode('list'); if (!['milk', 'duplicates', 'mobile_share'].includes(state.nav.kind)) renderCatalog(); };
   $('detailToggleBtn').onclick = () => setDrawer(!state.drawerOpen);
   $('closeDrawerBtn').onclick = () => setDrawer(false);
 
   $('navAll').onclick = () => navigate({ kind: 'all' });
+  $('navContinue').onclick = () => navigate({ kind: 'continue' });
   $('navFav').onclick = () => navigate({ kind: 'favorites' });
   $('navMilk').onclick = () => navigate({ kind: 'milk' });
   $('navDup').onclick = () => navigate({ kind: 'duplicates' });
@@ -1607,10 +2173,7 @@
       await navigate({ kind: 'collection', collection_id: res.id });
     }
   };
-  $('mobileLinkBtn').onclick = async () => {
-    try { const r = await api('open_mobile_link'); toast(r.message || '已启动手机连接'); }
-    catch (err) { toast(err.message, true); }
-  };
+  $('mobileLinkBtn').onclick = () => navigate({ kind: 'mobile_share' });
   $('backupBtn').onclick = openBackupModal;
 
   $('upBtn').onclick = () => {
@@ -1625,7 +2188,7 @@
     state.q = $('searchInput').value;
     $('searchClear').classList.toggle('show', Boolean(state.q));
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { if (!['milk', 'duplicates'].includes(state.nav.kind)) loadCatalog(); }, 220);
+    searchTimer = setTimeout(() => { if (!['milk', 'duplicates', 'mobile_share'].includes(state.nav.kind)) loadCatalog(); }, 220);
   };
   $('searchClear').onclick = () => {
     $('searchInput').value = '';
@@ -1660,6 +2223,7 @@
     if (act === 'clear') { state.selected.clear(); updateSelectionUI(); return; }
     if (act === 'like') { await api('batch_favorite', { ids, folders, add: true }); toast('已标记为喜欢'); await refreshAll(); }
     else if (act === 'tags') openTagPickerModal(ids, folders, [], false);
+    else if (act === 'col_remove' && ids.length) await removeFromCurrentCollection(ids);
     else if (act === 'trash') trashSelectedVideos(ids);
     else if (act === 'state' && ids.length) {
       openModal((card, close) => {
@@ -1701,7 +2265,11 @@
     if (inInput) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
       e.preventDefault();
-      for (const n of document.querySelectorAll('[data-key]')) state.selected.add(n.dataset.key);
+      if (state.catalogItems.length) {
+        for (const it of state.catalogItems) state.selected.add(it.key);
+      } else {
+        for (const n of document.querySelectorAll('[data-key]')) state.selected.add(n.dataset.key);
+      }
       updateSelectionUI();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && state.selected.size) {
       e.preventDefault(); copySelection(false);
@@ -1751,8 +2319,11 @@
   (async () => {
     try {
       state.boot = await api('bootstrap');
+      state.share = await api('share_status').catch(() => null);
       if (state.boot.prefs?.theme && !localStorage.getItem('xj_theme')) {
         applyTheme(state.boot.prefs.theme);
+      } else {
+        applyTheme(state.theme);
       }
       if (state.boot.sources.length === 1) state.expandedSources.add(state.boot.sources[0].id);
       renderSidebar();

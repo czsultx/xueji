@@ -35,6 +35,9 @@
         <button class="nav-item active" data-nav="all" id="navAll">
           <span class="nav-ico">🎬</span><span class="nav-lbl">全部视频</span><span class="nav-badge" id="badgeAll">0</span>
         </button>
+        <button class="nav-item" data-nav="continue" id="navContinue">
+          <span class="nav-ico">⏱</span><span class="nav-lbl">继续观看</span><span class="nav-badge" id="badgeContinue">0</span>
+        </button>
         <button class="nav-item" data-nav="favorites" id="navFav">
           <span class="nav-ico fav">♥</span><span class="nav-lbl">我喜欢的</span><span class="nav-badge" id="badgeFav">0</span>
         </button>
@@ -71,7 +74,9 @@
     </div>
 
     <div class="sidebar-footer">
-      <button class="foot-btn" id="mobileLinkBtn" type="button"><span>📱</span><span>手机连接</span></button>
+      <button class="foot-btn" id="mobileLinkBtn" type="button">
+        <span>📱</span><span>手机连接</span><span class="share-dot-live" id="shareDot"></span>
+      </button>
       <button class="foot-btn" id="backupBtn" type="button"><span>💾</span><span>备份恢复</span></button>
     </div>
   </aside>
@@ -120,6 +125,7 @@
       <button class="sel-act" data-act="tags">🏷 标签</button>
       <button class="sel-act" data-act="state">📘 状态</button>
       <button class="sel-act" data-act="col">📚 专题</button>
+      <button class="sel-act" data-act="col_remove" id="selColRemoveBtn" style="display:none">↩ 移出专题</button>
       <button class="sel-act danger" data-act="trash">🗑 移入回收站</button>
       <button class="sel-act muted" data-act="clear">取消</button>
     </div>

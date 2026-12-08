@@ -383,10 +383,10 @@ class Actions:
         from .dialogs import MilkDialog
         video = self.store.video(video_id)
         counts = self.store.video_milk_counts(video_id)
-        note = MilkDialog(parent or self.root, video['name'], position=position, counts=counts).result
-        if note is None:
+        dlg = MilkDialog(parent or self.root, video['name'], position=position, counts=counts)
+        if dlg.result is None:
             return False
-        self.store.add_milk_log(video_id, position=position, note=note)
+        self.store.add_milk_log(video_id, position=position, note=dlg.result, recorded_at=dlg.recorded_at)
         updated = self.store.video_milk_counts(video_id)
         self.refresh_milk_views()
         self.notice(f'🥛 已记录「{video["name"]}」· 本年共 {updated["year"]} 杯')

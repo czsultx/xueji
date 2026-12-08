@@ -11,8 +11,11 @@ import tkinter as tk
 from types import SimpleNamespace
 import unittest
 
+from unittest.mock import patch
+
 from tools.make_icon import png
-from xueji.player import CinemaSlider
+from xueji.dialogs import IntegerDialog, MilkDialog, NotesDialog, TagDialog
+from xueji.player import CinemaSlider, _configure_player_styles
 from xueji.scanner import ScanEntry
 from xueji.store import Store
 from xueji.web_desktop import DesktopController, DesktopHandler
@@ -193,7 +196,115 @@ class WebDesktopTests(unittest.TestCase):
         html = (ROOT / 'mobile' / 'library.html').read_text(encoding='utf-8')
         self.assertIn('data-theme="light"', html)
         self.assertIn('data-tab="milk"', html)
+        self.assertIn('XueJiAndroid', html)
+        self.assertIn('continue_watching', html)
+        self.assertIn('SORT_OPTIONS', html)
         self.assertIsNone(re.search(r'\b(prompt|confirm|alert)\s*\(', html))
+
+        js = (ROOT / 'xueji' / 'desktop_ui' / 'app.js').read_text(encoding='utf-8')
+        self.assertIn('IntersectionObserver', js)
+        self.assertIn('collection_reorder', js)
+        self.assertIn('share_start', js)
+        self.assertIn('set_theme', js)
+
+    def test_continue_watching_collection_reorder_milk_backfill_and_share_lifecycle(self):
+        # Record playback progress on vid1 (in progress) and vid2 (finished)
+        store = Store(self.db_path)
+        try:
+            v1 = store.video(self.vid1)
+            v2 = store.video(self.vid2)
+            store.save_playback(v1, 45.0, 180.0)
+            store.save_playback(v2, 179.0, 180.0)
+        finally:
+            store.close()
+
+        status, boot = self.api('bootstrap')
+        self.assertEqual(status, 200)
+        self.assertEqual(boot['version'], '2.0.0')
+        self.assertEqual(boot['counts']['continue_watching'], 1)
+
+        status, cw = self.api('list', {'continue_watching': True})
+        self.assertEqual(status, 200)
+        self.assertEqual([v['id'] for v in cw['videos']], [self.vid1])
+        self.assertAlmostEqual(cw['videos'][0]['play_position'], 45.0)
+        self.assertAlmostEqual(cw['videos'][0]['play_ratio'], 0.25)
+
+        # Collection atomic reorder
+        status, col = self.api('collection_new', {'name': '排序测试'})
+        self.assertEqual(status, 200)
+        self.api('collection_add', {'collection_id': col['id'], 'ids': [self.vid1, self.vid2]})
+        status, _ = self.api('collection_reorder', {'collection_id': col['id'], 'ids': [self.vid2, self.vid1]})
+        self.assertEqual(status, 200)
+        status, col_list = self.api('list', {'collection_id': col['id']})
+        self.assertEqual([v['id'] for v in col_list['videos']], [self.vid2, self.vid1])
+
+        # Milk historical backfill + timestamp edit
+        status, mk = self.api('milk_add', {
+            'video_id': self.vid1, 'position': 12.0, 'note': '补记测试', 'recorded_at': '2025-11-11T21:30',
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(mk['entry']['recorded_at'], '2025-11-11T21:30:00')
+        status, _ = self.api('milk_update', {
+            'log_id': mk['entry']['id'], 'note': '已改期', 'recorded_at': '2025-11-12T22:15',
+        })
+        self.assertEqual(status, 200)
+        status, stats = self.api('milk_stats', {'year': 2025})
+        self.assertEqual(stats['timeline'][0]['recorded_at'], '2025-11-12T22:15:00')
+        self.assertEqual(stats['timeline'][0]['note'], '已改期')
+
+        # Embedded LAN share status + QR SVG + discovery payload never leaks PIN
+        status, st = self.api('share_status')
+        self.assertEqual(status, 200)
+        self.assertFalse(st['running'])
+        import sys
+        if str(ROOT / 'mobile') not in sys.path:
+            sys.path.insert(0, str(ROOT / 'mobile'))
+        import share
+        svg = share.make_qr_svg('xueji://connect?addr=192.168.1.10:8080&pin=12345678')
+        self.assertTrue(svg.startswith('<svg'))
+        beacon = share.LanDiscoveryBeacon('192.168.1.10', 8080, name='HomePC')
+        payload = json.loads(beacon.payload_bytes().decode('utf-8'))
+        self.assertEqual(payload['app'], 'xueji')
+        self.assertEqual(payload['host'], '192.168.1.10')
+        self.assertEqual(payload['port'], 8080)
+        self.assertNotIn('pin', payload)
+
+    def test_dark_player_dialogs_and_milk_backfill_dialog(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            _configure_player_styles(root)
+            dark_parent = tk.Toplevel(root)
+            dark_parent.withdraw()
+            dark_parent.is_dark_theme = True
+            with patch('xueji.dialogs.Form.finish'):
+                dlg = MilkDialog(dark_parent, 'clip.mp4', position=30.0)
+            self.assertTrue(dlg.dark)
+            dlg.time_var.set('2025-05-01 20:15')
+            dlg.note_var.set('深色弹窗补记')
+            dlg.submit()
+            self.assertEqual(dlg.result, '深色弹窗补记')
+            self.assertEqual(dlg.recorded_at, '2025-05-01T20:15:00')
+
+            with patch('xueji.dialogs.Form.finish'):
+                nd = NotesDialog(dark_parent, 'clip.mp4', initial='abc')
+            self.assertTrue(nd.dark)
+            nd.destroy()
+
+            with patch('xueji.dialogs.Form.finish'):
+                td = TagDialog(dark_parent, ['Python'], initial=['Python'])
+            self.assertTrue(td.dark)
+            td.destroy()
+
+            with patch('xueji.dialogs.Form.finish'):
+                idlg = IntegerDialog(dark_parent, '次数', '输入', initial=3)
+            self.assertTrue(idlg.dark)
+            idlg.value.set('7')
+            idlg.submit()
+            self.assertEqual(idlg.result, 7)
+            dark_parent.destroy()
+        finally:
+            root.destroy()
 
     def test_cinema_slider_widget_updates_and_markers(self):
         root = tk.Tk()

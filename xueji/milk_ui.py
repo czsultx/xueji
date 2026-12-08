@@ -547,24 +547,24 @@ class MilkView(ttk.Frame):
         entry = self._selected_log()
         if not entry:
             return
-        note = MilkDialog(
+        dlg = MilkDialog(
             self.app.root,
             entry['video_name'],
             position=entry['position'],
             initial_note=entry['note'],
-            title='编辑牛奶记录备注',
-            confirm_text='保存备注',
+            title='编辑牛奶记录',
+            confirm_text='保存修改',
             time_label=entry['recorded_at'].replace('T', ' '),
-        ).result
-        if note is None:
+        )
+        if dlg.result is None:
             return
         try:
-            self.app.store.update_milk_log(entry['id'], note=note)
+            self.app.store.update_milk_log(entry['id'], note=dlg.result, recorded_at=dlg.recorded_at)
         except ValueError as exc:
             messagebox.showerror('保存失败', str(exc), parent=self.app.root)
             return
         self.refresh()
-        self.app.notice('牛奶记录备注已更新。')
+        self.app.notice('牛奶记录已更新。')
 
     def _delete_selected_log(self):
         entry = self._selected_log()

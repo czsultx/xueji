@@ -1,5 +1,6 @@
 """Small libmpv bridge: async commands and nonblocking event polling."""
 import ctypes as c
+import math
 from pathlib import Path
 import sys
 import threading
@@ -127,9 +128,22 @@ class MPV:
         self.check(self.lib.mpv_command(self.handle, args))
 
     def load(self, path, start=0):
+        self.clear_loop()
         self.values.clear()
         self._loads_pending += 1
         self._active_load_seq = self.command('loadfile', str(path), 'replace', '-1', f'start={max(0, start):.3f}') or 0
+
+    def set_loop(self, a, b):
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in (a, b)) or a < 0 or b <= a:
+            raise ValueError('B 点必须晚于 A 点。')
+        self.clear_loop()
+        self.command('set', 'ab-loop-count', 'inf')
+        self.command('set', 'ab-loop-a', a)
+        self.command('set', 'ab-loop-b', b)
+
+    def clear_loop(self):
+        self.command('set', 'ab-loop-b', 'no')
+        self.command('set', 'ab-loop-a', 'no')
 
     def poll(self):
         events = []

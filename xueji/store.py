@@ -453,6 +453,42 @@ class Store(BackupMixin, VideoConfigs):
             AND p.relative_path=v.relative_path COLLATE NOCASE''', (video_id,)).fetchone()
         return dict(row) if row else None
 
+    def playback_map(self, video_ids=None):
+        """Return {video_id: {'position': float, 'duration': float, 'ratio': float}} for valid playback entries."""
+        sql_base = '''SELECT p.video_id, p.position, p.duration
+                      FROM playback p JOIN videos v ON v.id=p.video_id
+                      WHERE p.size=v.size AND p.modified=v.modified
+                        AND p.relative_path=v.relative_path COLLATE NOCASE
+                        AND p.duration > 0 AND p.position > 0'''
+        found = {}
+        if video_ids is None:
+            for vid, pos, dur in self.db.execute(sql_base):
+                ratio = max(0.0, min(1.0, pos / dur)) if dur > 0 else 0.0
+                found[vid] = {'position': pos, 'duration': dur, 'ratio': ratio}
+            return found
+        ids = list(dict.fromkeys(video_ids))
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ','.join('?' for _ in chunk)
+            for vid, pos, dur in self.db.execute(sql_base + f' AND p.video_id IN ({marks})', chunk):
+                ratio = max(0.0, min(1.0, pos / dur)) if dur > 0 else 0.0
+                found[vid] = {'position': pos, 'duration': dur, 'ratio': ratio}
+        return found
+
+    _in_progress_cond = '''v.missing=0 AND p.size=v.size AND p.modified=v.modified
+        AND p.relative_path=v.relative_path COLLATE NOCASE
+        AND p.duration > 0 AND p.position > 0
+        AND p.position < CASE WHEN p.duration > 10 THEN p.duration - 3 ELSE p.duration - 0.5 END'''
+
+    def continue_watching_ids(self):
+        rows = self.db.execute(f'''SELECT v.id
+            FROM videos v
+            JOIN playback p ON p.video_id=v.id
+            LEFT JOIN video_opens vo ON vo.video_id=v.id
+            WHERE {self._in_progress_cond}
+            ORDER BY COALESCE(vo.opens, 0) DESC, (p.position / p.duration) DESC, v.id DESC''')
+        return [r[0] for r in rows]
+
     def save_playback(self, video, position, duration):
         if not all(math.isfinite(v) and v >= 0 for v in (position, duration)):
             raise ValueError('播放进度无效。')
@@ -778,13 +814,35 @@ class Store(BackupMixin, VideoConfigs):
         with self.db:
             self.db.executemany('UPDATE collection_items SET position=? WHERE collection_id=? AND video_id=?', [(i, collection_id, vid) for i, vid in enumerate(ids)])
 
+    def reorder_collection(self, collection_id, ordered_video_ids):
+        existing = [r[0] for r in self.db.execute('SELECT video_id FROM collection_items WHERE collection_id=? ORDER BY position,video_id', (collection_id,))]
+        if not existing:
+            return
+        existing_set = set(existing)
+        new_order = []
+        seen = set()
+        for raw in ordered_video_ids:
+            vid = int(raw)
+            if vid in existing_set and vid not in seen:
+                new_order.append(vid)
+                seen.add(vid)
+        for vid in existing:
+            if vid not in seen:
+                new_order.append(vid)
+        with self.db:
+            self.db.executemany(
+                'UPDATE collection_items SET position=? WHERE collection_id=? AND video_id=?',
+                [(i, collection_id, vid) for i, vid in enumerate(new_order)],
+            )
+
     def counts(self):
         year_str = str(datetime.now().year)
-        return dict(self.db.execute("""SELECT COUNT(*) AS total,COALESCE(SUM(state='已学'),0) AS learned,
+        return dict(self.db.execute(f"""SELECT COUNT(*) AS total,COALESCE(SUM(state='已学'),0) AS learned,
             COALESCE(SUM(state='在学'),0) AS learning,
             (SELECT COUNT(*) FROM favorites) AS favorites,
             (SELECT COUNT(*) FROM milk_logs) AS milk_total,
-            (SELECT COUNT(*) FROM milk_logs WHERE substr(recorded_at,1,4)=?) AS milk_year
+            (SELECT COUNT(*) FROM milk_logs WHERE substr(recorded_at,1,4)=?) AS milk_year,
+            (SELECT COUNT(*) FROM playback p JOIN videos v ON v.id=p.video_id WHERE {self._in_progress_cond}) AS continue_watching
             FROM videos""", (year_str,)).fetchone())
 
     def add_milk_log(self, video_id, *, position=0.0, note='', recorded_at=None):

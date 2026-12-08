@@ -10,9 +10,9 @@
 
 | 成品 | 路径 | 生成脚本 |
 |---|---|---|
-| PC 桌面端（WebView2 + libmpv + FFmpeg） | `dist\XueJi-1.10.exe` | `powershell -ExecutionPolicy Bypass -File build.ps1` |
-| 电脑手机连接端（局域网共享） | `mobile\XueJi-Android-Link.exe` | `powershell -ExecutionPolicy Bypass -File mobile\build-link.ps1` |
-| Android 原生客户端（LibVLC） | `mobile\XueJi-Android.apk` | `powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1` |
+| PC 桌面端（WebView2 + libmpv + FFmpeg + 内置局域网共享，`--onedir` 秒开） | `dist\XueJi\XueJi.exe` | `powershell -ExecutionPolicy Bypass -File build.ps1` |
+| 电脑手机连接端（可选独立小工具） | `mobile\XueJi-Android-Link.exe` | `powershell -ExecutionPolicy Bypass -File mobile\build-link.ps1` |
+| Android 原生客户端（LibVLC，`2.0.0`） | `mobile\XueJi-Android.apk` | `powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1` |
 
 全部环境就绪后，项目根目录下的 `.build\` 应满足以下关键文件全部存在：
 
@@ -156,7 +156,7 @@ Remove-Item '.build\downloads' -Recurse -Force -ErrorAction SilentlyContinue
 
 ## 5. 运行测试与编译全部三端成品
 
-### 5.1 运行全量单元测试（当前共 83 项）
+### 5.1 运行全量单元测试
 
 ```powershell
 $env:TCL_LIBRARY = (Resolve-Path '.build\tcl\tcl8.6').Path
@@ -165,19 +165,19 @@ $env:TK_LIBRARY  = (Resolve-Path '.build\tcl\tk8.6').Path
 .build\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-### 5.2 编译 PC 桌面端（`dist\XueJi-1.10.exe`）
+### 5.2 编译 PC 桌面端（`dist\XueJi\XueJi.exe` 目录版，秒开）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-> 若刚跑完单元测试，可加 `-SkipTests` 跳过重复单测直接打包：`powershell -ExecutionPolicy Bypass -File build.ps1 -SkipTests`。
+> 默认使用 `--onedir` 目录版，双击 `run.cmd` 无需解压临时目录即可 0.5 秒内瞬开（如需单文件版可加 `-OneFile`）。若刚跑完单元测试，可加 `-SkipTests` 跳过重复单测直接打包：`powershell -ExecutionPolicy Bypass -File build.ps1 -SkipTests`。
 
 成品独立自检（不触碰真实资料库）：
 
 ```powershell
 Remove-Item -LiteralPath .build\smoke-packaged.json -ErrorAction SilentlyContinue
-$p = Start-Process -FilePath (Resolve-Path 'dist\XueJi-1.10.exe') -ArgumentList '--smoke-test','--report',(Join-Path (Get-Location) '.build\smoke-packaged.json') -Wait -PassThru
+$p = Start-Process -FilePath (Resolve-Path 'dist\XueJi\XueJi.exe') -ArgumentList '--smoke-test','--report',(Join-Path (Get-Location) '.build\smoke-packaged.json') -Wait -PassThru
 Write-Output "EXIT=$($p.ExitCode)"
 Get-Content '.build\smoke-packaged.json'
 Remove-Item '.build\smoke-packaged.json' -ErrorAction SilentlyContinue
@@ -203,6 +203,7 @@ powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1
 
 ## 6. 日常启动
 
-- **推荐**：直接双击根目录的 `run.cmd`（优先启动 `dist\XueJi-1.10.exe`，未打包时自动回退到 `.build\venv\Scripts\pythonw.exe main.py`）。
+- **推荐**：直接双击根目录的 `run.cmd`（优先秒开 `dist\XueJi\XueJi.exe`，未打包时自动回退到 `.build\venv\Scripts\pythonw.exe main.py`）。
+- **手机连接**：PC 主界面左下角「📱 手机连接」已内置局域网共享（二维码 + 优先固定 `8080` 端口 + UDP `41888` 局域网自动发现），无需再单开独立连接工具。
 - **源码直接运行**：`.build\venv\Scripts\python.exe main.py`（加 `--classic` 可临时切回经典 Tkinter 界面）。
 - **默认本机资料库位置**：`%LOCALAPPDATA%\XueJi\library.sqlite3`（可用 `--data-dir <路径>` 指定其他目录）。

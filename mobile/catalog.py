@@ -1,6 +1,7 @@
 """Paired phone catalog operations, reusing the desktop catalog implementation."""
 import base64
 from datetime import datetime
+import json
 from pathlib import Path
 import secrets
 
@@ -35,15 +36,99 @@ def fingerprint(video):
     return [video['source_id'], video['relative_path'], video['size'], video['modified']]
 
 
+def _coerce_recorded_at(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.replace(' ', 'T')
+    if len(s) == 16 and s[10] == 'T':
+        s += ':00'
+    return s
+
+
+def _read_recent_played(store):
+    path = store.path.parent / 'ui-prefs.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        recent = data.get('recent_played', [])
+        return [int(x) for x in recent if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _record_recent_played(store, vid):
+    path = store.path.parent / 'ui-prefs.json'
+    if store.is_source_location(path):
+        return
+    try:
+        current = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(current, dict):
+            current = {}
+    except (OSError, ValueError):
+        current = {}
+    recent = [int(x) for x in current.get('recent_played', []) if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+    vid = int(vid)
+    recent = [vid] + [x for x in recent if x != vid][:99]
+    current['recent_played'] = recent
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
+    except OSError:
+        pass
+
+
+def _milk_counts_map(store):
+    year_str = str(datetime.now().year)
+    return {
+        vid: (yc, tc)
+        for vid, yc, tc in store.db.execute(
+            '''SELECT video_id,
+                      COALESCE(SUM(CASE WHEN substr(recorded_at,1,4)=? THEN 1 ELSE 0 END), 0),
+                      COUNT(*)
+               FROM milk_logs WHERE video_id IS NOT NULL GROUP BY video_id''',
+            (year_str,),
+        )
+    }
+
+
 def _home_payload(store, allow_file_ops):
     backup_dir = store.path.parent / 'mobile-backups'
     backups = sorted((f.name for f in backup_dir.glob('*.xueji')), reverse=True) if backup_dir.is_dir() else []
+    c_ids = store.continue_watching_ids()
+    c_pos = {vid: idx for idx, vid in enumerate(c_ids)}
+    recent = _read_recent_played(store)
+    recent_pos = {vid: idx for idx, vid in enumerate(recent)}
+    c_ids.sort(key=lambda vid: (0, recent_pos[vid]) if vid in recent_pos else (1, c_pos[vid]))
+    top_ids = c_ids[:8]
+    continue_videos = []
+    if top_ids:
+        pb_map = store.playback_map(top_ids)
+        thumb_ids = store.thumbnailed_video_ids(top_ids)
+        milk_map = _milk_counts_map(store)
+        for vid in top_ids:
+            try:
+                v = store.video(vid)
+            except ValueError:
+                continue
+            v.pop('root', None)
+            pb = pb_map.get(vid) or {}
+            v['has_thumb'] = vid in thumb_ids
+            v['play_position'] = pb.get('position', 0.0)
+            v['play_duration'] = pb.get('duration', 0.0)
+            v['play_ratio'] = pb.get('ratio', 0.0)
+            yc, tc = milk_map.get(vid, (0, 0))
+            v['milk_year'] = yc
+            v['milk_total'] = tc
+            continue_videos.append(v)
     return {
         'sources': store.sources(),
         'collections': store.collections(),
         'counts': store.counts(),
         'backups': backups,
         'allow_file_ops': bool(allow_file_ops),
+        'continue_videos': continue_videos,
     }
 
 
@@ -67,6 +152,7 @@ def catalog(s, p, *, allow_file_ops=False):
         collection = p.get('collection')
         if collection is not None:
             collection = int(collection)
+        continue_only = bool(p.get('continue_watching'))
         rows = s.videos(
             query=p.get('q', ''),
             source_id=sid or None,
@@ -75,32 +161,52 @@ def catalog(s, p, *, allow_file_ops=False):
             collection_id=collection,
             tag=p.get('tag'),
             state=p.get('state'),
-            recursive=bool(p.get('recursive') or collection or p.get('favorite')),
+            recursive=bool(p.get('recursive') or collection or p.get('favorite') or continue_only),
         )
         rows = [v for v in rows if not v['missing']]
-        if not collection:
-            rows.sort(key=lambda v: -v['favorite'])
+        if continue_only:
+            c_ids = s.continue_watching_ids()
+            c_rank = {v_id: i for i, v_id in enumerate(c_ids)}
+            recent = _read_recent_played(s)
+            r_rank = {v_id: i for i, v_id in enumerate(recent)}
+            rows = [v for v in rows if v['id'] in c_rank]
+            rows.sort(key=lambda v: (0, r_rank[v['id']]) if v['id'] in r_rank else (1, c_rank[v['id']]))
         if op == 'queue':
+            if not collection and not continue_only:
+                rows.sort(key=lambda v: -v['favorite'])
             return [{'id': v['id'], 'name': v['name']} for v in rows]
 
-        thumb_ids = s.thumbnailed_video_ids([v['id'] for v in rows])
-        year_str = str(datetime.now().year)
-        milk_map = {
-            vid: (yc, tc)
-            for vid, yc, tc in s.db.execute(
-                '''SELECT video_id,
-                          COALESCE(SUM(CASE WHEN substr(recorded_at,1,4)=? THEN 1 ELSE 0 END), 0),
-                          COUNT(*)
-                   FROM milk_logs WHERE video_id IS NOT NULL GROUP BY video_id''',
-                (year_str,),
-            )
-        }
+        vid_ids = [v['id'] for v in rows]
+        thumb_ids = s.thumbnailed_video_ids(vid_ids)
+        pb_map = s.playback_map(vid_ids)
+        milk_map = _milk_counts_map(s)
         for row in rows:
             row.pop('root', None)
             row['has_thumb'] = row['id'] in thumb_ids
             yc, tc = milk_map.get(row['id'], (0, 0))
             row['milk_year'] = yc
             row['milk_total'] = tc
+            pb = pb_map.get(row['id']) or {}
+            row['play_position'] = pb.get('position', 0.0)
+            row['play_duration'] = pb.get('duration', 0.0)
+            row['play_ratio'] = pb.get('ratio', 0.0)
+
+        if not collection and not continue_only:
+            sort_by = str(p.get('sort') or 'favorite')
+            if sort_by == 'milk':
+                rows.sort(key=lambda r: (r['milk_year'], r['milk_total'], r['favorite']), reverse=True)
+            elif sort_by == 'opens':
+                rows.sort(key=lambda r: (r.get('opens', 0), r['favorite']), reverse=True)
+            elif sort_by == 'modified':
+                rows.sort(key=lambda r: r.get('modified', 0), reverse=True)
+            elif sort_by == 'duration':
+                rows.sort(key=lambda r: r.get('duration') or 0, reverse=True)
+            elif sort_by == 'size':
+                rows.sort(key=lambda r: r.get('size', 0), reverse=True)
+            elif sort_by == 'name':
+                rows.sort(key=lambda r: r['name'].casefold())
+            else:
+                rows.sort(key=lambda v: -v['favorite'])
 
         dirs = []
         if sid and not p.get('recursive'):
@@ -288,11 +394,12 @@ def catalog(s, p, *, allow_file_ops=False):
         year = None if raw_year in (None, '') else int(raw_year)
         raw_month = p.get('month')
         month = None if raw_month in (None, '') else int(raw_month)
+        filter_vid = int(p['video_id']) if p.get('video_id') not in (None, '') else None
         q = str(p.get('q') or '')
         return {
             'years': s.milk_years(),
             'summary': s.milk_summary(year=year),
-            'timeline': s.milk_timeline(year=year, month=month, query=q),
+            'timeline': s.milk_timeline(year=year, month=month, video_id=filter_vid, query=q),
             'videos': s.milk_video_stats(year=year, month=month, query=q),
         }
 
@@ -312,7 +419,8 @@ def catalog(s, p, *, allow_file_ops=False):
     elif op == 'milk':
         pos = float(p.get('position') or 0.0)
         note = str(p.get('note') or '')
-        milk_entry = s.add_milk_log(vid, position=pos, note=note)
+        rec_at = _coerce_recorded_at(p.get('recorded_at'))
+        milk_entry = s.add_milk_log(vid, position=pos, note=note, recorded_at=rec_at)
     elif op == 'count':
         s.set_like_count(int(p['value']), vid=vid)
     elif op == 'edit':
@@ -321,10 +429,12 @@ def catalog(s, p, *, allow_file_ops=False):
         s.set_video_tags(vid, p['tags'])
     elif op == 'open':
         s.record_video_open(vid)
+        _record_recent_played(s, vid)
     elif op == 'progress':
         if p.get('stamp') != stamp:
             raise ValueError('资料已变化')
         s.save_playback(v, float(p['position']), float(p['duration']))
+        _record_recent_played(s, vid)
         return {}
     elif op == 'cover':
         s.set_thumbnail(v, base64.b64decode(p['png'], validate=True))

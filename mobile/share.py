@@ -56,8 +56,127 @@ _HTML_CSP = (
 )
 
 
+DISCOVERY_PORT = 41888
+DEFAULT_SHARE_PORT = 8080
+
+
 def _asset_dir():
-    return Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+    base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+    if (base / 'library.html').is_file():
+        return base
+    if (base / 'mobile' / 'library.html').is_file():
+        return base / 'mobile'
+    return Path(__file__).resolve().parent
+
+
+def make_qr_svg(data, *, box_size=8, border=3):
+    """Render a crisp, standalone SVG QR code (safe for light/dark themes)."""
+    qr = qrcode.QRCode(border=border)
+    qr.add_data(data)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    size = len(matrix) * box_size
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges">',
+        f'<rect width="{size}" height="{size}" fill="#FFFFFF" rx="12"/>',
+    ]
+    for y, row in enumerate(matrix):
+        py = y * box_size
+        for x, on in enumerate(row):
+            if on:
+                parts.append(f'<rect x="{x * box_size}" y="{py}" width="{box_size}" height="{box_size}" fill="#111827"/>')
+    parts.append('</svg>')
+    return ''.join(parts)
+
+
+class LanDiscoveryBeacon:
+    """UDP LAN auto-discovery responder & broadcaster on port 41888 (never leaks pairing PIN)."""
+    def __init__(self, host, port, *, name=None, discovery_port=DISCOVERY_PORT):
+        self.host = host
+        self.port = int(port)
+        self.name = name or socket.gethostname() or '学迹电脑'
+        self.discovery_port = int(discovery_port)
+        self._stop = threading.Event()
+        self._sock = None
+        self._threads = []
+
+    def payload_bytes(self):
+        from xueji import __version__
+        return json.dumps({
+            'app': 'xueji',
+            'version': __version__,
+            'name': self.name,
+            'host': self.host,
+            'port': self.port,
+        }, ensure_ascii=False).encode('utf-8')
+
+    def start(self):
+        if self._threads:
+            return
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(0.5)
+            try:
+                sock.bind(('', self.discovery_port))
+                self._sock = sock
+                t_listen = threading.Thread(target=self._listen_loop, args=(sock,), daemon=True)
+                t_listen.start()
+                self._threads.append(t_listen)
+            except OSError:
+                # Port already bound by another instance; still allow outbound announce pulses.
+                sock.close()
+        except OSError:
+            return
+        t_announce = threading.Thread(target=self._announce_loop, daemon=True)
+        t_announce.start()
+        self._threads.append(t_announce)
+
+    def _listen_loop(self, sock):
+        reply = self.payload_bytes()
+        while not self._stop.is_set():
+            try:
+                data, addr = sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if data and data.startswith(b'XUEJI_DISCOVER'):
+                try:
+                    sock.sendto(reply, addr)
+                except OSError:
+                    pass
+
+    def _announce_loop(self):
+        msg = self.payload_bytes()
+        try:
+            bcast = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            bcast.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except OSError:
+            return
+        try:
+            while not self._stop.is_set():
+                try:
+                    bcast.sendto(msg, ('255.255.255.255', self.discovery_port))
+                except OSError:
+                    pass
+                self._stop.wait(2.5)
+        finally:
+            try:
+                bcast.close()
+            except OSError:
+                pass
+
+    def stop(self):
+        self._stop.set()
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._threads.clear()
 
 
 def play_page(video_id, name):
@@ -324,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
 
 
-def create_server(host, port, db_path, *, allow_file_ops=False):
+def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery=False):
     # Ensure schema is initialized once at server startup instead of on every HTTP request.
     with closing(Store(db_path)) as _:
         pass
@@ -336,7 +455,39 @@ def create_server(host, port, db_path, *, allow_file_ops=False):
     srv.auth_lock = threading.Lock()
     srv.attempts = {}
     srv.allow_file_ops = bool(allow_file_ops)
+    srv.beacon = None
+    if enable_discovery:
+        actual_host, actual_port = srv.server_address
+        srv.beacon = LanDiscoveryBeacon(actual_host, actual_port)
+        srv.beacon.start()
     return srv
+
+
+def create_server_preferred(host, db_path, *, preferred_port=DEFAULT_SHARE_PORT, allow_file_ops=False, enable_discovery=True):
+    """Try preferred_port first (so phones keep the same address); fall back to OS ephemeral port if busy."""
+    pref = int(preferred_port or 0)
+    if 1 <= pref <= 65535:
+        try:
+            return create_server(host, pref, db_path, allow_file_ops=allow_file_ops, enable_discovery=enable_discovery)
+        except OSError:
+            pass
+    return create_server(host, 0, db_path, allow_file_ops=allow_file_ops, enable_discovery=enable_discovery)
+
+
+def stop_server_instance(srv):
+    if srv is None:
+        return
+    beacon = getattr(srv, 'beacon', None)
+    if beacon is not None:
+        try:
+            beacon.stop()
+        except Exception:
+            pass
+    try:
+        srv.shutdown()
+        srv.server_close()
+    except OSError:
+        pass
 
 
 def main():
@@ -371,11 +522,7 @@ def main():
     def stop_server():
         nonlocal server
         if server is not None:
-            try:
-                server.shutdown()
-                server.server_close()
-            except OSError:
-                pass
+            stop_server_instance(server)
             server = None
 
     def toggle():
@@ -392,7 +539,7 @@ def main():
         if not host.get() or not db.is_file():
             return messagebox.showerror('无法开启', '请确认电脑已连入局域网，并已在学迹中添加资料源。')
         try:
-            server = create_server(host.get(), 0, db, allow_file_ops=allow_writes.get())
+            server = create_server_preferred(host.get(), db, preferred_port=DEFAULT_SHARE_PORT, allow_file_ops=allow_writes.get())
         except (OSError, ValueError) as exc:
             return messagebox.showerror('无法开启', str(exc))
         address = '%s:%s' % server.server_address

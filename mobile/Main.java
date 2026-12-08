@@ -23,6 +23,7 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -34,7 +35,23 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class Main extends Activity {
     private static final int BG = 0xFFF6F7FB;
@@ -44,11 +61,31 @@ public class Main extends Activity {
     private static final int MUTED = 0xFF6B7280;
     private static final int BORDER = 0xFFE2E8F0;
 
+    private static final int DARK_BG = 0xFF0B0F17;
+    private static final int DARK_SURFACE = 0xFF131A28;
+    private static final int DARK_BORDER = 0xFF222D44;
+    private static final int DARK_ACCENT = 0xFF7386FF;
+    private static final int DARK_ACCENT_SOFT = 0xFF1E2842;
+    private static final int DARK_ACCENT_STROKE = 0xFF2D3B5E;
+    private static final int DARK_MUTED = 0xFFA6B2C7;
+
+    private static final int DISCOVERY_PORT = 41888;
+    private static final int MAX_HISTORY = 6;
+
     private LinearLayout screen;
     private WebView web;
     private String origin;
     private View full;
     private WebChromeClient.CustomViewCallback callback;
+
+    private LinearLayout connectedHeader;
+    private TextView connectedHostLabel;
+    private TextView connectedSwitchBtn;
+    private View connectedDivider;
+    private boolean darkMode;
+
+    private final AtomicBoolean discoveryCancelled = new AtomicBoolean(false);
+    private volatile DatagramSocket activeDiscoverySocket;
 
     private int dp(int n) {
         return UiUtils.dp(this, n);
@@ -58,10 +95,23 @@ public class Main extends Activity {
         return UiUtils.roundRect(this, fill, radiusDp, stroke);
     }
 
+    private class AndroidThemeBridge {
+        @JavascriptInterface
+        public void setTheme(String theme) {
+            final boolean isDark = "dark".equalsIgnoreCase(theme);
+            runOnUiThread(() -> {
+                darkMode = isDark;
+                getPreferences(0).edit().putString("ui_theme", isDark ? "dark" : "light").apply();
+                applyConnectedTheme(isDark);
+            });
+        }
+    }
+
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
         try {
+            darkMode = "dark".equals(getPreferences(0).getString("ui_theme", "light"));
             screen = new LinearLayout(this);
             screen.setOrientation(LinearLayout.VERTICAL);
             screen.setBackgroundColor(BG);
@@ -79,7 +129,7 @@ public class Main extends Activity {
                 return insets;
             });
             setContentView(screen);
-            screen.post(this::applyLightStatusBar);
+            screen.post(() -> applyStatusBarTheme(false));
             openFromIntent(getIntent());
         } catch (Throwable t) {
             showCrash(t);
@@ -100,22 +150,51 @@ public class Main extends Activity {
         connectForm(address, pin);
     }
 
-    private void applyLightStatusBar() {
+    private void applyStatusBarTheme(boolean dark) {
         try {
             if (Build.VERSION.SDK_INT < 35) {
-                getWindow().setStatusBarColor(Color.WHITE);
+                getWindow().setStatusBarColor(dark ? DARK_SURFACE : Color.WHITE);
             }
             if (Build.VERSION.SDK_INT >= 30) {
                 WindowInsetsController c = getWindow().getInsetsController();
                 if (c != null) {
-                    c.setSystemBarsAppearance(WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                    c.setSystemBarsAppearance(
+                            dark ? 0 : WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
                             WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
                 }
             } else {
                 View decor = getWindow().peekDecorView();
-                if (decor != null) decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+                if (decor != null) {
+                    int flags = decor.getSystemUiVisibility();
+                    if (dark) flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    else flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    decor.setSystemUiVisibility(flags);
+                }
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private void applyConnectedTheme(boolean dark) {
+        applyStatusBarTheme(dark);
+        if (screen != null && web != null) {
+            screen.setBackgroundColor(dark ? DARK_BG : BG);
+        }
+        if (connectedHeader != null) {
+            connectedHeader.setBackgroundColor(dark ? DARK_SURFACE : Color.WHITE);
+        }
+        if (connectedHostLabel != null) {
+            connectedHostLabel.setTextColor(dark ? DARK_MUTED : MUTED);
+        }
+        if (connectedSwitchBtn != null) {
+            connectedSwitchBtn.setTextColor(dark ? DARK_ACCENT : ACCENT);
+            connectedSwitchBtn.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(dark ? 0x337386FF : 0x224F63E7),
+                    roundRect(dark ? DARK_ACCENT_SOFT : ACCENT_SOFT, 14, dark ? DARK_ACCENT_STROKE : 0xFFD5DCFA),
+                    null));
+        }
+        if (connectedDivider != null) {
+            connectedDivider.setBackgroundColor(dark ? DARK_BORDER : BORDER);
         }
     }
 
@@ -148,8 +227,263 @@ public class Main extends Activity {
         return b;
     }
 
+    private List<String> loadHostHistory() {
+        List<String> list = new ArrayList<>();
+        String raw = getPreferences(0).getString("host_history", "");
+        if (!raw.isEmpty()) {
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    String item = normalizeLanAddress(arr.optString(i, ""));
+                    if (item != null && !list.contains(item)) list.add(item);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String last = normalizeLanAddress(getPreferences(0).getString("address", ""));
+        if (last != null && !list.contains(last)) list.add(0, last);
+        return list;
+    }
+
+    private void recordHostHistory(String normalized) {
+        List<String> list = loadHostHistory();
+        list.remove(normalized);
+        list.add(0, normalized);
+        while (list.size() > MAX_HISTORY) list.remove(list.size() - 1);
+        JSONArray arr = new JSONArray();
+        for (String s : list) arr.put(s);
+        getPreferences(0).edit()
+                .putString("address", normalized)
+                .putString("host_history", arr.toString())
+                .apply();
+    }
+
+    private void removeHostFromHistory(String addr) {
+        List<String> list = loadHostHistory();
+        list.remove(addr);
+        JSONArray arr = new JSONArray();
+        for (String s : list) arr.put(s);
+        String nextLast = list.isEmpty() ? "" : list.get(0);
+        getPreferences(0).edit()
+                .putString("address", nextLast)
+                .putString("host_history", arr.toString())
+                .apply();
+    }
+
+    private void stopLanDiscovery() {
+        discoveryCancelled.set(true);
+        DatagramSocket s = activeDiscoverySocket;
+        activeDiscoverySocket = null;
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void startLanDiscovery(LinearLayout resultsBox, TextView statusText, EditText addrInput) {
+        stopLanDiscovery();
+        discoveryCancelled.set(false);
+        resultsBox.removeAllViews();
+        statusText.setText("正在扫描同一 Wi-Fi 下的学迹电脑…");
+
+        new Thread(() -> {
+            Map<String, String> found = new LinkedHashMap<>();
+            DatagramSocket sock = null;
+            try {
+                sock = new DatagramSocket();
+                sock.setBroadcast(true);
+                sock.setSoTimeout(300);
+                activeDiscoverySocket = sock;
+
+                byte[] probe = "XUEJI_DISCOVER_V1".getBytes(StandardCharsets.UTF_8);
+                Set<InetAddress> targets = new LinkedHashSet<>();
+                targets.add(InetAddress.getByName("255.255.255.255"));
+                try {
+                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                    while (ifaces != null && ifaces.hasMoreElements()) {
+                        NetworkInterface nif = ifaces.nextElement();
+                        if (!nif.isUp() || nif.isLoopback()) continue;
+                        for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                            InetAddress bc = ia.getBroadcast();
+                            if (bc != null) targets.add(bc);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+
+                long startMs = System.currentTimeMillis();
+                long secondSendAt = startMs + 650;
+                boolean sentSecond = false;
+                for (InetAddress target : targets) {
+                    try {
+                        sock.send(new DatagramPacket(probe, probe.length, target, DISCOVERY_PORT));
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                byte[] buf = new byte[1024];
+                while (!discoveryCancelled.get() && System.currentTimeMillis() - startMs < 2000) {
+                    if (!sentSecond && System.currentTimeMillis() >= secondSendAt) {
+                        sentSecond = true;
+                        for (InetAddress target : targets) {
+                            try {
+                                sock.send(new DatagramPacket(probe, probe.length, target, DISCOVERY_PORT));
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    try {
+                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                        sock.receive(pkt);
+                        String jsonStr = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
+                        JSONObject obj = new JSONObject(jsonStr);
+                        if (!"xueji".equals(obj.optString("app"))) continue;
+                        String host = obj.optString("host", "").trim();
+                        if (host.isEmpty() && pkt.getAddress() != null) host = pkt.getAddress().getHostAddress();
+                        int port = obj.optInt("port", 0);
+                        String normalized = normalizeLanAddress(host + ":" + port);
+                        if (normalized == null) continue;
+                        String name = obj.optString("name", "学迹电脑").trim();
+                        if (name.isEmpty()) name = "学迹电脑";
+                        if (!found.containsKey(normalized)) {
+                            found.put(normalized, name);
+                            final Map<String, String> snapshot = new LinkedHashMap<>(found);
+                            runOnUiThread(() -> {
+                                if (!discoveryCancelled.get()) {
+                                    renderDiscoveredDevices(resultsBox, statusText, addrInput, snapshot, false);
+                                }
+                            });
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (sock != null) {
+                    try {
+                        sock.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (activeDiscoverySocket == sock) activeDiscoverySocket = null;
+            }
+            final Map<String, String> finalFound = new LinkedHashMap<>(found);
+            runOnUiThread(() -> {
+                if (!discoveryCancelled.get()) {
+                    renderDiscoveredDevices(resultsBox, statusText, addrInput, finalFound, true);
+                }
+            });
+        }, "xueji-lan-discovery").start();
+    }
+
+    private void renderDiscoveredDevices(LinearLayout box, TextView statusText, EditText addrInput,
+                                         Map<String, String> devices, boolean finished) {
+        box.removeAllViews();
+        if (devices.isEmpty()) {
+            statusText.setText(finished ? "暂未发现局域网电脑（请确认电脑已点“开启手机共享”且在同一 Wi-Fi）" : "正在扫描…");
+            return;
+        }
+        statusText.setText(finished ? ("发现 " + devices.size() + " 台电脑，点击即可直接连接") : ("已发现 " + devices.size() + " 台电脑…"));
+        for (Map.Entry<String, String> entry : devices.entrySet()) {
+            final String address = entry.getKey();
+            final String name = entry.getValue();
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(10), dp(10));
+            row.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(0x224F63E7), roundRect(0xFFF8FAFC, 12, BORDER), null));
+
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            TextView t1 = new TextView(this);
+            t1.setText("💻 " + name);
+            t1.setTextColor(INK);
+            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            t1.setTypeface(Typeface.DEFAULT_BOLD);
+            TextView t2 = new TextView(this);
+            t2.setText(address);
+            t2.setTextColor(MUTED);
+            t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            info.addView(t1);
+            info.addView(t2);
+            row.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView goPill = new TextView(this);
+            goPill.setText("连接");
+            goPill.setTextColor(ACCENT);
+            goPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            goPill.setTypeface(Typeface.DEFAULT_BOLD);
+            goPill.setPadding(dp(12), dp(5), dp(12), dp(5));
+            goPill.setBackground(roundRect(ACCENT_SOFT, 10, 0));
+            row.addView(goPill);
+
+            row.setOnClickListener(v -> {
+                addrInput.setText(address);
+                connect(address, null);
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.topMargin = dp(8);
+            box.addView(row, rlp);
+        }
+    }
+
+    private void renderHistoryList(LinearLayout historyBox, EditText addrInput) {
+        historyBox.removeAllViews();
+        List<String> history = loadHostHistory();
+        if (history.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("暂无历史连接记录");
+            empty.setTextColor(MUTED);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            historyBox.addView(empty);
+            return;
+        }
+        for (final String item : history) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(9), dp(8), dp(9));
+            row.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(0x224F63E7), roundRect(0xFFF8FAFC, 12, BORDER), null));
+
+            TextView tv = new TextView(this);
+            tv.setText("🕒  " + item);
+            tv.setTextColor(INK);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            tv.setSingleLine();
+            tv.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView del = new TextView(this);
+            del.setText("✕");
+            del.setTextColor(MUTED);
+            del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            del.setPadding(dp(10), dp(4), dp(8), dp(4));
+            del.setOnClickListener(v -> {
+                removeHostFromHistory(item);
+                renderHistoryList(historyBox, addrInput);
+            });
+            row.addView(del);
+
+            row.setOnClickListener(v -> {
+                addrInput.setText(item);
+                connect(item, null);
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.topMargin = dp(7);
+            historyBox.addView(row, rlp);
+        }
+    }
+
     private void destroyWebView() {
         exitFull();
+        connectedHeader = null;
+        connectedHostLabel = null;
+        connectedSwitchBtn = null;
+        connectedDivider = null;
         if (web != null) {
             ViewGroup parent = (ViewGroup) web.getParent();
             if (parent != null) parent.removeView(web);
@@ -160,23 +494,30 @@ public class Main extends Activity {
     }
 
     private void connectForm(String suggested, String pin) {
+        stopLanDiscovery();
         destroyWebView();
         screen.removeAllViews();
         screen.setBackgroundColor(BG);
+        applyStatusBarTheme(false);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        screen.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
 
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(22), dp(36), dp(22), dp(24));
-        screen.addView(form, new LinearLayout.LayoutParams(-1, -1));
+        form.setPadding(dp(20), dp(22), dp(20), dp(28));
+        scroll.addView(form, new LinearLayout.LayoutParams(-1, -2));
 
+        // Primary Connect Card
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(22), dp(24), dp(22), dp(24));
-        card.setBackground(roundRect(Color.WHITE, 22, 0xFFE5EAF2));
+        card.setPadding(dp(20), dp(22), dp(20), dp(20));
+        card.setBackground(roundRect(Color.WHITE, 20, 0xFFE5EAF2));
         form.addView(card, new LinearLayout.LayoutParams(-1, -2));
 
         TextView badge = new TextView(this);
-        badge.setText("学迹 · 局域网伴侣");
+        badge.setText("学迹 2.0 · 局域网伴侣");
         badge.setTextColor(ACCENT);
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
@@ -187,18 +528,18 @@ public class Main extends Activity {
         TextView title = new TextView(this);
         title.setText("连接学迹视频库");
         title.setTextColor(INK);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
-        tlp.topMargin = dp(12);
+        tlp.topMargin = dp(10);
         card.addView(title, tlp);
 
         TextView help = new TextView(this);
         help.setText(pin != null && pin.matches("[0-9]{8}")
                 ? "已识别扫码地址与配对码，点击下方按钮立即连接。"
-                : "在电脑上开启「安卓连接」，输入窗口中显示的局域网地址。");
+                : "在电脑端「📱 手机连接」开启共享后，可直接点下方自动发现的电脑，或输入局域网地址。");
         help.setTextColor(MUTED);
-        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         help.setLineSpacing(dp(3), 1f);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
         hlp.topMargin = dp(6);
@@ -206,7 +547,7 @@ public class Main extends Activity {
 
         EditText addr = new EditText(this);
         addr.setSingleLine();
-        addr.setHint("192.168.1.10:端口");
+        addr.setHint("192.168.1.10:8080");
         addr.setHintTextColor(0xFF93A39E);
         addr.setTextColor(INK);
         addr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
@@ -215,7 +556,7 @@ public class Main extends Activity {
         String initialAddr = suggested == null ? getPreferences(0).getString("address", "") : suggested;
         addr.setText(initialAddr);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
-        alp.topMargin = dp(18);
+        alp.topMargin = dp(14);
         card.addView(addr, alp);
 
         styledButton(card, "连接电脑", true, () -> {
@@ -231,6 +572,73 @@ public class Main extends Activity {
                 toast("系统未安装下载管理应用");
             }
         });
+
+        // Auto-Discovery Card
+        LinearLayout discCard = new LinearLayout(this);
+        discCard.setOrientation(LinearLayout.VERTICAL);
+        discCard.setPadding(dp(18), dp(16), dp(18), dp(16));
+        discCard.setBackground(roundRect(Color.WHITE, 18, 0xFFE5EAF2));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.topMargin = dp(14);
+        form.addView(discCard, dlp);
+
+        LinearLayout discHead = new LinearLayout(this);
+        discHead.setOrientation(LinearLayout.HORIZONTAL);
+        discHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView discTitle = new TextView(this);
+        discTitle.setText("📡 局域网自动发现");
+        discTitle.setTextColor(INK);
+        discTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        discTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        discHead.addView(discTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView rescanBtn = new TextView(this);
+        rescanBtn.setText("↻ 重新扫描");
+        rescanBtn.setTextColor(ACCENT);
+        rescanBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        rescanBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        rescanBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        rescanBtn.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x224F63E7), roundRect(ACCENT_SOFT, 10, 0), null));
+        discHead.addView(rescanBtn);
+        discCard.addView(discHead, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView discStatus = new TextView(this);
+        discStatus.setTextColor(MUTED);
+        discStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        LinearLayout.LayoutParams dslp = new LinearLayout.LayoutParams(-1, -2);
+        dslp.topMargin = dp(6);
+        discCard.addView(discStatus, dslp);
+
+        LinearLayout discResults = new LinearLayout(this);
+        discResults.setOrientation(LinearLayout.VERTICAL);
+        discCard.addView(discResults, new LinearLayout.LayoutParams(-1, -2));
+
+        rescanBtn.setOnClickListener(v -> startLanDiscovery(discResults, discStatus, addr));
+        startLanDiscovery(discResults, discStatus, addr);
+
+        // Saved Host History Card
+        LinearLayout histCard = new LinearLayout(this);
+        histCard.setOrientation(LinearLayout.VERTICAL);
+        histCard.setPadding(dp(18), dp(16), dp(18), dp(16));
+        histCard.setBackground(roundRect(Color.WHITE, 18, 0xFFE5EAF2));
+        LinearLayout.LayoutParams hclp = new LinearLayout.LayoutParams(-1, -2);
+        hclp.topMargin = dp(14);
+        form.addView(histCard, hclp);
+
+        TextView histTitle = new TextView(this);
+        histTitle.setText("🕒 最近连接过的电脑");
+        histTitle.setTextColor(INK);
+        histTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        histTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        histCard.addView(histTitle);
+
+        LinearLayout histList = new LinearLayout(this);
+        histList.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams hllp = new LinearLayout.LayoutParams(-1, -2);
+        hllp.topMargin = dp(4);
+        histCard.addView(histList, hllp);
+        renderHistoryList(histList, addr);
     }
 
     /** Parse and normalize a strict decimal LAN IPv4:port (rejecting octal leading zeros like 010.x). */
@@ -262,40 +670,35 @@ public class Main extends Activity {
             toast("请输入有效的局域网 IP 地址和端口（如 192.168.1.10:8080）");
             return;
         }
+        stopLanDiscovery();
         origin = "http://" + normalized;
-        getPreferences(0).edit().putString("address", normalized).apply();
+        recordHostHistory(normalized);
         destroyWebView();
         screen.removeAllViews();
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setBackgroundColor(Color.WHITE);
-        header.setPadding(dp(14), dp(8), dp(12), dp(8));
+        connectedHeader = new LinearLayout(this);
+        connectedHeader.setOrientation(LinearLayout.HORIZONTAL);
+        connectedHeader.setGravity(Gravity.CENTER_VERTICAL);
+        connectedHeader.setPadding(dp(14), dp(8), dp(12), dp(8));
 
-        TextView hostLabel = new TextView(this);
-        hostLabel.setText("●  已连接  " + normalized);
-        hostLabel.setTextColor(MUTED);
-        hostLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        hostLabel.setSingleLine();
-        hostLabel.setEllipsize(TextUtils.TruncateAt.END);
-        header.addView(hostLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+        connectedHostLabel = new TextView(this);
+        connectedHostLabel.setText("●  已连接  " + normalized);
+        connectedHostLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        connectedHostLabel.setSingleLine();
+        connectedHostLabel.setEllipsize(TextUtils.TruncateAt.END);
+        connectedHeader.addView(connectedHostLabel, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        TextView switchBtn = new TextView(this);
-        switchBtn.setText("更换电脑");
-        switchBtn.setTextColor(ACCENT);
-        switchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        switchBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        switchBtn.setPadding(dp(12), dp(5), dp(12), dp(5));
-        switchBtn.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(0x224F63E7), roundRect(ACCENT_SOFT, 14, 0xFFD5DCFA), null));
-        switchBtn.setOnClickListener(v -> connectForm(null, null));
-        header.addView(switchBtn);
-        screen.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        connectedSwitchBtn = new TextView(this);
+        connectedSwitchBtn.setText("更换电脑");
+        connectedSwitchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        connectedSwitchBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        connectedSwitchBtn.setPadding(dp(12), dp(5), dp(12), dp(5));
+        connectedSwitchBtn.setOnClickListener(v -> connectForm(null, null));
+        connectedHeader.addView(connectedSwitchBtn);
+        screen.addView(connectedHeader, new LinearLayout.LayoutParams(-1, -2));
 
-        View line = new View(this);
-        line.setBackgroundColor(BORDER);
-        screen.addView(line, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+        connectedDivider = new View(this);
+        screen.addView(connectedDivider, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
 
         web = new WebView(this);
         screen.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -304,6 +707,10 @@ public class Main extends Activity {
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowContentAccess(false);
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+        web.addJavascriptInterface(new AndroidThemeBridge(), "XueJiAndroid");
+
+        applyConnectedTheme(darkMode);
+
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest req) {
@@ -433,6 +840,7 @@ public class Main extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopLanDiscovery();
         destroyWebView();
         super.onDestroy();
     }

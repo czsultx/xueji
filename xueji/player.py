@@ -11,6 +11,7 @@ from tkinter import ttk, filedialog, messagebox
 
 from .dialogs import MilkDialog, NotesDialog, TagDialog
 from .formatting import clock_text
+from .loop_ui import LoopBar
 from .marker_ui import MarkerPanel
 from .mpv_engine import MPV
 from .paths import resolve_video
@@ -51,6 +52,7 @@ def _configure_player_styles(widget):
     style.configure('Player.Panel.TFrame', background=DARK_PANEL)
     style.configure('Player.TPanedwindow', background=DARK_BG)
     style.configure('Player.TLabel', background=DARK_BG, foreground=DARK_TEXT, font=('Microsoft YaHei UI', 10))
+    style.configure('Player.Heading.TLabel', background=DARK_BG, foreground=DARK_TEXT, font=('Microsoft YaHei UI', 12, 'bold'))
     style.configure('Player.Panel.TLabel', background=DARK_PANEL, foreground=DARK_TEXT, font=('Microsoft YaHei UI', 10))
     style.configure('Player.Muted.TLabel', background=DARK_PANEL, foreground=DARK_MUTED, font=('Microsoft YaHei UI', 9))
     style.configure('Player.DockMuted.TLabel', background=DARK_BG, foreground=DARK_MUTED, font=('Microsoft YaHei UI', 9))
@@ -86,6 +88,12 @@ def _configure_player_styles(widget):
         font=('Microsoft YaHei UI', 9, 'bold'),
     )
     style.map('Player.Milked.TButton', background=[('active', '#473619')])
+    style.configure(
+        'Player.LoopActive.TButton', background='#143A3B', foreground='#5CE1C6',
+        bordercolor='#2A6E70', borderwidth=0, relief='flat', padding=(11, 7),
+        font=('Microsoft YaHei UI', 9, 'bold'),
+    )
+    style.map('Player.LoopActive.TButton', background=[('active', '#1A4E50')])
     style.configure(
         'Player.TEntry', fieldbackground=DARK_SURFACE, foreground=DARK_TEXT,
         insertcolor=DARK_TEXT, bordercolor=DARK_BORDER, padding=7,
@@ -153,6 +161,7 @@ class CinemaSlider(tk.Canvas):
         self._hover = False
         self._dragging = False
         self._markers = []
+        self._loop = (None, None, False)
         self._pad = 9
         self.bind('<Configure>', lambda _: self._redraw())
         self.bind('<Enter>', self._on_enter)
@@ -173,6 +182,12 @@ class CinemaSlider(tk.Canvas):
 
     def set_markers(self, fractions):
         self._markers = [f for f in (fractions or ()) if 0.0 <= f <= 1.0]
+        self._redraw()
+
+    def set_loop(self, a_frac, b_frac, active=False):
+        a = None if a_frac is None else max(0.0, min(1.0, float(a_frac)))
+        b = None if b_frac is None else max(0.0, min(1.0, float(b_frac)))
+        self._loop = (a, b, bool(active))
         self._redraw()
 
     def _x_to_value(self, x):
@@ -235,8 +250,20 @@ class CinemaSlider(tk.Canvas):
 
         self.delete('all')
         self.create_line(x0, cy, x1, cy, fill='#273247', width=thick, capstyle='round')
+        la, lb, lactive = self._loop
+        if la is not None and lb is not None and lb > la:
+            ax = x0 + span * la
+            bx = x0 + span * lb
+            band_color = '#5CE1C6' if lactive else '#2E5E63'
+            self.create_line(ax, cy, bx, cy, fill=band_color, width=thick + 2, capstyle='butt')
         if cx > x0:
             self.create_line(x0, cy, cx, cy, fill=self._fill_color, width=thick, capstyle='round')
+        if la is not None:
+            ax = x0 + span * la
+            self.create_line(ax, cy - 6, ax, cy + 6, fill='#5CE1C6', width=2)
+        if lb is not None:
+            bx = x0 + span * lb
+            self.create_line(bx, cy - 6, bx, cy + 6, fill='#5CE1C6', width=2)
         for mf in self._markers:
             mx = x0 + span * mf
             self.create_oval(mx - 2.5, cy - 2.5, mx + 2.5, cy + 2.5, fill=DARK_AMBER, outline=DARK_BG, width=1)
@@ -266,6 +293,7 @@ class Player(tk.Toplevel):
         self.playlist = []
         self.before_like = None
         self.before_like_video = None
+        self.is_dark_theme = True
         self.title('学迹 · 沉浸播放')
         prefs = getattr(app, 'prefs', {})
         self.geometry(prefs.get('player_geometry', '1180x740'))
@@ -289,6 +317,14 @@ class Player(tk.Toplevel):
             self.bind('<KeyPress-F>', lambda event: self.fullscreen_key(event))
             self.bind('<KeyPress-m>', lambda event: self.mute_key(event))
             self.bind('<KeyPress-M>', lambda event: self.mute_key(event))
+            self.bind('<Control-m>', lambda event: self.milk_key(event))
+            self.bind('<Control-M>', lambda event: self.milk_key(event))
+            self.bind('<KeyPress-k>', lambda event: self.milk_key(event))
+            self.bind('<KeyPress-K>', lambda event: self.milk_key(event))
+            self.bind('<bracketleft>', lambda event: self.loop_key(event, 'a'))
+            self.bind('<bracketright>', lambda event: self.loop_key(event, 'b'))
+            self.bind('<backslash>', lambda event: self.loop_key(event, 'toggle'))
+            self.bind('<BackSpace>', lambda event: self.loop_key(event, 'clear'))
             self.send('set', 'volume', float(self.volume.get()))
             self.send('set', 'speed', self.speed.get())
             self.load(video_id, start_at=start_at)
@@ -382,12 +418,17 @@ class Player(tk.Toplevel):
         self.vol_slider.pack(side='left', padx=8)
         self.vol_label = ttk.Label(audio, text=f'{int(round(saved_vol))}%', style='Player.DockMuted.TLabel', width=4)
         self.vol_label.pack(side='left')
-        ttk.Label(audio, text='空格暂停 · ←→ 5秒 · ↑↓ 音量 · F/F11 全屏 · M 静音', style='Player.DockMuted.TLabel').pack(side='right')
+        ttk.Label(audio, text='空格暂停 · ←→ 5秒 · ↑↓ 音量 · K/Ctrl+M 牛奶 · [/]/\\ A-B循环 · F 全屏', style='Player.DockMuted.TLabel').pack(side='right')
 
         tag_bar = ttk.Frame(self.dock, style='Player.TFrame')
         tag_bar.pack(fill='x', pady=(8, 0))
+        menu_opts = dict(
+            tearoff=False, bg=DARK_PANEL, fg=DARK_TEXT,
+            activebackground='#263459', activeforeground='#FFFFFF',
+            relief='flat', bd=1,
+        )
         self.like_button = ttk.Button(tag_bar, text='♡ 喜欢', style='Player.TButton', command=self.toggle_like, state='disabled')
-        self.like_menu = tk.Menu(self, tearoff=False)
+        self.like_menu = tk.Menu(self, **menu_opts)
         self.app.add_like_count_menu(self.like_menu, player=self)
         self.like_menu.add_command(label='不喜欢（清零）', command=lambda: self.toggle_like(False))
         self.like_button.bind('<Button-3>', lambda e: self.like_menu.tk_popup(e.x_root, e.y_root))
@@ -398,6 +439,9 @@ class Player(tk.Toplevel):
         ttk.Button(tag_bar, text='打标签', style='Player.TButton', command=self.edit_tags).pack(side='left')
         self.tag_text = tk.StringVar(self)
         ttk.Label(tag_bar, textvariable=self.tag_text, style='Player.DockMuted.TLabel', wraplength=410).pack(side='left', padx=10)
+
+        self.loop_bar = LoopBar(self.dock, self)
+        self.loop_bar.pack(fill='x')
 
         notebook = ttk.Notebook(self.side, style='Player.TNotebook')
         notebook.pack(fill='both', expand=True)
@@ -435,7 +479,10 @@ class Player(tk.Toplevel):
         self.track_tree.pack(fill='both', expand=True)
         self.track_tree.bind('<Double-1>', self.play_selected)
         self.track_tree.bind('<Return>', self.play_selected)
-        self.track_menu = tk.Menu(self, tearoff=False)
+        self.track_menu = tk.Menu(
+            self, tearoff=False, bg=DARK_PANEL, fg=DARK_TEXT,
+            activebackground='#263459', activeforeground='#FFFFFF', relief='flat', bd=1,
+        )
         self.track_tree.bind('<Button-3>', self.track_like_menu)
         self.track_images = {}
         self.image_job = None
@@ -494,6 +541,16 @@ class Player(tk.Toplevel):
         fracs = [m['time'] / self.duration for m in self.markers_panel.rows if 0 <= m['time'] <= self.duration]
         self.seek.set_markers(fracs)
 
+    def sync_seek_loop(self, a, b, active):
+        if not hasattr(self, 'seek'):
+            return
+        if self.duration <= 0 or (a is None and b is None):
+            self.seek.set_loop(None, None, False)
+            return
+        af = None if a is None else (a / self.duration)
+        bf = None if b is None else (b / self.duration)
+        self.seek.set_loop(af, bf, active)
+
     def load(self, video_id, *, start_at=None):
         if self.ready and self.current and self.current['id'] == video_id and start_at is not None:
             self.seek_to(start_at)
@@ -524,6 +581,8 @@ class Player(tk.Toplevel):
         self.seek.set_max(1.0)
         self.seek.set_value(0.0)
         self.seek.set_markers([])
+        if hasattr(self, 'loop_bar'):
+            self.loop_bar.clear()
         self.name.set(video['name'])
         self.title(video['name'] + ' · 学迹')
         self.status.set('正在加载…')
@@ -595,17 +654,18 @@ class Player(tk.Toplevel):
         vid = self.current['id']
         pos = max(0.0, float(self.position)) if self.ready else 0.0
         counts = self.app.store.video_milk_counts(vid)
-        note = MilkDialog(self, self.current['name'], position=pos, counts=counts).result
-        if note is None:
+        dlg = MilkDialog(self, self.current['name'], position=pos, counts=counts)
+        if dlg.result is None:
             return
         try:
-            self.app.store.add_milk_log(vid, position=pos, note=note)
+            self.app.store.add_milk_log(vid, position=pos, note=dlg.result, recorded_at=dlg.recorded_at)
         except ValueError as exc:
             messagebox.showerror('记录失败', str(exc), parent=self)
             return
         updated = self.app.store.video_milk_counts(vid)
         self.show_milk(vid)
-        self.status.set(f'🥛 已记录一杯牛奶（{clock_text(pos)}）· 本视频今年第 {updated["year"]} 杯')
+        when_tip = f'（{dlg.recorded_at[:16].replace("T", " ")}）' if dlg.recorded_at else f'（{clock_text(pos)}）'
+        self.status.set(f'🥛 已记录一杯牛奶{when_tip}· 本视频今年第 {updated["year"]} 杯')
         if hasattr(self.app, 'refresh_milk_views'):
             self.app.refresh_milk_views()
         self._notify_app('milk', vid)
@@ -772,6 +832,8 @@ class Player(tk.Toplevel):
                 self.seek.set_max(self.duration)
                 if abs(self.duration - prev_dur) > 0.5:
                     self.sync_seek_markers()
+                    if hasattr(self, 'loop_bar'):
+                        self.sync_seek_loop(self.loop_bar.a, self.loop_bar.b, self.loop_bar.active)
             if not self.dragging:
                 self.progress.set(self.position)
                 self.seek.set_value(self.position)
@@ -841,6 +903,25 @@ class Player(tk.Toplevel):
         if isinstance(event.widget, (tk.Text, tk.Entry, ttk.Entry, ttk.Combobox)):
             return
         self.toggle_mute()
+        return 'break'
+
+    def milk_key(self, event):
+        if isinstance(event.widget, (tk.Text, tk.Entry, ttk.Entry, ttk.Combobox)):
+            return
+        self.record_milk()
+        return 'break'
+
+    def loop_key(self, event, action):
+        if isinstance(event.widget, (tk.Text, tk.Entry, ttk.Entry, ttk.Combobox)):
+            return
+        if not hasattr(self, 'loop_bar'):
+            return
+        if action in ('a', 'b'):
+            self.loop_bar.set_point(action)
+        elif action == 'toggle':
+            self.loop_bar.toggle()
+        elif action == 'clear':
+            self.loop_bar.clear()
         return 'break'
 
     def _on_seek_start(self, value):
@@ -981,6 +1062,8 @@ class Player(tk.Toplevel):
         if self.closed:
             return
         self.save_progress()
+        if self.current:
+            self._notify_app('playback', self.current['id'])
         prefs = getattr(self.app, 'prefs', None)
         if isinstance(prefs, dict):
             prefs['player_volume'] = round(float(self.volume.get()), 1)

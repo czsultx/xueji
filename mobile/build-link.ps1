@@ -1,5 +1,5 @@
 param(
-    [string]$Name = 'XueJi-Android-Link-1.4.0'
+    [string]$Name = 'XueJi-Android-Link-2.0.0'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

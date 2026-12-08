@@ -76,6 +76,14 @@ main{max-width:860px;margin:0 auto;padding:12px 14px calc(86px + env(safe-area-i
 .mini-badge.fav{background:rgba(244,63,94,.9)}
 .mini-badge.milk{background:rgba(217,119,6,.92)}
 .vcard-ftag{position:absolute;left:6px;top:6px;padding:2px 7px;border-radius:99px;background:rgba(79,99,231,.88);color:#fff;font-size:10.5px;font-weight:700}
+.vcard-prog{position:absolute;left:0;right:0;bottom:0;height:3.5px;background:rgba(15,23,42,.42);z-index:2;pointer-events:none}
+.vcard-prog-fill{height:100%;background:var(--accent);border-radius:0 2px 2px 0}
+.vcard-prog-fill.done{background:var(--green)}
+.cw-rail{display:flex;gap:10px;overflow-x:auto;padding-bottom:4px;scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch}
+.cw-rail::-webkit-scrollbar{display:none}
+.cw-card{flex:0 0 186px;scroll-snap-align:start}
+.q-row{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+.q-row .pill-btn{padding:4px 10px;font-size:12px}
 .vcard-body{padding:9px 10px 10px;display:flex;gap:4px;align-items:flex-start}
 .vcard-meta{flex:1;min-width:0}
 .vcard-title{font-size:13.5px;font-weight:650;line-height:1.35;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
@@ -186,13 +194,30 @@ let serial = 0;
 let toastTimer = null;
 let gridMode = localStorage.getItem('xj_m_grid') !== '0';
 let theme = localStorage.getItem('xj_m_theme') || 'light';
-let milkState = { year: new Date().getFullYear(), month: null, tab: 'timeline' };
+let savedSort = localStorage.getItem('xj_m_sort') || 'favorite';
+let milkState = { year: new Date().getFullYear(), month: null, tab: 'timeline', videoFilter: null };
+
+const SORT_OPTIONS = [
+  ['favorite', '喜欢优先'],
+  ['milk', '牛奶次数最多'],
+  ['modified', '最近修改'],
+  ['size', '文件最大'],
+  ['duration', '时长最长'],
+  ['opens', '打开最多'],
+  ['name', '名称 A–Z'],
+];
+
+function toLocalDt(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 
 function applyTheme(t) {
   theme = t === 'dark' ? 'dark' : 'light';
   document.documentElement.setAttribute('data-theme', theme);
   $('themeBtn').textContent = theme === 'dark' ? '☀️' : '🌙';
   localStorage.setItem('xj_m_theme', theme);
+  try { window.XueJiAndroid?.setTheme?.(theme); } catch (_) {}
 }
 
 function applyLayout(g) {
@@ -306,7 +331,24 @@ function openMilkConfirm(v) {
   openModal((box, close) => {
     box.append(E('h3', '🥛 记录一杯牛奶'));
     box.append(E('p', `${v.name}\n本视频本年 ${v.milk_year || 0} 杯 · 累计 ${v.milk_total || 0} 杯`, 'sheet-sub'));
+    const initLocal = toLocalDt(new Date());
+    const tf = E('div', null, 'sheet-field');
+    tf.append(E('label', '记录日期与时间（可补记历史）'));
+    const dtInp = document.createElement('input');
+    dtInp.type = 'datetime-local';
+    dtInp.value = initLocal;
+    const qr = E('div', null, 'q-row');
+    for (const [lbl, daysAgo] of [['现在', 0], ['昨天此时', 1], ['前天', 2]]) {
+      const qb = E('button', lbl, 'pill-btn');
+      qb.type = 'button';
+      qb.onclick = () => { dtInp.value = toLocalDt(new Date(Date.now() - daysAgo * 86400000)); };
+      qr.append(qb);
+    }
+    tf.append(dtInp, qr);
+    box.append(tf);
+
     const f = E('div', null, 'sheet-field');
+    f.append(E('label', '备注（可选）'));
     const inp = document.createElement('input');
     inp.maxLength = 500;
     inp.placeholder = '写一句备注（可选）';
@@ -318,7 +360,11 @@ function openMilkConfirm(v) {
     ob.onclick = async () => {
       ob.disabled = true;
       try {
-        const res = await api('milk', { id: v.id, position: 0, note: inp.value.trim() });
+        const payload = { id: v.id, position: v.play_position || 0, note: inp.value.trim() };
+        if (dtInp.value && dtInp.value !== initLocal) {
+          payload.recorded_at = dtInp.value.length === 16 ? dtInp.value + ':00' : dtInp.value;
+        }
+        const res = await api('milk', payload);
         close();
         closeSheet();
         note(`🥛 已记录 · 本视频今年第 ${res.milk?.year ?? 1} 杯`);
@@ -376,6 +422,20 @@ function videoSheet(v) {
     };
     quick.append(favB, milkB, cntB);
     box.append(quick);
+
+    const tlRow = E('div', null, 'sheet-acts');
+    tlRow.style.marginTop = '8px';
+    const tlB = E('button', '📅 查看本视频牛奶时间线', 'pill-btn');
+    tlB.onclick = () => {
+      close();
+      milkState.year = 'all';
+      milkState.month = null;
+      milkState.tab = 'timeline';
+      milkState.videoFilter = { id: v.id, name: v.name };
+      go({ tab: 'milk' });
+    };
+    tlRow.append(tlB);
+    box.append(tlRow);
 
     const t = fieldEl(box, '标签（逗号分隔）', (v.tags || []).join('，'));
     const notes = fieldEl(box, '备注', v.notes || '', 'textarea');
@@ -575,7 +635,7 @@ function activeTabName() {
 function syncChrome() {
   const tab = activeTabName();
   for (const b of document.querySelectorAll('.btab')) b.classList.toggle('active', b.dataset.tab === tab);
-  const nested = Boolean(view.source || view.collection || view.tag || view.state || view.q);
+  const nested = Boolean(view.source || view.collection || view.tag || view.state || view.q || view.continue_watching || view.recursive);
   $('backBtn').style.display = nested ? 'grid' : 'none';
   const showSearch = tab !== 'more';
   $('searchWrap').style.display = showSearch ? 'flex' : 'none';
@@ -583,6 +643,18 @@ function syncChrome() {
   $('searchInput').value = view.q || '';
   $('searchClear').classList.toggle('show', Boolean(view.q));
   $('searchInput').placeholder = tab === 'milk' ? '搜索牛奶记录、视频名或备注…' : '搜索视频名、路径、标签或备注…';
+}
+
+function makeProgressStrip(item) {
+  if (!item || !(item.play_duration > 0) || !(item.play_position > 0)) return null;
+  const ratio = Math.max(0, Math.min(1, item.play_ratio ?? (item.play_position / item.play_duration)));
+  const pct = Math.max(2, Math.min(100, Math.round(ratio * 100)));
+  const done = ratio >= 0.96 || (item.play_duration - item.play_position <= 3);
+  const wrap = E('div', null, 'vcard-prog');
+  const fill = E('div', null, 'vcard-prog-fill' + (done ? ' done' : ''));
+  fill.style.width = pct + '%';
+  wrap.append(fill);
+  return wrap;
 }
 
 function buildItemCard(item, isFolder) {
@@ -609,6 +681,10 @@ function buildItemCard(item, isFolder) {
     if (!isFolder && item.milk_year > 0) tr.append(E('span', `🥛 ${item.milk_year}`, 'mini-badge milk'));
     if (item.favorite > 0) tr.append(E('span', `♥ ${item.favorite}`, 'mini-badge fav'));
     cov.append(tr);
+    if (!isFolder) {
+      const ps = makeProgressStrip(item);
+      if (ps) cov.append(ps);
+    }
 
     const body = E('div', null, 'vcard-body');
     const meta = E(url ? 'a' : 'div', null, 'vcard-meta');
@@ -616,7 +692,10 @@ function buildItemCard(item, isFolder) {
     meta.append(E('div', item.name, 'vcard-title'));
     const subText = isFolder
       ? [item.video_count != null ? `${item.video_count} 个视频` : '', ...(item.tags || []).map(t => '#' + t)].filter(Boolean).join(' · ')
-      : [fmtSize(item.size), ...(item.tags || []).map(t => '#' + t)].filter(Boolean).join(' · ');
+      : [
+          view.continue_watching && item.play_duration > 0 ? `已看 ${fmtTime(item.play_position)}/${fmtTime(item.play_duration)}` : fmtSize(item.size),
+          ...(item.tags || []).map(t => '#' + t),
+        ].filter(Boolean).join(' · ');
     meta.append(E('div', subText || ' ', 'vcard-sub'));
     const mb = E('button', '⋯', 'more-btn');
     mb.onclick = e => { e.stopPropagation(); isFolder ? folderSheet(item) : videoSheet(item); };
@@ -635,13 +714,23 @@ function buildItemCard(item, isFolder) {
     th.append(img);
   } else th.textContent = isFolder ? '📁' : '▶';
   if (!isFolder && item.duration) th.append(E('span', fmtTime(item.duration), 'vcard-dur'));
+  if (!isFolder) {
+    const ps = makeProgressStrip(item);
+    if (ps) th.append(ps);
+  }
 
   const body = E(url ? 'a' : 'div', null, 'row-body');
   if (url) body.href = url; else body.onclick = onOpen;
   body.append(E('div', (isFolder && item.pinned ? '📌 ' : '') + item.name, 'row-title'));
   const subParts = isFolder
     ? [item.favorite ? `♥ ${item.favorite}` : '', item.video_count != null ? `${item.video_count} 个视频` : '文件夹', ...(item.tags || []).map(t => '#' + t)]
-    : [item.favorite ? `♥ ${item.favorite}` : '', item.milk_year ? `🥛 ${item.milk_year}` : '', fmtSize(item.size), ...(item.tags || []).map(t => '#' + t)];
+    : [
+        item.play_duration > 0 && item.play_position > 0 ? `已看 ${fmtTime(item.play_position)}/${fmtTime(item.play_duration)}` : '',
+        item.favorite ? `♥ ${item.favorite}` : '',
+        item.milk_year ? `🥛 ${item.milk_year}` : '',
+        fmtSize(item.size),
+        ...(item.tags || []).map(t => '#' + t),
+      ];
   body.append(E('div', subParts.filter(Boolean).join(' · '), 'row-sub'));
 
   const mb = E('button', '⋯', 'more-btn');
@@ -655,11 +744,20 @@ async function renderMilkTab(seq) {
   const d = await api('milk_stats', {
     year: milkState.year === 'all' ? null : milkState.year,
     month: milkState.month,
+    video_id: milkState.videoFilter?.id ?? null,
     q: view.q || '',
   });
   if (seq !== serial) return;
   const app = $('app');
   app.replaceChildren();
+
+  if (milkState.videoFilter) {
+    const fb = E('div', null, 'bar');
+    const ch = E('button', `仅看：${milkState.videoFilter.name} ✕`, 'chip');
+    ch.onclick = () => { milkState.videoFilter = null; render(); };
+    fb.append(ch);
+    app.append(fb);
+  }
 
   const curYear = new Date().getFullYear();
   const years = [...new Set([curYear, ...(d.years || [])])].sort((a, b) => b - a);
@@ -828,10 +926,11 @@ async function render() {
   if (tab === 'milk') return renderMilkTab(seq);
   if (tab === 'more') return renderMoreTab(seq);
 
-  const library = Boolean(view.source || view.favorite || view.collection || view.recursive || view.q || view.tag || view.state);
+  const library = Boolean(view.source || view.favorite || view.collection || view.recursive || view.q || view.tag || view.state || view.continue_watching);
   let list = null;
+  const activeSort = view.sort || savedSort || 'favorite';
   if (library) {
-    list = await api('list', { ...view, include_home: true });
+    list = await api('list', { ...view, sort: activeSort, include_home: true });
     if (seq !== serial) return;
     home = list.home;
   } else {
@@ -844,6 +943,7 @@ async function render() {
   const source = home.sources.find(x => x.id === view.source);
   const col = home.collections.find(x => x.id === view.collection);
   const heading = view.q ? `搜索：${view.q}`
+    : view.continue_watching ? '⏱ 继续观看'
     : view.folder?.split('/').pop() || view.tag || col?.name || (view.favorite ? '♥ 我喜欢的' : source?.name) || '学迹';
   $('topTitle').textContent = heading;
 
@@ -861,6 +961,43 @@ async function render() {
     c3.onclick = () => go({ tab: 'milk' });
     kpi.append(c1, c2, c3);
     app.append(kpi);
+
+    // Continue Watching Horizontal Rail
+    if (home.continue_videos?.length) {
+      const shCw = E('div', null, 'sec-head');
+      shCw.append(E('h2', '⏱ 继续观看'));
+      const allCw = E('button', `全部 (${home.counts.continue_watching || home.continue_videos.length})`, 'pill-btn');
+      allCw.onclick = () => go({ continue_watching: true, recursive: true });
+      shCw.append(allCw);
+      app.append(shCw);
+
+      const rail = E('div', null, 'cw-rail');
+      for (const v of home.continue_videos) {
+        const card = E('div', null, 'vcard cw-card');
+        const url = `/play/${v.id}?queue=` + encodeURIComponent(JSON.stringify({ continue_watching: true, recursive: true }));
+        const cov = E('a', null, 'vcard-cov');
+        cov.href = url;
+        if (v.has_thumb) {
+          const img = document.createElement('img');
+          img.loading = 'lazy'; img.src = '/cover/' + v.id;
+          img.onerror = () => img.replaceWith(E('div', '▶', 'vcard-ph'));
+          cov.append(img);
+        } else cov.append(E('div', '▶', 'vcard-ph'));
+        if (v.duration) cov.append(E('span', fmtTime(v.duration), 'vcard-dur'));
+        const ps = makeProgressStrip(v);
+        if (ps) cov.append(ps);
+
+        const body = E('div', null, 'vcard-body');
+        const meta = E('a', null, 'vcard-meta');
+        meta.href = url;
+        meta.append(E('div', v.name, 'vcard-title'));
+        meta.append(E('div', `已看 ${fmtTime(v.play_position)} / ${fmtTime(v.play_duration)}`, 'vcard-sub'));
+        body.append(meta);
+        card.append(cov, body);
+        rail.append(card);
+      }
+      app.append(rail);
+    }
 
     const sh1 = E('div', null, 'sec-head');
     sh1.append(E('h2', '💿 资料源'));
@@ -957,6 +1094,27 @@ async function render() {
     }
   });
   tools.append(fBtn);
+  if (!view.collection && !view.continue_watching) {
+    const curSortLabel = (SORT_OPTIONS.find(x => x[0] === activeSort) || SORT_OPTIONS[0])[1];
+    const sBtn = E('button', `⇅ ${curSortLabel}`, 'pill-btn');
+    sBtn.onclick = () => openSheet((box, close) => {
+      box.append(E('h3', '视频排序方式'));
+      const sl = E('div', null, 'sheet-list');
+      for (const [val, lbl] of SORT_OPTIONS) {
+        const b = E('button', (val === activeSort ? '✓  ' : '') + lbl, 'sheet-row');
+        if (val === activeSort) b.style.color = 'var(--accent)';
+        b.onclick = () => {
+          savedSort = val;
+          localStorage.setItem('xj_m_sort', val);
+          close();
+          go({ ...view, sort: val }, true);
+        };
+        sl.append(b);
+      }
+      box.append(sl);
+    });
+    tools.append(sBtn);
+  }
   if (view.source) {
     const dBtn = E('button', '✨ 查重', 'pill-btn'); dBtn.onclick = () => duplicateSheet(view);
     tools.append(dBtn);

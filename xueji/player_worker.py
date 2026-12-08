@@ -6,8 +6,8 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
-from tkinter.simpledialog import askinteger
 
+from .dialogs import IntegerDialog
 from .player import Player
 from .store import Store
 
@@ -68,6 +68,17 @@ class _WorkerApp:
 
     def record_video_open(self, video_id):
         self.store.record_video_open(video_id)
+        path = self._prefs_path()
+        try:
+            if not self.store.is_source_location(path):
+                current = self._load_prefs()
+                recent = [int(x) for x in current.get('recent_played', []) if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+                vid = int(video_id)
+                current['recent_played'] = [vid] + [x for x in recent if x != vid][:99]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError:
+            pass
 
     def cached_image(self, video_id):
         if video_id in self._images:
@@ -91,10 +102,10 @@ class _WorkerApp:
             if value is None:
                 current = self.store.is_favorite(video_id)
                 owner = player if (player and player.winfo_exists()) else self.root
-                value = askinteger(
-                    '自定义喜欢次数', '喜欢次数（0 表示不喜欢）', parent=owner,
-                    initialvalue=current, minvalue=0, maxvalue=2**63 - 1,
-                )
+                value = IntegerDialog(
+                    owner, '自定义喜欢次数', '喜欢次数（0 表示不喜欢）',
+                    initial=current, minvalue=0, maxvalue=2**63 - 1, dark=True,
+                ).result
                 if value is None:
                     return
             if player and (player.before_like is None or getattr(player, 'before_like_video', None) != video_id):

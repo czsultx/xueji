@@ -1,5 +1,6 @@
 """Modern WebView2 desktop shell backend, native dialog bridge, and libmpv IPC controller."""
 from contextlib import closing
+import ctypes
 from datetime import datetime
 import hashlib
 import hmac
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -150,6 +152,202 @@ class PlayerClient:
                 proc.terminate()
 
 
+def _coerce_recorded_at(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.replace(' ', 'T')
+    if len(s) == 16 and s[10] == 'T':
+        s += ':00'
+    return s
+
+
+def _record_recent_played(store, vid):
+    current = _load_prefs(store.path)
+    recent = [int(x) for x in current.get('recent_played', []) if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+    vid = int(vid)
+    recent = [vid] + [x for x in recent if x != vid][:99]
+    _save_prefs(store, {'recent_played': recent})
+
+
+def _apply_webview_titlebar(window, dark):
+    """Synchronize Windows 10/11 native titlebar color with WebView2 light/dark theme."""
+    if os.name != 'nt' or window is None:
+        return False
+    try:
+        hwnd = 0
+        native = getattr(window, 'native', None)
+        if native is not None:
+            handle = getattr(native, 'Handle', None)
+            if handle is not None:
+                hwnd = int(handle.ToInt64()) if hasattr(handle, 'ToInt64') else int(handle)
+        if not hwnd:
+            title = getattr(window, 'title', '') or ''
+            if title:
+                hwnd = int(ctypes.windll.user32.FindWindowW(None, title))
+        if not hwnd:
+            return False
+        val = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.windll.dwmapi
+        applied = False
+        for attr in (20, 19):
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                applied = True
+                break
+        if applied:
+            # Force Windows to repaint the non-client titlebar immediately without flashing.
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOZORDER = 0x0004
+            SWP_FRAMECHANGED = 0x0020
+            ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+        return applied
+    except Exception:
+        return False
+
+
+def _import_share_module():
+    root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1]))
+    mobile_dir = root / 'mobile'
+    if mobile_dir.is_dir() and str(mobile_dir) not in sys.path:
+        sys.path.insert(0, str(mobile_dir))
+    import share
+    return share
+
+
+class EmbeddedShareManager:
+    """Manages an embedded LAN companion HTTP server + UDP discovery beacon bound to the active catalog DB."""
+    def __init__(self, db_path):
+        self.db_path = Path(db_path)
+        self._lock = threading.Lock()
+        self._server = None
+        self._thread = None
+        self._qr_svg = ''
+
+    def _status_unlocked(self):
+        share_mod = _import_share_module()
+        ips = share_mod.discover_lan_ips()
+        prefs = _load_prefs(self.db_path)
+        pref_port = int(prefs.get('share_preferred_port', share_mod.DEFAULT_SHARE_PORT) or share_mod.DEFAULT_SHARE_PORT)
+        saved_host = prefs.get('share_host', '')
+        default_host = saved_host if saved_host in ips else (ips[0] if ips else '')
+        srv = self._server
+        if srv is None:
+            return {
+                'running': False,
+                'ips': ips,
+                'host': default_host,
+                'port': pref_port,
+                'preferred_port': pref_port,
+                'pin': '',
+                'allow_file_ops': bool(prefs.get('share_allow_file_ops', False)),
+                'url': '',
+                'connect_uri': '',
+                'qr_svg': '',
+                'db_path': str(self.db_path),
+                'discovery_port': share_mod.DISCOVERY_PORT,
+                'hostname': socket.gethostname() or '学迹电脑',
+            }
+        host, port = srv.server_address
+        address = f'{host}:{port}'
+        connect_uri = f'xueji://connect?addr={address}&pin={srv.pin}'
+        return {
+            'running': True,
+            'ips': ips,
+            'host': host,
+            'port': port,
+            'preferred_port': pref_port,
+            'pin': srv.pin,
+            'allow_file_ops': bool(srv.allow_file_ops),
+            'url': f'http://{address}/',
+            'address': address,
+            'connect_uri': connect_uri,
+            'qr_svg': self._qr_svg,
+            'db_path': str(self.db_path),
+            'discovery_port': share_mod.DISCOVERY_PORT,
+            'hostname': socket.gethostname() or '学迹电脑',
+        }
+
+    def status(self):
+        with self._lock:
+            return self._status_unlocked()
+
+    def start(self, *, host=None, preferred_port=None, allow_file_ops=None, enable_discovery=True):
+        with self._lock:
+            share_mod = _import_share_module()
+            if self._server is not None:
+                return self._status_unlocked()
+            ips = share_mod.discover_lan_ips()
+            prefs = _load_prefs(self.db_path)
+            chosen_host = (host or '').strip() or (prefs.get('share_host') if prefs.get('share_host') in ips else (ips[0] if ips else ''))
+            if not chosen_host:
+                raise ValueError('未检测到可用的局域网 IP 地址，请先将电脑连接到 Wi-Fi 或路由器。')
+            if preferred_port is None:
+                pref_port = int(prefs.get('share_preferred_port', share_mod.DEFAULT_SHARE_PORT) or share_mod.DEFAULT_SHARE_PORT)
+            else:
+                pref_port = int(preferred_port)
+                if not 0 <= pref_port <= 65535:
+                    raise ValueError('端口号必须在 0 到 65535 之间（0 表示自动随机端口）。')
+            allow = bool(prefs.get('share_allow_file_ops', False)) if allow_file_ops is None else bool(allow_file_ops)
+            srv = share_mod.create_server_preferred(
+                chosen_host, self.db_path,
+                preferred_port=pref_port,
+                allow_file_ops=allow,
+                enable_discovery=enable_discovery,
+            )
+            self._server = srv
+            actual_host, actual_port = srv.server_address
+            connect_uri = f'xueji://connect?addr={actual_host}:{actual_port}&pin={srv.pin}'
+            self._qr_svg = share_mod.make_qr_svg(connect_uri)
+            self._thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            self._thread.start()
+            store = Store(self.db_path, initialize_schema=False)
+            try:
+                _save_prefs(store, {
+                    'share_host': chosen_host,
+                    'share_preferred_port': pref_port,
+                    'share_allow_file_ops': allow,
+                })
+            finally:
+                store.close(checkpoint=False)
+            return self._status_unlocked()
+
+    def stop(self):
+        with self._lock:
+            srv, self._server = self._server, None
+            self._thread = None
+            self._qr_svg = ''
+            if srv is not None:
+                share_mod = _import_share_module()
+                share_mod.stop_server_instance(srv)
+            return self._status_unlocked()
+
+    def set_file_ops(self, allow):
+        with self._lock:
+            allow = bool(allow)
+            if self._server is not None:
+                self._server.allow_file_ops = allow
+            store = Store(self.db_path, initialize_schema=False)
+            try:
+                _save_prefs(store, {'share_allow_file_ops': allow})
+            finally:
+                store.close(checkpoint=False)
+            return self._status_unlocked()
+
+    def regenerate_pin(self):
+        with self._lock:
+            if self._server is None:
+                raise ValueError('局域网共享尚未开启。')
+            share_mod = _import_share_module()
+            self._server.pin = f'{secrets.randbelow(10**8):08}'
+            self._server.token = secrets.token_hex(32)
+            host, port = self._server.server_address
+            self._qr_svg = share_mod.make_qr_svg(f'xueji://connect?addr={host}:{port}&pin={self._server.pin}')
+            return self._status_unlocked()
+
+
 class DesktopController:
     """Stateless-per-request catalog API + background scan/thumbnail tasks for the desktop WebView2 UI."""
     def __init__(self, db_path, *, on_push=None):
@@ -157,6 +355,7 @@ class DesktopController:
         self.on_push = on_push
         self.lock = threading.Lock()
         self.player = PlayerClient(self.db_path, on_event=self._on_player_event)
+        self.share_manager = EmbeddedShareManager(self.db_path)
         self._scan_lock = threading.Lock()
         self._scan_state = {'running': False}
         self._scan_cancel = threading.Event()
@@ -213,6 +412,20 @@ class DesktopController:
             return {'ok': True}
         if op == 'open_mobile_link':
             return self._open_mobile_link()
+        if op == 'share_status':
+            return self.share_manager.status()
+        if op == 'share_start':
+            return self.share_manager.start(
+                host=p.get('host'),
+                preferred_port=p.get('preferred_port'),
+                allow_file_ops=p.get('allow_file_ops'),
+            )
+        if op == 'share_stop':
+            return self.share_manager.stop()
+        if op == 'share_set_file_ops':
+            return self.share_manager.set_file_ops(bool(p.get('allow_file_ops')))
+        if op == 'share_regenerate_pin':
+            return self.share_manager.regenerate_pin()
 
         store = self._open_store()
         try:
@@ -323,12 +536,15 @@ class DesktopController:
             if op == 'collection_move':
                 store.move_in_collection(int(p['collection_id']), int(p['video_id']), int(p['direction']))
                 return {'ok': True}
+            if op == 'collection_reorder':
+                store.reorder_collection(int(p['collection_id']), [int(x) for x in p.get('ids', [])])
+                return {'ok': True}
             if op == 'milk_add':
                 entry = store.add_milk_log(
                     int(p['video_id']),
                     position=float(p.get('position') or 0.0),
                     note=str(p.get('note') or ''),
-                    recorded_at=p.get('recorded_at'),
+                    recorded_at=_coerce_recorded_at(p.get('recorded_at')),
                 )
                 return {
                     'entry': entry,
@@ -336,7 +552,9 @@ class DesktopController:
                     'counts': store.counts(),
                 }
             if op == 'milk_update':
-                store.update_milk_log(int(p['log_id']), note=str(p.get('note') or ''))
+                rec = _coerce_recorded_at(p.get('recorded_at')) if 'recorded_at' in p else None
+                note_val = str(p.get('note') or '') if 'note' in p else None
+                store.update_milk_log(int(p['log_id']), note=note_val, recorded_at=rec)
                 return {'ok': True}
             if op == 'milk_delete':
                 if not store.delete_milk_log(int(p['log_id'])):
@@ -447,6 +665,7 @@ class DesktopController:
         tag = p.get('tag') or None
         state = p.get('state') or None
         favorite = bool(p.get('favorite'))
+        continue_only = bool(p.get('continue_watching'))
         q = str(p.get('q') or '')
         sort = str(p.get('sort') or 'name')
         sort_desc = bool(p.get('sort_desc'))
@@ -454,7 +673,8 @@ class DesktopController:
         folder_meta = store.folder_metadata()
         source_names = store.source_names()
         hierarchical = (
-            sid is not None and not tag and not q.strip() and state not in STATES and collection_id is None and not favorite
+            sid is not None and not tag and not q.strip() and state not in STATES
+            and collection_id is None and not favorite and not continue_only
         )
         rows = store.videos(
             query=q, source_id=sid, folder=folder or None, collection_id=collection_id,
@@ -506,16 +726,31 @@ class DesktopController:
 
         folders.sort(key=lambda f: (not f['pinned'], -f['favorite'], f['name'].casefold()))
 
-        thumb_ids = store.thumbnailed_video_ids([r['id'] for r in rows])
+        if continue_only:
+            c_ids = store.continue_watching_ids()
+            c_rank = {vid: i for i, vid in enumerate(c_ids)}
+            recent = [int(x) for x in _load_prefs(store.path).get('recent_played', [])
+                      if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+            r_rank = {vid: i for i, vid in enumerate(recent)}
+            rows = [r for r in rows if r['id'] in c_rank]
+            rows.sort(key=lambda r: (0, r_rank[r['id']]) if r['id'] in r_rank else (1, c_rank[r['id']]))
+
+        vid_ids = [r['id'] for r in rows]
+        thumb_ids = store.thumbnailed_video_ids(vid_ids)
+        pb_map = store.playback_map(vid_ids)
         milk_map = self._milk_counts_map(store)
         for r in rows:
             r['has_thumb'] = r['id'] in thumb_ids
             yc, tc = milk_map.get(r['id'], (0, 0))
             r['milk_year'] = yc
             r['milk_total'] = tc
+            pb = pb_map.get(r['id']) or {}
+            r['play_position'] = pb.get('position', 0.0)
+            r['play_duration'] = pb.get('duration', 0.0)
+            r['play_ratio'] = pb.get('ratio', 0.0)
             r.pop('root', None)
 
-        if collection_id is None:
+        if collection_id is None and not continue_only:
             if sort == 'opens':
                 rows.sort(key=lambda r: r.get('opens', 0), reverse=not sort_desc)
             elif sort == 'size':
@@ -623,7 +858,9 @@ class DesktopController:
         if external:
             os.startfile(str(target))
             store.record_video_open(vid)
+            _record_recent_played(store, vid)
             return {'ok': True, 'external': True}
+        _record_recent_played(store, vid)
         self.player.play(vid, start_at=None if start_at is None else float(start_at))
         return {'ok': True}
 
@@ -751,6 +988,10 @@ class DesktopController:
     def shutdown(self):
         self._scan_cancel.set()
         self._thumb_cancel.set()
+        try:
+            self.share_manager.stop()
+        except Exception:
+            pass
         self.player.shutdown()
 
 
@@ -841,10 +1082,14 @@ class DesktopServer(ThreadingHTTPServer):
 
 
 class DesktopBridge:
-    """JS-callable native Windows file/folder picker bridge via pywebview."""
+    """JS-callable native Windows file/folder picker & titlebar theme bridge via pywebview."""
     def __init__(self, controller):
         self.controller = controller
         self.window = None
+
+    def set_theme(self, theme):
+        dark = str(theme).lower() == 'dark'
+        return {'ok': _apply_webview_titlebar(self.window, dark)}
 
     def pick_folder(self, title='选择资料源根目录'):
         import webview
@@ -963,6 +1208,7 @@ def run_desktop(data_dir):
     prefs = _load_prefs(db_path)
     width = int(prefs.get('web_width', 1360))
     height = int(prefs.get('web_height', 860))
+    initial_dark = prefs.get('theme') == 'dark'
     icon_path = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1])) / 'assets' / 'app.ico'
 
     window = webview.create_window(
@@ -972,11 +1218,16 @@ def run_desktop(data_dir):
         width=max(1040, min(1920, width)),
         height=max(680, min(1200, height)),
         min_size=(980, 640),
-        background_color='#F6F7FB',
+        background_color='#0B0F17' if initial_dark else '#F6F7FB',
         text_select=False,
     )
     bridge.window = window
     window_holder['window'] = window
+
+    def on_shown():
+        _apply_webview_titlebar(window, initial_dark)
+
+    window.events.shown += on_shown
 
     def on_closing():
         try:

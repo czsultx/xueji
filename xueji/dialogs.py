@@ -1,31 +1,70 @@
+import ctypes
+from datetime import datetime, timedelta
+import os
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+_DARK_BG = '#0D1117'
+_DARK_PANEL = '#141A24'
+_DARK_SURFACE = '#1D2534'
+_DARK_BORDER = '#2B364B'
+_DARK_TEXT = '#ECF1F9'
+_DARK_MUTED = '#8A97AC'
+_DARK_SELECT_BG = '#263459'
+
+
+def _set_tk_dark_titlebar(window):
+    if os.name != 'nt':
+        return
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
+        val = ctypes.c_int(1)
+        dwm = ctypes.windll.dwmapi
+        for attr in (20, 19):
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except (OSError, AttributeError, tk.TclError):
+        pass
+
 
 class Form(tk.Toplevel):
-    """Small keyboard-accessible modal form, built before grabbing focus."""
-    def __init__(self, parent, title):
+    """Small keyboard-accessible modal form, built before grabbing focus (auto-inherits dark cinema theme)."""
+    def __init__(self, parent, title, *, dark=None):
         super().__init__(parent)
         self.withdraw()
+        self.dark = bool(getattr(parent, 'is_dark_theme', False)) if dark is None else bool(dark)
         self.title(title)
         self.transient(parent)
         self.resizable(False, False)
         self.result = None
-        self.body = ttk.Frame(self, padding=24)
+        if self.dark:
+            self.configure(bg=_DARK_BG)
+        self._s_frame = 'Player.TFrame' if self.dark else 'TFrame'
+        self._s_label = 'Player.TLabel' if self.dark else 'TLabel'
+        self._s_heading = 'Player.Heading.TLabel' if self.dark else 'Heading.TLabel'
+        self._s_muted = 'Player.DockMuted.TLabel' if self.dark else 'Muted.TLabel'
+        self._s_entry = 'Player.TEntry' if self.dark else 'TEntry'
+        self._s_btn = 'Player.TButton' if self.dark else 'TButton'
+        self._s_primary = 'Player.Primary.TButton' if self.dark else 'Primary.TButton'
+        self._s_scroll = 'Player.Vertical.TScrollbar' if self.dark else 'Vertical.TScrollbar'
+        self.body = ttk.Frame(self, padding=24, style=self._s_frame)
         self.body.pack(fill='both', expand=True)
         self.bind('<Escape>', lambda _: self.destroy())
         self.protocol('WM_DELETE_WINDOW', self.destroy)
 
     def finish(self, first=None, submit_on_return=True, confirm_text='确定'):
-        buttons = ttk.Frame(self.body)
+        buttons = ttk.Frame(self.body, style=self._s_frame)
         buttons.pack(fill='x', pady=(22, 0))
-        ttk.Button(buttons, text=confirm_text, style='Primary.TButton', command=self.submit).pack(side='right')
-        ttk.Button(buttons, text='取消', command=self.destroy).pack(side='right', padx=(0, 10))
+        ttk.Button(buttons, text=confirm_text, style=self._s_primary, command=self.submit).pack(side='right')
+        ttk.Button(buttons, text='取消', style=self._s_btn, command=self.destroy).pack(side='right', padx=(0, 10))
         if submit_on_return:
             self.bind('<Return>', lambda _: self.submit())
         self.update_idletasks()
-        x = self.master.winfo_rootx() + max(0, (self.master.winfo_width()-self.winfo_reqwidth())//2)
-        y = self.master.winfo_rooty() + max(0, (self.master.winfo_height()-self.winfo_reqheight())//2)
+        if self.dark:
+            _set_tk_dark_titlebar(self)
+        x = self.master.winfo_rootx() + max(0, (self.master.winfo_width() - self.winfo_reqwidth()) // 2)
+        y = self.master.winfo_rooty() + max(0, (self.master.winfo_height() - self.winfo_reqheight()) // 2)
         self.geometry(f'+{x}+{y}')
         self.deiconify()
         self.grab_set()
@@ -80,11 +119,11 @@ class SourceDialog(Form):
 
 
 class TextDialog(Form):
-    def __init__(self, parent, title, prompt, initial=''):
-        super().__init__(parent, title)
-        ttk.Label(self.body, text=prompt, wraplength=460).pack(anchor='w', pady=(0, 12))
+    def __init__(self, parent, title, prompt, initial='', *, dark=None):
+        super().__init__(parent, title, dark=dark)
+        ttk.Label(self.body, text=prompt, wraplength=460, style=self._s_label).pack(anchor='w', pady=(0, 12))
         self.value = tk.StringVar(value=initial)
-        entry = ttk.Entry(self.body, textvariable=self.value, width=52)
+        entry = ttk.Entry(self.body, textvariable=self.value, width=52, style=self._s_entry)
         entry.pack(fill='x')
         entry.selection_range(0, 'end')
         self.finish(entry)
@@ -97,23 +136,57 @@ class TextDialog(Form):
         self.destroy()
 
 
+class IntegerDialog(Form):
+    def __init__(self, parent, title, prompt, initial=0, *, minvalue=0, maxvalue=2**63 - 1, dark=None):
+        super().__init__(parent, title, dark=dark)
+        self.minvalue = minvalue
+        self.maxvalue = maxvalue
+        ttk.Label(self.body, text=prompt, wraplength=440, style=self._s_label).pack(anchor='w', pady=(0, 12))
+        self.value = tk.StringVar(value=str(initial))
+        entry = ttk.Entry(self.body, textvariable=self.value, width=34, style=self._s_entry)
+        entry.pack(fill='x')
+        entry.selection_range(0, 'end')
+        self.finish(entry)
+
+    def submit(self):
+        raw = self.value.get().strip()
+        try:
+            num = int(raw)
+        except ValueError:
+            messagebox.showwarning('检查输入', '请输入有效的整数。', parent=self)
+            return
+        if not self.minvalue <= num <= self.maxvalue:
+            messagebox.showwarning('检查输入', f'数值必须在 {self.minvalue} 到 {self.maxvalue} 之间。', parent=self)
+            return
+        self.result = num
+        self.destroy()
+
+
 class NotesDialog(Form):
-    def __init__(self, parent, video_name, initial=''):
-        super().__init__(parent, '视频备注')
-        ttk.Label(self.body, text=video_name, style='Heading.TLabel', wraplength=520).pack(anchor='w')
+    def __init__(self, parent, video_name, initial='', *, dark=None):
+        super().__init__(parent, '视频备注', dark=dark)
+        ttk.Label(self.body, text=video_name, style=self._s_heading, wraplength=520).pack(anchor='w')
         ttk.Label(self.body, text='记录内容摘要、时间点或学习心得。备注独立保存，不会变成标签。',
-                  wraplength=520, style='Muted.TLabel').pack(anchor='w', pady=(8, 14))
-        frame = ttk.Frame(self.body)
+                  wraplength=520, style=self._s_muted).pack(anchor='w', pady=(8, 14))
+        frame = ttk.Frame(self.body, style=self._s_frame)
         frame.pack(fill='both', expand=True)
-        self.text = tk.Text(frame, width=60, height=13, wrap='word', undo=True, padx=12, pady=12)
-        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.text.yview)
+        text_opts = {'width': 60, 'height': 13, 'wrap': 'word', 'undo': True, 'padx': 12, 'pady': 12}
+        if self.dark:
+            text_opts.update(
+                bg=_DARK_SURFACE, fg=_DARK_TEXT, insertbackground=_DARK_TEXT,
+                selectbackground=_DARK_SELECT_BG, selectforeground='#FFFFFF',
+                relief='flat', highlightthickness=1, highlightbackground=_DARK_BORDER,
+                font=('Microsoft YaHei UI', 10),
+            )
+        self.text = tk.Text(frame, **text_opts)
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.text.yview, style=self._s_scroll)
         self.text.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right', fill='y')
         self.text.pack(fill='both', expand=True)
         self.text.insert('1.0', initial)
         self.text.edit_reset()
         ttk.Label(self.body, text='回车换行 · Ctrl + S 保存 · 清空后确定可删除备注',
-                  style='Muted.TLabel').pack(anchor='w', pady=(8, 0))
+                  style=self._s_muted).pack(anchor='w', pady=(8, 0))
         self.bind('<Control-s>', self.save_shortcut)
         self.finish(self.text, submit_on_return=False)
 
@@ -145,37 +218,45 @@ class ChoiceDialog(Form):
 
 
 class TagDialog(Form):
-    def __init__(self, parent, available, initial=(), batch=False):
-        super().__init__(parent, '追加标签' if batch else '选择标签')
+    def __init__(self, parent, available, initial=(), batch=False, *, dark=None):
+        super().__init__(parent, '追加标签' if batch else '选择标签', dark=dark)
         self.options = {}
         for tag in [*available, *initial]:
             self.options.setdefault(tag.casefold(), tag)
         self.selected = {tag.casefold() for tag in initial}
         self.visible = []
-        ttk.Label(self.body, text='选择已有标签，也可以手动添加', style='Heading.TLabel').pack(anchor='w')
-        ttk.Label(self.body, text='可多选；批量操作会保留原有标签。' if batch else '点击标签选中或取消；取消全部勾选可清空标签。', style='Muted.TLabel').pack(anchor='w', pady=(6, 14))
+        ttk.Label(self.body, text='选择已有标签，也可以手动添加', style=self._s_heading).pack(anchor='w')
+        ttk.Label(self.body, text='可多选；批量操作会保留原有标签。' if batch else '点击标签选中或取消；取消全部勾选可清空标签。', style=self._s_muted).pack(anchor='w', pady=(6, 14))
         self.filter_var = tk.StringVar()
-        search = ttk.Entry(self.body, textvariable=self.filter_var, width=52)
+        search = ttk.Entry(self.body, textvariable=self.filter_var, width=52, style=self._s_entry)
         search.pack(fill='x')
-        ttk.Label(self.body, text='输入关键词筛选已有标签', style='Muted.TLabel').pack(anchor='w', pady=(3, 8))
-        frame = ttk.Frame(self.body)
+        ttk.Label(self.body, text='输入关键词筛选已有标签', style=self._s_muted).pack(anchor='w', pady=(3, 8))
+        frame = ttk.Frame(self.body, style=self._s_frame)
         frame.pack(fill='both', expand=True)
-        self.listbox = tk.Listbox(frame, selectmode='multiple', exportselection=False, height=10,
-                                  background='white', foreground='#20343E', selectbackground='#DCEFE9',
-                                  selectforeground='#125D53', relief='flat', activestyle='none')
-        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.listbox.yview)
+        lb_bg = _DARK_SURFACE if self.dark else 'white'
+        lb_fg = _DARK_TEXT if self.dark else '#20343E'
+        lb_sel_bg = _DARK_SELECT_BG if self.dark else '#DCEFE9'
+        lb_sel_fg = '#FFFFFF' if self.dark else '#125D53'
+        self.listbox = tk.Listbox(
+            frame, selectmode='multiple', exportselection=False, height=10,
+            background=lb_bg, foreground=lb_fg, selectbackground=lb_sel_bg,
+            selectforeground=lb_sel_fg, relief='flat', activestyle='none',
+            highlightthickness=1 if self.dark else 0,
+            highlightbackground=_DARK_BORDER if self.dark else lb_bg,
+        )
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.listbox.yview, style=self._s_scroll)
         scroll.pack(side='right', fill='y')
         self.listbox.pack(side='left', fill='both', expand=True)
         self.listbox.configure(yscrollcommand=scroll.set)
         self.listbox.bind('<<ListboxSelect>>', lambda _: self.remember_selection())
         self.summary_var = tk.StringVar()
-        ttk.Label(self.body, textvariable=self.summary_var, style='Muted.TLabel').pack(anchor='w', pady=(8, 14))
-        ttk.Label(self.body, text='手动添加新标签（逗号分隔）').pack(anchor='w')
-        manual = ttk.Frame(self.body)
+        ttk.Label(self.body, textvariable=self.summary_var, style=self._s_muted).pack(anchor='w', pady=(8, 14))
+        ttk.Label(self.body, text='手动添加新标签（逗号分隔）', style=self._s_label).pack(anchor='w')
+        manual = ttk.Frame(self.body, style=self._s_frame)
         manual.pack(fill='x', pady=(6, 0))
         self.new_var = tk.StringVar()
-        ttk.Entry(manual, textvariable=self.new_var, width=38).pack(side='left', fill='x', expand=True)
-        ttk.Button(manual, text='＋ 加入', command=self.add_new).pack(side='right', padx=(8, 0))
+        ttk.Entry(manual, textvariable=self.new_var, width=38, style=self._s_entry).pack(side='left', fill='x', expand=True)
+        ttk.Button(manual, text='＋ 加入', style=self._s_btn, command=self.add_new).pack(side='right', padx=(8, 0))
         self.filter_var.trace_add('write', self.filter_choices)
         self.filter_choices()
         self.finish(search)
@@ -223,30 +304,42 @@ class TagDialog(Form):
 
 class MilkDialog(Form):
     def __init__(self, parent, video_name, *, position=0.0, counts=None, initial_note='',
-                 title='🥛 记录一杯牛奶', confirm_text='确认记录 🥛', time_label=None):
-        from datetime import datetime
+                 title='🥛 记录一杯牛奶', confirm_text='确认记录 🥛', time_label=None,
+                 allow_backfill=True, dark=None):
         from .formatting import clock_text
         from .store import MAX_MILK_NOTE_LEN
         self.max_len = MAX_MILK_NOTE_LEN
-        super().__init__(parent, title)
-        ttk.Label(self.body, text=video_name, style='Heading.TLabel', wraplength=480).pack(anchor='w')
-        when = time_label or datetime.now().strftime('%Y-%m-%d %H:%M')
+        self.recorded_at = None
+        super().__init__(parent, title, dark=dark)
+        ttk.Label(self.body, text=video_name, style=self._s_heading, wraplength=480).pack(anchor='w')
+        self._initial_time = (time_label or datetime.now().strftime('%Y-%m-%d %H:%M')).replace('T', ' ')[:16]
         ttk.Label(
             self.body,
-            text=f'记录时间：{when}  ·  视频位置：{clock_text(position)}',
-            style='Muted.TLabel',
-        ).pack(anchor='w', pady=(8, 2))
-        if counts is not None:
-            ttk.Label(
-                self.body,
-                text=f'本视频统计：本年 {counts["year"]} 杯  ·  累计 {counts["total"]} 杯',
-                style='Muted.TLabel',
-            ).pack(anchor='w', pady=(0, 14))
-        else:
-            ttk.Frame(self.body, height=12).pack()
-        ttk.Label(self.body, text='备注（可选，直接回车即可确认）').pack(anchor='w')
+            text=f'视频位置：{clock_text(position)}' + (
+                f'  ·  本视频本年 {counts["year"]} 杯 / 累计 {counts["total"]} 杯' if counts is not None else ''
+            ),
+            style=self._s_muted,
+        ).pack(anchor='w', pady=(8, 12))
+
+        self.allow_backfill = bool(allow_backfill)
+        self.time_var = tk.StringVar(value=self._initial_time)
+        if self.allow_backfill:
+            ttk.Label(self.body, text='记录时间（可修改补记历史日期，格式 YYYY-MM-DD HH:MM）', style=self._s_label).pack(anchor='w')
+            trow = ttk.Frame(self.body, style=self._s_frame)
+            trow.pack(fill='x', pady=(6, 12))
+            ttk.Entry(trow, textvariable=self.time_var, width=26, style=self._s_entry).pack(side='left', fill='x', expand=True)
+            ttk.Button(
+                trow, text='昨天', width=5, style=self._s_btn,
+                command=lambda: self.time_var.set((datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d %H:%M')),
+            ).pack(side='right', padx=(6, 0))
+            ttk.Button(
+                trow, text='现在', width=5, style=self._s_btn,
+                command=lambda: self.time_var.set(datetime.now().strftime('%Y-%m-%d %H:%M')),
+            ).pack(side='right', padx=(6, 0))
+
+        ttk.Label(self.body, text='备注（可选，直接回车即可确认）', style=self._s_label).pack(anchor='w')
         self.note_var = tk.StringVar(value=initial_note)
-        entry = ttk.Entry(self.body, textvariable=self.note_var, width=52)
+        entry = ttk.Entry(self.body, textvariable=self.note_var, width=52, style=self._s_entry)
         entry.pack(fill='x', pady=(6, 0))
         entry.selection_range(0, 'end')
         self.finish(entry, confirm_text=confirm_text)
@@ -256,5 +349,19 @@ class MilkDialog(Form):
         if len(note) > self.max_len:
             messagebox.showwarning('检查输入', f'备注最多 {self.max_len} 个字符。', parent=self)
             return
+        if self.allow_backfill:
+            raw_t = self.time_var.get().strip().replace('T', ' ')
+            if raw_t and raw_t != self._initial_time:
+                parsed = None
+                for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M'):
+                    try:
+                        parsed = datetime.strptime(raw_t, fmt)
+                        break
+                    except ValueError:
+                        continue
+                if parsed is None:
+                    messagebox.showwarning('检查时间格式', '时间格式应为 YYYY-MM-DD HH:MM（例如 2026-12-07 22:30）。', parent=self)
+                    return
+                self.recorded_at = parsed.strftime('%Y-%m-%dT%H:%M:%S')
         self.result = note
         self.destroy()
