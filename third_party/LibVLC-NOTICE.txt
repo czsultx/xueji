@@ -1,0 +1,10 @@
+LibVLC Android (org.videolan.android:libvlc-all)
+Version: 3.7.8
+License: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
+Source: https://code.videolan.org/videolan/vlc-android
+Maven artifact: https://repo1.maven.org/maven2/org/videolan/android/libvlc-all/3.7.8/
+
+XueJi Android links against unmodified LibVLC Android binaries (classes.jar and
+native libvlc/libc++_shared libraries) for local LAN video decoding and playback.
+You may replace the LibVLC libraries under .build/android/libvlc/ and rebuild
+the APK using mobile/build-apk.ps1.

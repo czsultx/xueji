@@ -1,16 +1,219 @@
 """Isolated smoke workflow, also runnable from the packaged executable."""
+from http.client import HTTPConnection, HTTPResponse
+import io
+import json
 from pathlib import Path
+import secrets
 import tempfile
+import threading
 import tkinter as tk
 import time
 import subprocess
 import hashlib
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from .app import Application
 from .scanner import scan
 from .store import Store
 from .thumbnails import find_ffmpeg
+from .web_desktop import DesktopController, DesktopHandler, DesktopServer, PlayerClient
+
+
+class _SmokeSocket:
+    def __init__(self, request_bytes):
+        self._rfile = io.BytesIO(request_bytes)
+        self._wfile = io.BytesIO()
+
+    def makefile(self, mode, *_args, **_kwargs):
+        return self._rfile if 'r' in mode else self._wfile
+
+    def sendall(self, data):
+        self._wfile.write(data)
+
+    def close(self):
+        pass
+
+
+class _SmokeRespSocket:
+    def __init__(self, raw):
+        self._buf = io.BytesIO(raw)
+
+    def makefile(self, *_args, **_kwargs):
+        return self._buf
+
+
+def _wire_request(handler_cls, server_obj, method, path, body=None, headers=None, host='127.0.0.1:12345'):
+    hdrs = {'Host': host, **(headers or {})}
+    payload = body if isinstance(body, (bytes, bytearray)) else (body.encode('utf-8') if body else b'')
+    if payload and 'Content-Length' not in hdrs:
+        hdrs['Content-Length'] = str(len(payload))
+    head = f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in hdrs.items()) + '\r\n'
+    sock = _SmokeSocket(head.encode('utf-8') + payload)
+    handler_cls(sock, ('127.0.0.1', 51000), server_obj)
+    resp = HTTPResponse(_SmokeRespSocket(sock._wfile.getvalue()), method=method)
+    resp.begin()
+    return resp.status, dict(resp.getheaders()), resp.read()
+
+
+def _run_desktop_v2_smoke(store, sid, first_vid):
+    """Exercise XueJi 2.0 WebView2 HTTP backend, security cookie boot, LAN share, MediaInfo, and player worker."""
+    checks = 0
+    # 1. Verify MediaInfo extracted real non-zero duration & resolution from the test clip.
+    media = store.media_cache(sid)
+    clip_meta = [v for v in media.values() if v[0] > 0 and v[1] == 320 and v[2] == 180]
+    assert clip_meta and clip_meta[0][0] >= 7.0, f'Unexpected MediaInfo cache: {media}'
+    checks += 1
+
+    # 2. Exercise DesktopServer + DesktopController (real loopback socket when allowed, else wire-level handler).
+    ctrl = DesktopController(store.path)
+    server = None
+    try:
+        try:
+            server = DesktopServer(store.path, ctrl)
+            host, port = server.server_address
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            # Probe whether loopback TCP connect is permitted in this environment.
+            probe = HTTPConnection(host, port, timeout=3)
+            try:
+                probe.request('GET', '/')
+                pr = probe.getresponse()
+                pr.read()
+                live_sockets = True
+                assert pr.status == 403, f'Expected 403 for unauthed GET /, got {pr.status}'
+            except PermissionError:
+                live_sockets = False
+                server.shutdown()
+                server.server_close()
+                server = None
+            finally:
+                probe.close()
+        except PermissionError:
+            live_sockets = False
+            server = None
+
+        if live_sockets:
+            host, port = server.server_address
+            origin_host = f'{host}:{port}'
+
+            def do_req(method, path, body=None, headers=None):
+                c = HTTPConnection(host, port, timeout=5)
+                try:
+                    c.request(method, path, body=body, headers=headers or {})
+                    r = c.getresponse()
+                    return r.status, dict(r.getheaders()), r.read()
+                finally:
+                    c.close()
+
+            srv_ref = server
+        else:
+            origin_host = '127.0.0.1:12345'
+            srv_ref = SimpleNamespace(
+                db_path=store.path,
+                controller=ctrl,
+                token=secrets.token_hex(32),
+                boot_nonce=secrets.token_hex(24),
+                session_cookie=secrets.token_hex(24),
+                auth_lock=threading.Lock(),
+                server_address=('127.0.0.1', 12345),
+            )
+
+            def do_req(method, path, body=None, headers=None):
+                return _wire_request(DesktopHandler, srv_ref, method, path, body=body, headers=headers, host=origin_host)
+
+            st0, _, _ = do_req('GET', '/')
+            assert st0 == 403, f'Expected 403 for unauthed GET /, got {st0}'
+
+        # One-time boot nonce exchanges for HttpOnly session cookie; replay rejected with 403.
+        nonce = srv_ref.boot_nonce
+        st_boot, hdrs_boot, _ = do_req('GET', f'/?boot={nonce}')
+        assert st_boot == 302, f'Expected 302 on boot exchange, got {st_boot}'
+        cookie_hdr = hdrs_boot.get('Set-Cookie') or hdrs_boot.get('set-cookie') or ''
+        assert 'xueji_sid=' in cookie_hdr and 'HttpOnly' in cookie_hdr
+        cookie_pair = cookie_hdr.split(';', 1)[0]
+
+        st_replay, _, _ = do_req('GET', f'/?boot={nonce}')
+        assert st_replay == 403, f'Expected 403 on boot nonce replay, got {st_replay}'
+        checks += 1
+
+        # Authenticated UI assets & cover endpoint.
+        for path in ('/', '/app.css', '/app.js', f'/cover/{first_vid}'):
+            st_a, _, body_a = do_req('GET', path, headers={'Cookie': cookie_pair})
+            assert st_a == 200, f'Expected 200 for {path}, got {st_a}'
+            if path.startswith('/cover/'):
+                assert body_a.startswith(b'\x89PNG\r\n\x1a\n')
+        checks += 1
+
+        # Authenticated JSON API ops: bootstrap, list, milk_add, milk_stats, video_picker.
+        def post_api(payload):
+            raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            st_p, _, raw_resp = do_req(
+                'POST',
+                '/api',
+                body=raw,
+                headers={
+                    'Cookie': cookie_pair,
+                    'X-XueJi-Token': srv_ref.token,
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Origin': f'http://{origin_host}',
+                },
+            )
+            data = json.loads(raw_resp.decode('utf-8'))
+            assert st_p == 200, f'API {payload.get("op")} failed ({st_p}): {data}'
+            return data
+
+        boot = post_api({'op': 'bootstrap'})
+        assert boot['counts']['total'] == 2
+        listing = post_api({'op': 'list', 'view': 'all'})
+        assert len(listing['videos']) == 2
+        post_api({'op': 'milk_add', 'video_id': first_vid, 'position': 2.0, 'note': 'smoke'})
+        mstats = post_api({'op': 'milk_stats'})
+        assert mstats['summary']['total'] >= 1
+        picker = post_api({'op': 'video_picker', 'q': '入门'})
+        assert len(picker['videos']) == 1
+        checks += 1
+
+        # Embedded LAN share lifecycle check (live socket if permitted, else status + QR verification).
+        if live_sockets:
+            share_st = ctrl.share_manager.start(host='127.0.0.1', preferred_port=0, allow_file_ops=False, enable_discovery=False)
+            assert share_st['running'] is True and share_st['port'] > 0
+            sconn = HTTPConnection('127.0.0.1', share_st['port'], timeout=5)
+            try:
+                sconn.request('GET', '/')
+                sresp = sconn.getresponse()
+                sbody = sresp.read()
+                assert sresp.status == 401 and ('学迹'.encode('utf-8') in sbody or b'XueJi' in sbody)
+            finally:
+                sconn.close()
+            stopped = ctrl.share_manager.stop()
+            assert stopped['running'] is False
+        else:
+            st_share = post_api({'op': 'share_status'})
+            assert st_share['running'] is False
+        checks += 1
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        ctrl.shutdown()
+
+    # 3. Verify --player-worker subprocess starts, reports ready, and shuts down cleanly.
+    ready_ev = threading.Event()
+
+    def _on_worker_event(ev):
+        if isinstance(ev, dict) and ev.get('event') == 'ready':
+            ready_ev.set()
+
+    worker = PlayerClient(store.path, on_event=_on_worker_event)
+    try:
+        worker._ensure_started()
+        assert ready_ev.wait(timeout=10.0), 'Player worker did not emit ready event'
+        worker.close_window(wait=True, timeout=3.0)
+    finally:
+        worker.shutdown()
+    checks += 1
+    return checks
 
 
 def run_smoke():
@@ -220,9 +423,10 @@ def run_smoke():
             root.update()
             assert not errors, errors
             checks += 1
+            checks += _run_desktop_v2_smoke(store, sid, int(first))
         finally:
             if 'app' in locals():
                 app.close_player()
             store.close()
             root.destroy()
-    return {'ok': True, 'checks': checks, 'message': 'Desktop workflow passed with isolated temporary data.'}
+    return {'ok': True, 'checks': checks, 'message': 'Desktop 2.0 + Classic workflow passed with isolated temporary data.'}

@@ -7,15 +7,21 @@
   const state = {
     boot: null,
     nav: { kind: 'all' }, // all | continue | favorites | milk | duplicates | mobile_share | source | collection | tag
-    history: [],
+    lastSourceNav: null, // remembers latest source/folder for duplicate-scope toggle
+    scrollMemory: new Map(),
     videos: [],
     folders: [],
+    scopedTags: null,
+    showAllTags: false,
+    favTreeMode: localStorage.getItem('xj_fav_tree') === '1',
     catalogItems: [],
+    nodeByKey: new Map(),
     renderedCount: 0,
     chunkObserver: null,
     dragVideoId: null,
     share: null,
     selected: new Set(), // 'v:<id>' or 'f:<sid>:<rel>'
+    prevSelected: new Set(),
     lastSelectedKey: null,
     viewMode: localStorage.getItem('xj_view') || 'grid',
     theme: localStorage.getItem('xj_theme') || 'light',
@@ -24,7 +30,10 @@
     sort: 'name',
     drawerOpen: false,
     detailVideoId: null,
+    drawerDirty: false,
+    drawerSaveFn: null,
     coverBust: 0,
+    coverVersions: new Map(),
     expandedSources: new Set(),
     expandedFolders: new Set(),
     milk: {
@@ -43,9 +52,14 @@
       same_resolution: true,
       all: true,
       groups: [],
+      missingMediaCount: 0,
       checked: new Set(),
+      sizeById: new Map(),
+      delBtn: null,
     },
-    activeTask: null,
+    tasks: { scan: false, thumbs: false },
+    reqSeq: { catalog: 0, detail: 0, milk: 0, dup: 0 },
+    aborts: { catalog: null, detail: null, milk: null, dup: null },
   };
 
   const $ = id => document.getElementById(id);
@@ -62,15 +76,41 @@
     setTimeout(() => t.remove(), err ? 4200 : 2800);
   }
 
-  async function api(op, params = {}) {
+  async function api(op, params = {}, { signal } = {}) {
     const res = await fetch('/api', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-XueJi-Token': TOKEN },
       body: JSON.stringify({ ...params, op }),
+      signal,
     });
     const data = await res.json().catch(() => ({ error: `请求失败 (${res.status})` }));
     if (!res.ok) throw new Error(data.error || '操作失败');
     return data;
+  }
+
+  function runAction(fn) {
+    Promise.resolve().then(fn).catch(err => {
+      if (err && err.name === 'AbortError') return;
+      toast(err?.message || '操作失败', true);
+    });
+  }
+
+  function nextAbortSignal(slot) {
+    if (state.aborts[slot]) {
+      try { state.aborts[slot].abort(); } catch (_) {}
+    }
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.aborts[slot] = ctrl;
+    state.reqSeq[slot] += 1;
+    return { seq: state.reqSeq[slot], signal: ctrl?.signal };
+  }
+
+  function navScrollKey(nav = state.nav) {
+    if (nav.kind === 'source') return `source:${nav.source_id}:${nav.folder || ''}`;
+    if (nav.kind === 'favorites') return `fav:${nav.source_id || ''}:${nav.folder || ''}`;
+    if (nav.kind === 'collection') return `col:${nav.collection_id}`;
+    if (nav.kind === 'tag') return `tag:${nav.tag}`;
+    return nav.kind;
   }
 
   function fmtDur(sec) {
@@ -100,7 +140,18 @@
   }
 
   function coverUrl(vid) {
-    return `/cover/${vid}` + (state.coverBust ? `?v=${state.coverBust}` : '');
+    const ver = state.coverVersions.get(vid) ?? state.coverBust;
+    return `/cover/${vid}` + (ver ? `?v=${ver}` : '');
+  }
+
+  function bumpCovers(videoIds = null) {
+    if (Array.isArray(videoIds) && videoIds.length > 0) {
+      const stamp = Date.now();
+      for (const vid of videoIds) state.coverVersions.set(Number(vid), stamp);
+    } else {
+      state.coverBust += 1;
+      state.coverVersions.clear();
+    }
   }
 
   function toLocalInputValue(d = new Date()) {
@@ -123,38 +174,92 @@
     localStorage.setItem('xj_view', state.viewMode);
   }
 
-  /* ---------- Modal System ---------- */
-  function openModal(buildFn) {
+  /* ---------- Modal System (Leak-Free Promises + Focus Trap) ---------- */
+  let modalCancelFn = null;
+  let modalPrevFocus = null;
+
+  function isModalOpen() {
+    return $('modalBackdrop').classList.contains('open');
+  }
+
+  function openModal(buildFn, { onCancel = null } = {}) {
+    if (isModalOpen() && modalCancelFn) {
+      const prevCancel = modalCancelFn;
+      modalCancelFn = null;
+      prevCancel();
+    }
+    modalPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    modalCancelFn = onCancel;
     const card = $('modalCard');
     card.replaceChildren();
-    buildFn(card, closeModal);
+    buildFn(card, () => closeModal(false));
     $('modalBackdrop').classList.add('open');
   }
-  function closeModal() {
+
+  function closeModal(cancelled = false) {
+    const cancel = modalCancelFn;
+    modalCancelFn = null;
     $('modalBackdrop').classList.remove('open');
+    if (cancelled && cancel) cancel();
+    if (modalPrevFocus && document.contains(modalPrevFocus)) {
+      try { modalPrevFocus.focus(); } catch (_) {}
+    }
+    modalPrevFocus = null;
   }
+
   $('modalBackdrop').addEventListener('click', e => {
-    if (e.target === $('modalBackdrop')) closeModal();
+    if (e.target === $('modalBackdrop')) closeModal(true);
+  });
+
+  $('modalBackdrop').addEventListener('keydown', e => {
+    if (e.key !== 'Tab' || !isModalOpen()) return;
+    const focusables = [...$('modalCard').querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )];
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   });
 
   function confirmModal(title, message, confirmText = '确定', danger = false) {
     return new Promise(resolve => {
+      let settled = false;
+      const done = val => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
       openModal((card, close) => {
         card.append(el('h3', '', title), el('p', 'modal-sub', message));
         const acts = el('div', 'modal-acts');
         const cBtn = el('button', 'btn', '取消');
-        cBtn.onclick = () => { close(); resolve(false); };
+        cBtn.type = 'button';
+        cBtn.onclick = () => { close(); done(false); };
         const okBtn = el('button', 'btn ' + (danger ? 'danger' : 'primary'), confirmText);
-        okBtn.onclick = () => { close(); resolve(true); };
+        okBtn.type = 'button';
+        okBtn.onclick = () => { close(); done(true); };
         acts.append(cBtn, okBtn);
         card.append(acts);
         setTimeout(() => okBtn.focus(), 30);
-      });
+      }, { onCancel: () => done(false) });
     });
   }
 
   function promptModal(title, subtitle, initial = '', placeholder = '', confirmText = '保存') {
     return new Promise(resolve => {
+      let settled = false;
+      const done = val => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
       openModal((card, close) => {
         card.append(el('h3', '', title));
         if (subtitle) card.append(el('p', 'modal-sub', subtitle));
@@ -164,15 +269,17 @@
         card.append(inp);
         const acts = el('div', 'modal-acts');
         const cBtn = el('button', 'btn', '取消');
-        cBtn.onclick = () => { close(); resolve(null); };
+        cBtn.type = 'button';
+        cBtn.onclick = () => { close(); done(null); };
         const okBtn = el('button', 'btn primary', confirmText);
-        const submit = () => { close(); resolve(inp.value); };
+        okBtn.type = 'button';
+        const submit = () => { close(); done(inp.value); };
         okBtn.onclick = submit;
         inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
         acts.append(cBtn, okBtn);
         card.append(acts);
         setTimeout(() => { inp.focus(); inp.select(); }, 30);
-      });
+      }, { onCancel: () => done(null) });
     });
   }
 
@@ -212,8 +319,10 @@
 
       const acts = el('div', 'modal-acts');
       const cBtn = el('button', 'btn', '取消');
+      cBtn.type = 'button';
       cBtn.onclick = close;
       const okBtn = el('button', 'btn amber', '确认记录 🥛');
+      okBtn.type = 'button';
       const submit = async () => {
         okBtn.disabled = true;
         try {
@@ -224,7 +333,7 @@
           const res = await api('milk_add', payload);
           close();
           toast(`🥛 已记录「${video.name}」· 本年共 ${res.video_milk.year} 杯`);
-          await refreshAll();
+          await refreshAll({ preserveScroll: true });
         } catch (err) {
           toast(err.message, true);
           okBtn.disabled = false;
@@ -259,8 +368,10 @@
 
       const acts = el('div', 'modal-acts');
       const cBtn = el('button', 'btn', '取消');
+      cBtn.type = 'button';
       cBtn.onclick = close;
       const okBtn = el('button', 'btn primary', '保存修改');
+      okBtn.type = 'button';
       const submit = async () => {
         okBtn.disabled = true;
         try {
@@ -284,15 +395,15 @@
   }
 
   async function openBackfillMilkModal() {
-    let allVideos = [];
+    let initialVideos = [];
     try {
-      const res = await api('list', { sort: 'milk' });
-      allVideos = res.videos || [];
+      const res = await api('video_picker', { limit: 150 });
+      initialVideos = res.videos || [];
     } catch (err) {
       toast(err.message, true);
       return;
     }
-    if (!allVideos.length) {
+    if (!initialVideos.length) {
       toast('资料库中还没有视频，请先添加并扫描资料源', true);
       return;
     }
@@ -306,19 +417,27 @@
       qInp.placeholder = '输入关键词筛选视频名…';
       const vSel = el('select', 'd-input');
       vSel.style.marginTop = '6px';
-      const fillOptions = (kw = '') => {
+      const fillOptions = rows => {
         vSel.replaceChildren();
-        const needle = kw.trim().toLowerCase();
-        const matched = (needle ? allVideos.filter(v => v.name.toLowerCase().includes(needle)) : allVideos).slice(0, 120);
-        for (const v of matched) {
+        for (const v of rows) {
           const o = document.createElement('option');
           o.value = String(v.id);
-          o.textContent = v.name + (v.milk_total ? ` (累计 ${v.milk_total} 杯)` : '');
+          const extra = [v.milk_total ? `累计 ${v.milk_total} 杯` : '', v.source_name || ''].filter(Boolean).join(' · ');
+          o.textContent = v.name + (extra ? ` (${extra})` : '');
           vSel.append(o);
         }
       };
-      fillOptions();
-      qInp.oninput = () => fillOptions(qInp.value);
+      fillOptions(initialVideos);
+      let pickTimer = null;
+      qInp.oninput = () => {
+        clearTimeout(pickTimer);
+        pickTimer = setTimeout(() => runAction(async () => {
+          const kw = qInp.value.trim();
+          if (!kw) { fillOptions(initialVideos); return; }
+          const res = await api('video_picker', { q: kw, limit: 150 });
+          fillOptions(res.videos || []);
+        }), 180);
+      };
       searchRow.append(qInp, vSel);
 
       const timeRow = el('div', 'modal-row');
@@ -346,8 +465,10 @@
 
       const acts = el('div', 'modal-acts');
       const cBtn = el('button', 'btn', '取消');
+      cBtn.type = 'button';
       cBtn.onclick = close;
       const okBtn = el('button', 'btn amber', '确认补记 🥛');
+      okBtn.type = 'button';
       okBtn.onclick = async () => {
         if (!vSel.value) { toast('请先选择一个视频', true); return; }
         okBtn.disabled = true;
@@ -356,7 +477,7 @@
           await api('milk_add', { video_id: Number(vSel.value), position: 0, note: noteInp.value.trim(), recorded_at: rec });
           close();
           toast('🥛 历史牛奶记录已补记');
-          await refreshAll();
+          await refreshAll({ preserveScroll: true });
         } catch (err) {
           toast(err.message, true);
           okBtn.disabled = false;
@@ -418,8 +539,10 @@
 
       const acts = el('div', 'modal-acts');
       const cBtn = el('button', 'btn', '取消');
+      cBtn.type = 'button';
       cBtn.onclick = close;
       const okBtn = el('button', 'btn primary', existing ? '保存修改' : '保存资料源');
+      okBtn.type = 'button';
       okBtn.onclick = async () => {
         okBtn.disabled = true;
         try {
@@ -427,7 +550,7 @@
             await api('source_edit', { source_id: existing.id, name: nameInp.value.trim(), root: rootInp.value.trim() });
             close();
             toast('资料源已更新');
-            await refreshAll();
+            await refreshAll({ preserveScroll: true });
           } else {
             const res = await api('source_add', {
               name: nameInp.value.trim(), root: rootInp.value.trim(), scan: Boolean(scanChk?.checked),
@@ -435,6 +558,7 @@
             close();
             toast('资料源已添加');
             if (scanChk?.checked) watchTask('scan');
+            await refreshBootstrap();
             await navigate({ kind: 'source', source_id: res.id, folder: '' });
           }
         } catch (err) {
@@ -454,26 +578,30 @@
       card.append(el('p', 'modal-sub', `当前存档位置：${state.boot?.db_path || ''}\n备份仅保存目录、标签、备注、专题与牛奶记录，不包含视频文件。`));
       const acts = el('div', 'd-btn-row');
       const expBtn = el('button', 'btn primary', '📤 导出备份 (.xueji)…');
-      expBtn.onclick = async () => {
+      expBtn.type = 'button';
+      expBtn.onclick = () => runAction(async () => {
         const res = await window.pywebview?.api?.export_backup?.();
         if (res?.error) toast(res.error, true);
         else if (res?.ok) { close(); toast('备份已导出：' + res.path); }
-      };
+      });
       const impBtn = el('button', 'btn', '📥 恢复已有备份…');
-      impBtn.onclick = async () => {
+      impBtn.type = 'button';
+      impBtn.onclick = () => runAction(async () => {
         const res = await window.pywebview?.api?.restore_backup?.();
         if (res?.error) toast(res.error, true);
         else if (res?.ok) {
           close();
           toast('资料库已恢复（旧库已自动另存备份）');
-          state.coverBust++;
+          bumpCovers();
+          await refreshBootstrap();
           await navigate({ kind: 'all' });
         }
-      };
+      });
       acts.append(expBtn, impBtn);
       card.append(acts);
       const foot = el('div', 'modal-acts');
       const closeBtn = el('button', 'btn', '关闭');
+      closeBtn.type = 'button';
       closeBtn.onclick = close;
       foot.append(closeBtn);
       card.append(foot);
@@ -504,8 +632,10 @@
       card.append(inp);
       const acts = el('div', 'modal-acts');
       const cBtn = el('button', 'btn', '取消');
+      cBtn.type = 'button';
       cBtn.onclick = close;
       const okBtn = el('button', 'btn primary', '保存标签');
+      okBtn.type = 'button';
       const submit = async () => {
         const extra = inp.value.split(/[,，;；\n]+/).map(x => x.trim()).filter(Boolean);
         for (const t of extra) selected.add(t);
@@ -513,7 +643,7 @@
           await api('batch_tags', { ids, folders, tags: [...selected], replace });
           close();
           toast('标签已保存');
-          await refreshAll();
+          await refreshAll({ preserveScroll: true });
         } catch (err) {
           toast(err.message, true);
         }
@@ -528,7 +658,12 @@
   /* ---------- Context Menu ---------- */
   function hideCtx() { $('ctxMenu').classList.remove('open'); }
   document.addEventListener('click', hideCtx);
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') { hideCtx(); closeModal(); } });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      hideCtx();
+      if (isModalOpen()) closeModal(true);
+    }
+  });
 
   function showCtx(x, y, items) {
     const m = $('ctxMenu');
@@ -538,13 +673,13 @@
       const b = el('button', 'ctx-item' + (it.danger ? ' danger' : ''));
       b.type = 'button';
       b.textContent = it.label;
-      b.onclick = () => { hideCtx(); it.fn(); };
+      b.onclick = () => { hideCtx(); runAction(it.fn); };
       m.append(b);
     }
     m.classList.add('open');
     const rect = m.getBoundingClientRect();
-    m.style.left = Math.min(window.innerWidth - rect.width - 8, x) + 'px';
-    m.style.top = Math.min(window.innerHeight - rect.height - 8, y) + 'px';
+    m.style.left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, x)) + 'px';
+    m.style.top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, y)) + 'px';
   }
 
   /* ---------- Sidebar Rendering ---------- */
@@ -552,6 +687,37 @@
     const running = Boolean(state.share?.running);
     $('shareDot')?.classList.toggle('on', running);
     $('mobileLinkBtn')?.classList.toggle('active', state.nav.kind === 'mobile_share');
+  }
+
+  function renderSidebarTags() {
+    const tagWrap = $('tagNav');
+    if (!tagWrap) return;
+    tagWrap.replaceChildren();
+    const isScoped = state.nav.kind === 'source' && Array.isArray(state.scopedTags);
+    const list = isScoped ? state.scopedTags : (state.boot?.tags || []);
+    const titleEl = $('tagSecTitle');
+    if (titleEl) {
+      if (isScoped) {
+        const src = state.boot?.sources.find(x => x.id === state.nav.source_id);
+        titleEl.textContent = src ? `标签 · ${src.name}` : '标签';
+      } else {
+        titleEl.textContent = `标签${list.length ? ` (${list.length})` : ''}`;
+      }
+    }
+    const visible = state.showAllTags ? list : list.slice(0, 36);
+    for (const t of visible) {
+      const active = state.nav.kind === 'tag' && state.nav.tag === t.tag;
+      const p = el('button', 'tag-pill' + (active ? ' active' : ''), `#${t.tag} · ${t.count}`);
+      p.type = 'button';
+      p.onclick = () => navigate({ kind: 'tag', tag: t.tag });
+      tagWrap.append(p);
+    }
+    if (list.length > 36) {
+      const toggle = el('button', 'tag-toggle-btn', state.showAllTags ? '收起标签' : `展开全部 (${list.length})`);
+      toggle.type = 'button';
+      toggle.onclick = () => { state.showAllTags = !state.showAllTags; renderSidebarTags(); };
+      tagWrap.append(toggle);
+    }
   }
 
   function renderSidebar() {
@@ -652,7 +818,7 @@
         showCtx(e.clientX, e.clientY, [
           { label: '✎ 重命名专题…', fn: async () => {
             const val = await promptModal('重命名专题', '', c.name, '输入专题名称');
-            if (val && val.trim()) { await api('collection_rename', { collection_id: c.id, name: val.trim() }); await refreshAll(); }
+            if (val && val.trim()) { await api('collection_rename', { collection_id: c.id, name: val.trim() }); await refreshAll({ preserveScroll: true }); }
           }},
           { label: '🗑 删除专题…', danger: true, fn: async () => {
             if (await confirmModal('删除专题', `删除「${c.name}」？视频原文件和存档都会保留。`, '删除', true)) {
@@ -666,26 +832,23 @@
       colWrap.append(btn);
     }
 
-    // Tags
-    const tagWrap = $('tagNav');
-    tagWrap.replaceChildren();
-    for (const t of b.tags.slice(0, 36)) {
-      const active = state.nav.kind === 'tag' && state.nav.tag === t.tag;
-      const p = el('button', 'tag-pill' + (active ? ' active' : ''), `#${t.tag} · ${t.count}`);
-      p.type = 'button';
-      p.onclick = () => navigate({ kind: 'tag', tag: t.tag });
-      tagWrap.append(p);
-    }
+    renderSidebarTags();
   }
 
   /* ---------- Topbar Breadcrumbs ---------- */
+  function canNavigateUp() {
+    if (state.nav.kind === 'source' && state.nav.folder) return true;
+    if (state.nav.kind === 'favorites' && state.favTreeMode && state.nav.source_id != null) return true;
+    return false;
+  }
+
   function renderTopbar() {
     const crumbs = $('crumbs');
     crumbs.replaceChildren();
     const isCatalog = !['milk', 'duplicates', 'mobile_share'].includes(state.nav.kind);
     $('catalogControls').style.display = isCatalog ? 'flex' : 'none';
     $('sortSelect').style.display = (state.nav.kind === 'collection' || state.nav.kind === 'continue') ? 'none' : '';
-    $('upBtn').disabled = !(state.nav.kind === 'source' && state.nav.folder);
+    $('upBtn').disabled = !canNavigateUp();
 
     const pushCrumb = (label, fn, isCur = false) => {
       if (crumbs.childElementCount) crumbs.append(el('span', 'crumb-sep', '/'));
@@ -697,7 +860,21 @@
 
     if (state.nav.kind === 'all') pushCrumb('全部视频', null, true);
     else if (state.nav.kind === 'continue') pushCrumb('⏱ 继续观看', null, true);
-    else if (state.nav.kind === 'favorites') pushCrumb('♥ 我喜欢的', null, true);
+    else if (state.nav.kind === 'favorites') {
+      if (state.favTreeMode && state.nav.source_id != null) {
+        const src = state.boot?.sources.find(x => x.id === state.nav.source_id);
+        const parts = state.nav.folder ? state.nav.folder.split('/') : [];
+        pushCrumb('♥ 我喜欢的', () => navigate({ kind: 'favorites' }), false);
+        pushCrumb(src?.name || '资料源', parts.length ? () => navigate({ kind: 'favorites', source_id: state.nav.source_id, folder: '' }) : null, parts.length === 0);
+        parts.forEach((seg, idx) => {
+          const sub = parts.slice(0, idx + 1).join('/');
+          const isLast = idx === parts.length - 1;
+          pushCrumb(seg, isLast ? null : () => navigate({ kind: 'favorites', source_id: state.nav.source_id, folder: sub }), isLast);
+        });
+      } else {
+        pushCrumb('♥ 我喜欢的', null, true);
+      }
+    }
     else if (state.nav.kind === 'milk') pushCrumb('🥛 牛奶记录与统计', null, true);
     else if (state.nav.kind === 'duplicates') pushCrumb('✨ 视频查重', null, true);
     else if (state.nav.kind === 'mobile_share') pushCrumb('📱 手机连接与局域网共享', null, true);
@@ -718,7 +895,7 @@
     }
   }
 
-  /* ---------- Selection Helpers ---------- */
+  /* ---------- Selection Helpers (O(Δ) DOM diffing) ---------- */
   function selectedVideoIds() {
     return [...state.selected].filter(k => k.startsWith('v:')).map(k => Number(k.slice(2)));
   }
@@ -728,7 +905,8 @@
       if (k.startsWith('f:')) {
         const rest = k.slice(2);
         const idx = rest.indexOf(':');
-        out.push({ source_id: Number(rest.slice(0, idx)), relative_path: rest.slice(idx + 1) });
+        const rel = rest.slice(idx + 1);
+        if (rel) out.push({ source_id: Number(rest.slice(0, idx)), relative_path: rel });
       }
     }
     return out;
@@ -742,25 +920,33 @@
     const vids = selectedVideoIds();
     const colRem = $('selColRemoveBtn');
     if (colRem) colRem.style.display = (state.nav.kind === 'collection' && vids.length > 0) ? '' : 'none';
-    for (const node of document.querySelectorAll('[data-key]')) {
-      node.classList.toggle('selected', state.selected.has(node.dataset.key));
+
+    for (const key of state.prevSelected) {
+      if (!state.selected.has(key)) {
+        state.nodeByKey.get(key)?.classList.remove('selected');
+      }
     }
-    if (vids.length === 1 && state.drawerOpen) {
+    for (const key of state.selected) {
+      if (!state.prevSelected.has(key)) {
+        state.nodeByKey.get(key)?.classList.add('selected');
+      }
+    }
+    state.prevSelected = new Set(state.selected);
+
+    if (vids.length === 1 && state.drawerOpen && vids[0] !== state.detailVideoId) {
       loadDetailDrawer(vids[0]);
     }
   }
 
   function handleSelect(key, e) {
-    const allKeys = state.catalogItems.length
-      ? state.catalogItems.map(it => it.key)
-      : [...document.querySelectorAll('[data-key]')].map(n => n.dataset.key);
-    if (e.shiftKey && state.lastSelectedKey && allKeys.includes(state.lastSelectedKey)) {
+    const allKeys = state.catalogItems.map(it => it.key);
+    if (e?.shiftKey && state.lastSelectedKey && allKeys.includes(state.lastSelectedKey)) {
       const a = allKeys.indexOf(state.lastSelectedKey);
       const b = allKeys.indexOf(key);
       const [lo, hi] = a < b ? [a, b] : [b, a];
       if (!e.ctrlKey && !e.metaKey) state.selected.clear();
       for (let i = lo; i <= hi; i++) state.selected.add(allKeys[i]);
-    } else if (e.ctrlKey || e.metaKey) {
+    } else if (e?.ctrlKey || e?.metaKey) {
       state.selected.has(key) ? state.selected.delete(key) : state.selected.add(key);
       state.lastSelectedKey = key;
     } else {
@@ -793,14 +979,14 @@
   async function moveCollectionItem(vid, direction) {
     if (state.nav.kind !== 'collection') return;
     await api('collection_move', { collection_id: state.nav.collection_id, video_id: vid, direction });
-    await loadCatalog();
+    await loadCatalog({ preserveScroll: true, preserveSelection: true });
   }
 
   async function removeFromCurrentCollection(ids) {
     if (state.nav.kind !== 'collection' || !ids.length) return;
     await api('collection_remove', { collection_id: state.nav.collection_id, ids });
     toast(`已从专题移出 ${ids.length} 个视频`);
-    await refreshAll();
+    await refreshAll({ preserveScroll: true });
   }
 
   async function reorderCollectionDrag(fromVid, toVid) {
@@ -812,42 +998,105 @@
     ids.splice(fromIdx, 1);
     ids.splice(toIdx, 0, fromVid);
     await api('collection_reorder', { collection_id: state.nav.collection_id, ids });
-    await loadCatalog();
+    await loadCatalog({ preserveScroll: true, preserveSelection: true });
   }
 
   /* ---------- Catalog Rendering (Incremental Chunked Batching) ---------- */
-  async function loadCatalog() {
+  async function loadCatalog({ preserveScroll = false, preserveSelection = false, restoreScroll = false } = {}) {
+    const { seq, signal } = nextAbortSignal('catalog');
+    const prevScroll = $('stage').scrollTop;
+    const prevSel = preserveSelection ? new Set(state.selected) : new Set();
+
     const params = {
       q: state.q,
       state: state.filterState,
       sort: state.sort,
     };
-    if (state.nav.kind === 'source') { params.source_id = state.nav.source_id; params.folder = state.nav.folder || ''; }
-    else if (state.nav.kind === 'continue') params.continue_watching = true;
-    else if (state.nav.kind === 'favorites') params.favorite = true;
-    else if (state.nav.kind === 'collection') params.collection_id = state.nav.collection_id;
-    else if (state.nav.kind === 'tag') params.tag = state.nav.tag;
+    if (state.nav.kind === 'source') {
+      params.source_id = state.nav.source_id;
+      params.folder = state.nav.folder || '';
+      state.lastSourceNav = { source_id: state.nav.source_id, folder: state.nav.folder || '' };
+    } else if (state.nav.kind === 'continue') {
+      params.continue_watching = true;
+    } else if (state.nav.kind === 'favorites') {
+      params.favorite = true;
+      if (state.favTreeMode) {
+        params.favorite_tree = true;
+        if (state.nav.source_id != null) params.source_id = state.nav.source_id;
+        if (state.nav.folder) params.folder = state.nav.folder;
+      }
+    } else if (state.nav.kind === 'collection') {
+      params.collection_id = state.nav.collection_id;
+    } else if (state.nav.kind === 'tag') {
+      params.tag = state.nav.tag;
+    }
 
-    const data = await api('list', params);
-    state.videos = data.videos;
-    state.folders = data.folders;
+    let data;
+    try {
+      data = await api('list', params, { signal });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      toast(err?.message || '加载列表失败', true);
+      return;
+    }
+    if (seq !== state.reqSeq.catalog) return;
+
+    state.videos = data.videos || [];
+    state.folders = data.folders || [];
+    state.scopedTags = state.nav.kind === 'source' && Array.isArray(data.tags) ? data.tags : null;
+    renderSidebarTags();
+
     state.selected.clear();
+    if (preserveSelection && prevSel.size) {
+      const validKeys = new Set([
+        ...state.folders.map(f => `f:${f.source_id}:${f.relative_path}`),
+        ...state.videos.map(v => `v:${v.id}`),
+      ]);
+      for (const k of prevSel) if (validKeys.has(k)) state.selected.add(k);
+    }
+    state.prevSelected.clear();
+    renderCatalog();
     updateSelectionUI();
-    renderCatalog(data);
+
+    if (preserveScroll) {
+      $('stage').scrollTop = prevScroll;
+    } else if (restoreScroll) {
+      const saved = state.scrollMemory.get(navScrollKey());
+      if (saved != null) $('stage').scrollTop = saved;
+    } else {
+      $('stage').scrollTop = 0;
+    }
   }
 
   function renderCatalog() {
     disconnectChunkObserver();
+    state.nodeByKey.clear();
+    state.prevSelected.clear();
     const stage = $('stage');
     stage.replaceChildren();
 
     const meta = el('div', 'stage-meta');
     const summaryParts = [];
-    if (state.folders.length) summaryParts.push(`${state.folders.length} 个文件夹`);
+    if (state.folders.length) summaryParts.push(`${state.folders.length} 个${state.folders[0]?.kind === 'source' ? '资料盘' : '文件夹'}`);
     summaryParts.push(`${state.videos.length.toLocaleString()} 个视频`);
     if (state.nav.kind === 'collection') summaryParts.push('按专题顺序排列（可拖拽卡片或点上下按钮调整顺序）');
     else if (state.nav.kind === 'continue') summaryParts.push('按最近观看排序 · 双击立即续播');
-    meta.append(el('span', '', summaryParts.join(' · ')), el('span', '', '双击播放 · 右键更多操作 · Ctrl/Shift 多选'));
+    meta.append(el('span', '', summaryParts.join(' · ')));
+
+    const metaRight = el('div', 'fav-mode-bar');
+    if (state.nav.kind === 'favorites') {
+      const treeBtn = el('button', 'btn sm ' + (state.favTreeMode ? 'primary' : 'subtle'), state.favTreeMode ? '📁 按盘/目录分层' : '📃 全部平铺');
+      treeBtn.type = 'button';
+      treeBtn.title = '切换“我喜欢的”分层目录 / 平铺视图';
+      treeBtn.onclick = () => {
+        state.favTreeMode = !state.favTreeMode;
+        localStorage.setItem('xj_fav_tree', state.favTreeMode ? '1' : '0');
+        navigate({ kind: 'favorites' });
+      };
+      metaRight.append(treeBtn);
+    }
+    metaRight.append(el('span', '', '双击播放 · 右键更多操作 · 方向键/Ctrl/Shift 选择'));
+    meta.append(metaRight);
     stage.append(meta);
 
     state.catalogItems = [
@@ -869,6 +1118,7 @@
       );
       if (noSources && !isContinue) {
         const b = el('button', 'btn primary', '＋ 添加第一个资料源');
+        b.type = 'button';
         b.onclick = () => openSourceModal();
         box.append(b);
       }
@@ -905,6 +1155,7 @@
         const node = it.kind === 'folder'
           ? (isList ? buildFolderListRow(it.data) : buildFolderCard(it.data))
           : (isList ? buildVideoListRow(it.data, it.videoIndex) : buildVideoCard(it.data, it.videoIndex));
+        state.nodeByKey.set(it.key, node);
         if (state.selected.has(it.key)) node.classList.add('selected');
         frag.append(node);
       }
@@ -930,6 +1181,53 @@
     }
   }
 
+  function openFolderItem(f) {
+    if (state.nav.kind === 'favorites' && state.favTreeMode) {
+      navigate({ kind: 'favorites', source_id: f.source_id, folder: f.relative_path || '' });
+    } else {
+      openFolderNav(f.source_id, f.relative_path);
+    }
+  }
+
+  function openFolderContextMenu(e, f, key) {
+    e.preventDefault();
+    if (!state.selected.has(key)) handleSelect(key, e);
+    if (f.kind === 'source' && !f.relative_path) {
+      showCtx(e.clientX, e.clientY, [
+        { label: '📂 进入收藏目录', fn: () => openFolderItem(f) },
+      ]);
+      return;
+    }
+    const targetFolders = selectedFolders().length ? selectedFolders() : [{ source_id: f.source_id, relative_path: f.relative_path }];
+    const items = [
+      { label: '📂 打开文件夹', fn: () => openFolderItem(f) },
+      'sep',
+      { label: '♥ 喜欢 +1', fn: async () => { await api('batch_favorite', { folders: targetFolders, add: true }); await refreshAll({ preserveScroll: true }); } },
+    ];
+    if (f.favorite || targetFolders.length > 1) {
+      items.push({ label: '♡ 取消喜欢', fn: async () => { await api('batch_favorite', { folders: targetFolders, add: false }); await refreshAll({ preserveScroll: true }); } });
+    }
+    if (targetFolders.length === 1) {
+      items.push(
+        { label: '✎ 自定义喜欢次数…', fn: async () => {
+          const n = await promptModal('自定义文件夹喜欢次数', '输入 0 表示取消喜欢', String(f.favorite || 0));
+          if (n !== null && /^\d+$/.test(n.trim())) {
+            await api('set_like_count', { folder: { source_id: f.source_id, relative_path: f.relative_path }, value: Number(n.trim()) });
+            await refreshAll({ preserveScroll: true });
+          }
+        }},
+        { label: f.pinned ? '取消置顶' : '📌 置顶文件夹', fn: async () => { await api('folder_pin', { source_id: f.source_id, folder: f.relative_path, value: !f.pinned }); await refreshAll({ preserveScroll: true }); } },
+      );
+    }
+    items.push(
+      { label: '🏷 编辑文件夹标签…', fn: () => openTagPickerModal([], targetFolders, targetFolders.length === 1 ? (f.tags || []) : [], targetFolders.length === 1) },
+      'sep',
+      { label: '✂ 剪切文件夹', fn: () => copySelection(true) },
+      { label: '📋 复制文件夹', fn: () => copySelection(false) },
+    );
+    showCtx(e.clientX, e.clientY, items);
+  }
+
   function buildFolderCard(f) {
     const key = `f:${f.source_id}:${f.relative_path}`;
     const card = el('div', 'card');
@@ -945,6 +1243,7 @@
           const img = document.createElement('img');
           img.loading = 'lazy';
           img.src = coverUrl(ids[i]);
+          img.onerror = () => img.replaceWith(el('div', 'fc-empty'));
           col.append(img);
         } else {
           col.append(el('div', 'fc-empty'));
@@ -953,26 +1252,30 @@
       cover.append(col);
     } else {
       const ph = el('div', 'cover-placeholder');
-      ph.append(el('div', 'ph-ico', '📁'), el('span', '', f.video_count != null ? `${f.video_count} 个视频` : '文件夹'));
+      ph.append(el('div', 'ph-ico', f.kind === 'source' ? '💿' : '📁'), el('span', '', f.video_count != null ? `${f.video_count} 个视频` : '文件夹'));
       cover.append(ph);
     }
-    cover.append(el('span', 'pill-folder-tag', (f.pinned ? '📌 ' : '') + '文件夹'));
+    cover.append(el('span', 'pill-folder-tag', (f.pinned ? '📌 ' : '') + (f.kind === 'source' ? '资料盘' : '文件夹')));
 
-    const tr = el('div', 'cover-badges-tr');
-    const hb = el('button', 'badge-heart' + (f.favorite ? ' liked' : ''), f.favorite ? `♥ ${f.favorite}` : '♡');
-    hb.type = 'button';
-    hb.onclick = async e => {
-      e.stopPropagation();
-      await api('batch_favorite', { folders: [{ source_id: f.source_id, relative_path: f.relative_path }], add: true });
-      await refreshAll();
-    };
-    tr.append(hb);
-    cover.append(tr);
+    if (f.relative_path) {
+      const tr = el('div', 'cover-badges-tr');
+      const hb = el('button', 'badge-heart' + (f.favorite ? ' liked' : ''), f.favorite ? `♥ ${f.favorite}` : '♡');
+      hb.type = 'button';
+      hb.onclick = e => {
+        e.stopPropagation();
+        runAction(async () => {
+          await api('batch_favorite', { folders: [{ source_id: f.source_id, relative_path: f.relative_path }], add: true });
+          await refreshAll({ preserveScroll: true });
+        });
+      };
+      tr.append(hb);
+      cover.append(tr);
+    }
 
     const body = el('div', 'card-body');
     body.append(el('div', 'card-title', f.name));
     const sub = el('div', 'card-sub');
-    const info = [f.video_count != null ? `${f.video_count} 个视频` : '', f.opens ? `进入 ${f.opens} 次` : '', f.source_name].filter(Boolean).join(' · ');
+    const info = [f.video_count != null ? `${f.video_count} 个视频` : '', f.opens ? `进入 ${f.opens} 次` : '', f.kind === 'source' ? '' : f.source_name].filter(Boolean).join(' · ');
     sub.append(el('span', 'card-sub-left', info || '双击进入文件夹'));
     body.append(sub);
     if (f.tags?.length) {
@@ -983,21 +1286,8 @@
     card.append(cover, body);
 
     card.onclick = e => handleSelect(key, e);
-    card.ondblclick = () => openFolderNav(f.source_id, f.relative_path);
-    card.oncontextmenu = e => {
-      e.preventDefault();
-      if (!state.selected.has(key)) handleSelect(key, e);
-      showCtx(e.clientX, e.clientY, [
-        { label: '📂 打开文件夹', fn: () => openFolderNav(f.source_id, f.relative_path) },
-        'sep',
-        { label: '♥ 喜欢 +1', fn: async () => { await api('batch_favorite', { folders: [{ source_id: f.source_id, relative_path: f.relative_path }], add: true }); await refreshAll(); } },
-        { label: f.pinned ? '取消置顶' : '📌 置顶文件夹', fn: async () => { await api('folder_pin', { source_id: f.source_id, folder: f.relative_path, value: !f.pinned }); await refreshAll(); } },
-        { label: '🏷 编辑文件夹标签…', fn: () => openTagPickerModal([], [{ source_id: f.source_id, relative_path: f.relative_path }], f.tags || [], true) },
-        'sep',
-        { label: '✂ 剪切文件夹', fn: () => copySelection(true) },
-        { label: '📋 复制文件夹', fn: () => copySelection(false) },
-      ]);
-    };
+    card.ondblclick = () => openFolderItem(f);
+    card.oncontextmenu = e => openFolderContextMenu(e, f, key);
     return card;
   }
 
@@ -1025,7 +1315,7 @@
       e.preventDefault();
       node.classList.remove('drag-over');
       if (state.dragVideoId != null && state.dragVideoId !== v.id) {
-        reorderCollectionDrag(state.dragVideoId, v.id);
+        runAction(() => reorderCollectionDrag(state.dragVideoId, v.id));
       }
     });
   }
@@ -1067,10 +1357,12 @@
     const hb = el('button', 'badge-heart' + (v.favorite ? ' liked' : ''), v.favorite ? `♥ ${v.favorite}` : '♡');
     hb.type = 'button';
     hb.title = '喜欢 +1';
-    hb.onclick = async e => {
+    hb.onclick = e => {
       e.stopPropagation();
-      await api('batch_favorite', { ids: [v.id], add: true });
-      await refreshAll();
+      runAction(async () => {
+        await api('batch_favorite', { ids: [v.id], add: true });
+        await refreshAll({ preserveScroll: true, preserveSelection: true });
+      });
     };
     tr.append(hb);
     cover.append(tr);
@@ -1100,13 +1392,13 @@
       const bar = el('div', 'col-move-bar');
       const upB = el('button', 'col-mini-btn', '↑ 上移');
       upB.type = 'button'; upB.disabled = idx === 0;
-      upB.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, -1); };
+      upB.onclick = e => { e.stopPropagation(); runAction(() => moveCollectionItem(v.id, -1)); };
       const dnB = el('button', 'col-mini-btn', '↓ 下移');
       dnB.type = 'button'; dnB.disabled = idx >= state.videos.length - 1;
-      dnB.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, 1); };
+      dnB.onclick = e => { e.stopPropagation(); runAction(() => moveCollectionItem(v.id, 1)); };
       const rmB = el('button', 'col-mini-btn danger', '移出');
       rmB.type = 'button';
-      rmB.onclick = e => { e.stopPropagation(); removeFromCurrentCollection([v.id]); };
+      rmB.onclick = e => { e.stopPropagation(); runAction(() => removeFromCurrentCollection([v.id])); };
       bar.append(upB, dnB, rmB);
       body.append(bar);
       attachCollectionDrag(card, v);
@@ -1129,18 +1421,19 @@
     const key = `f:${f.source_id}:${f.relative_path}`;
     const row = el('div', 'list-row');
     row.dataset.key = key;
-    const th = el('div', 'list-thumb', '📁');
+    const th = el('div', 'list-thumb', f.kind === 'source' ? '💿' : '📁');
     const info = el('div');
     info.append(el('div', 'list-name', (f.pinned ? '📌 ' : '') + f.name), el('div', 'list-sub', `${f.video_count ?? 0} 个视频`));
     row.append(
       th, info,
       el('div', 'list-sub', (f.tags || []).map(t => '#' + t).join(' ') || '—'),
-      el('span', 'list-sub', '文件夹'),
+      el('span', 'list-sub', f.kind === 'source' ? '资料盘' : '文件夹'),
       el('span', 'list-sub', f.favorite ? `♥ ${f.favorite}` : '—'),
       el('span', 'list-sub', f.source_name || ''),
     );
     row.onclick = e => handleSelect(key, e);
-    row.ondblclick = () => openFolderNav(f.source_id, f.relative_path);
+    row.ondblclick = () => openFolderItem(f);
+    row.oncontextmenu = e => openFolderContextMenu(e, f, key);
     return row;
   }
 
@@ -1154,6 +1447,7 @@
       const img = document.createElement('img');
       img.loading = 'lazy';
       img.src = coverUrl(v.id);
+      img.onerror = () => { th.textContent = '▶'; };
       th.append(img);
     } else th.textContent = '▶';
     const pStrip = buildProgressStrip(v.play_position, v.play_duration);
@@ -1173,12 +1467,12 @@
     if (inCol) {
       lastCol = el('div', '');
       lastCol.style.cssText = 'display:flex;gap:4px';
-      const u = el('button', 'btn sm subtle', '↑'); u.disabled = idx === 0;
-      u.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, -1); };
-      const d = el('button', 'btn sm subtle', '↓'); d.disabled = idx >= state.videos.length - 1;
-      d.onclick = e => { e.stopPropagation(); moveCollectionItem(v.id, 1); };
-      const r = el('button', 'btn sm danger', '✕');
-      r.onclick = e => { e.stopPropagation(); removeFromCurrentCollection([v.id]); };
+      const u = el('button', 'btn sm subtle', '↑'); u.type = 'button'; u.disabled = idx === 0;
+      u.onclick = e => { e.stopPropagation(); runAction(() => moveCollectionItem(v.id, -1)); };
+      const d = el('button', 'btn sm subtle', '↓'); d.type = 'button'; d.disabled = idx >= state.videos.length - 1;
+      d.onclick = e => { e.stopPropagation(); runAction(() => moveCollectionItem(v.id, 1)); };
+      const r = el('button', 'btn sm danger', '✕'); r.type = 'button';
+      r.onclick = e => { e.stopPropagation(); runAction(() => removeFromCurrentCollection([v.id])); };
       lastCol.append(u, d, r);
       attachCollectionDrag(row, v);
     } else {
@@ -1201,6 +1495,10 @@
   function openVideoContextMenu(e, v, key) {
     e.preventDefault();
     if (!state.selected.has(key)) handleSelect(key, e);
+    const selIds = selectedVideoIds();
+    const targetIds = selIds.length > 0 ? selIds : [v.id];
+    const multi = targetIds.length > 1;
+    const suffix = multi ? ` (${targetIds.length} 项)` : '';
     const items = [
       { label: '▶ 沉浸播放器播放', fn: () => playVideo(v.id) },
       { label: '🪟 系统默认播放器', fn: () => playVideo(v.id, null, true) },
@@ -1208,29 +1506,44 @@
       'sep',
       { label: '🥛 记录一杯牛奶…', fn: () => openMilkModal(v, v.play_position || 0) },
       { label: '📅 查看本视频牛奶时间线', fn: () => openVideoMilkTimeline(v) },
-      { label: '♥ 喜欢 +1', fn: async () => { await api('batch_favorite', { ids: [v.id], add: true }); await refreshAll(); } },
-      { label: '✎ 自定义喜欢次数…', fn: async () => {
-        const n = await promptModal('自定义喜欢次数', '输入 0 表示取消喜欢', String(v.favorite || 0));
-        if (n !== null && /^\d+$/.test(n.trim())) { await api('set_like_count', { vid: v.id, value: Number(n.trim()) }); await refreshAll(); }
-      }},
-      { label: 'ⓘ 查看 / 编辑详情', fn: () => { setDrawer(true); loadDetailDrawer(v.id); } },
-      { label: '🏷 编辑标签…', fn: () => openTagPickerModal([v.id], [], v.tags || [], true) },
-      { label: '🖼 重新生成封面', fn: () => startThumbs({ video_ids: [v.id], force: true }) },
+      { label: `♥ 喜欢 +1${suffix}`, fn: async () => { await api('batch_favorite', { ids: targetIds, add: true }); await refreshAll({ preserveScroll: true, preserveSelection: true }); } },
     ];
-    if (state.nav.kind === 'collection') {
+    if (v.favorite || multi) {
+      items.push({ label: `♡ 取消喜欢${suffix}`, fn: async () => { await api('batch_favorite', { ids: targetIds, add: false }); await refreshAll({ preserveScroll: true, preserveSelection: true }); } });
+    }
+    if (!multi) {
       items.push(
-        'sep',
-        { label: '⬆ 专题中上移', fn: () => moveCollectionItem(v.id, -1) },
-        { label: '⬇ 专题中下移', fn: () => moveCollectionItem(v.id, 1) },
-        { label: '↩ 移出当前专题', fn: () => removeFromCurrentCollection([v.id]) },
+        { label: '✎ 自定义喜欢次数…', fn: async () => {
+          const n = await promptModal('自定义喜欢次数', '输入 0 表示取消喜欢', String(v.favorite || 0));
+          if (n !== null && /^\d+$/.test(n.trim())) {
+            await api('set_like_count', { vid: v.id, value: Number(n.trim()) });
+            await refreshAll({ preserveScroll: true, preserveSelection: true });
+          }
+        }},
+        { label: 'ⓘ 查看 / 编辑详情', fn: () => { setDrawer(true); loadDetailDrawer(v.id, { force: true }); } },
       );
+    }
+    items.push(
+      { label: multi ? `🏷 批量追加标签${suffix}…` : '🏷 编辑标签…', fn: () => openTagPickerModal(targetIds, [], multi ? [] : (v.tags || []), !multi) },
+      { label: `🖼 重新生成封面${suffix}`, fn: () => startThumbs({ video_ids: targetIds, force: true }) },
+    );
+    if (state.nav.kind === 'collection') {
+      items.push('sep');
+      if (!multi) {
+        items.push(
+          { label: '⬆ 专题中上移', fn: () => moveCollectionItem(v.id, -1) },
+          { label: '⬇ 专题中下移', fn: () => moveCollectionItem(v.id, 1) },
+        );
+      }
+      items.push({ label: `↩ 移出当前专题${suffix}`, fn: () => removeFromCurrentCollection(targetIds) });
     }
     items.push(
       'sep',
       { label: '✂ 剪切', fn: () => copySelection(true) },
       { label: '📋 复制', fn: () => copySelection(false) },
       'sep',
-      { label: '🗑 移入系统回收站…', danger: true, fn: () => trashSelectedVideos([v.id]) },
+      { label: `🗂 仅从存档移除${suffix}…`, fn: () => removeArchiveVideos(targetIds) },
+      { label: `🗑 移入系统回收站${suffix}…`, danger: true, fn: () => trashSelectedVideos(targetIds) },
     );
     showCtx(e.clientX, e.clientY, items);
   }
@@ -1245,30 +1558,52 @@
     navigate({ kind: 'milk' });
   }
 
-  /* ---------- Detail Drawer ---------- */
+  /* ---------- Detail Drawer (Dirty Guard + Auto-Flush) ---------- */
+  async function flushDetailDrawer() {
+    if (state.drawerDirty && typeof state.drawerSaveFn === 'function') {
+      const fn = state.drawerSaveFn;
+      state.drawerDirty = false;
+      try {
+        await fn({ silent: true });
+      } catch (err) {
+        toast('自动保存详情失败：' + (err?.message || ''), true);
+      }
+    }
+  }
+
   function setDrawer(open) {
+    if (!open) flushDetailDrawer();
     state.drawerOpen = open;
     $('detailDrawer').classList.toggle('open', open);
     $('detailToggleBtn').classList.toggle('active', open);
     if (open) {
       const vids = selectedVideoIds();
-      if (vids.length === 1) loadDetailDrawer(vids[0]);
-      else if (state.detailVideoId) loadDetailDrawer(state.detailVideoId);
+      if (vids.length === 1) loadDetailDrawer(vids[0], { force: true });
+      else if (state.detailVideoId) loadDetailDrawer(state.detailVideoId, { force: true });
       else $('drawerBody').replaceChildren(el('p', 'modal-sub', '在列表中单击一个视频，这里会显示完整详情、标签、备注与片段标记。'));
     }
   }
 
-  async function loadDetailDrawer(vid) {
+  async function loadDetailDrawer(vid, { force = false } = {}) {
+    if (!force && vid === state.detailVideoId && state.drawerDirty) return;
+    if (state.detailVideoId && state.detailVideoId !== vid && state.drawerDirty) {
+      await flushDetailDrawer();
+    }
+    const { seq, signal } = nextAbortSignal('detail');
     state.detailVideoId = vid;
+    state.drawerDirty = false;
+    state.drawerSaveFn = null;
     const body = $('drawerBody');
     try {
-      const v = await api('video_detail', { id: vid });
+      const v = await api('video_detail', { id: vid }, { signal });
+      if (seq !== state.reqSeq.detail) return;
       body.replaceChildren();
 
       const cov = el('div', 'd-cover');
       if (v.has_thumb) {
         const img = document.createElement('img');
         img.src = coverUrl(v.id);
+        img.onerror = () => img.replaceWith(makeVideoPlaceholder());
         cov.append(img);
       } else cov.append(makeVideoPlaceholder());
       if (v.playback?.duration > 0 && v.playback?.position > 0) {
@@ -1286,26 +1621,34 @@
 
       const row1 = el('div', 'd-btn-row');
       const playB = el('button', 'btn primary', v.playback?.position > 3 ? `▶ 继续播放 (${fmtDur(v.playback.position)})` : '▶ 立即播放');
+      playB.type = 'button';
       playB.style.flex = '1';
       playB.onclick = () => playVideo(v.id);
       const dirB = el('button', 'btn', '📂 目录');
+      dirB.type = 'button';
       dirB.onclick = () => openFolderOnDisk(v.id);
       row1.append(playB, dirB);
       body.append(row1);
 
       const row2 = el('div', 'd-btn-row');
       const favB = el('button', 'btn ' + (v.favorite ? 'rose' : ''), v.favorite ? `♥ 喜欢 ${v.favorite}` : '♡ 喜欢');
+      favB.type = 'button';
       favB.style.flex = '1';
-      favB.onclick = async () => { await api('batch_favorite', { ids: [v.id], add: true }); await refreshAll(); await loadDetailDrawer(v.id); };
+      favB.onclick = () => runAction(async () => {
+        await api('batch_favorite', { ids: [v.id], add: true });
+        await refreshAll({ preserveScroll: true, preserveSelection: true });
+      });
       const mk = v.milk || { year: 0, total: 0 };
       const milkLbl = mk.total > 0 ? `🥛 本年${mk.year}/总${mk.total}` : '🥛 记一杯';
       const milkB = el('button', 'btn ' + (mk.total > 0 ? 'amber' : ''), milkLbl);
+      milkB.type = 'button';
       milkB.style.flex = '1';
       milkB.onclick = () => openMilkModal(v, v.playback?.position || 0);
       row2.append(favB, milkB);
       body.append(row2);
 
       const tlBtn = el('button', 'btn sm subtle', mk.total > 0 ? `📅 查看本视频牛奶时间线 (${mk.total} 条)` : '📅 查看本视频牛奶时间线');
+      tlBtn.type = 'button';
       tlBtn.style.cssText = 'width:100%;margin-bottom:14px';
       tlBtn.onclick = () => openVideoMilkTimeline(v);
       body.append(tlBtn);
@@ -1315,11 +1658,13 @@
       const tl = el('div', 'd-label');
       tl.append(el('span', '', '标签'));
       const pickB = el('button', 'mini-add', '选择 / 新增');
+      pickB.type = 'button';
       pickB.onclick = () => openTagPickerModal([v.id], [], v.tags || [], true);
       tl.append(pickB);
       const tagInp = el('input', 'd-input');
       tagInp.value = (v.tags || []).join('，');
       tagInp.placeholder = '逗号分隔，如：Python，入门';
+      tagInp.oninput = () => { state.drawerDirty = true; };
       tagF.append(tl, tagInp);
       body.append(tagF);
 
@@ -1333,7 +1678,7 @@
         for (const s of ['未学', '在学', '已学']) {
           const b = el('button', 'state-opt' + (s === curState ? ' active' : ''), s);
           b.type = 'button';
-          b.onclick = () => { curState = s; renderSeg(); };
+          b.onclick = () => { curState = s; state.drawerDirty = true; renderSeg(); };
           seg.append(b);
         }
       };
@@ -1347,17 +1692,25 @@
       const noteTa = el('textarea', 'd-textarea');
       noteTa.value = v.notes || '';
       noteTa.placeholder = '记录内容摘要、心得或重点…';
+      noteTa.oninput = () => { state.drawerDirty = true; };
       noteF.append(noteTa);
       body.append(noteF);
 
-      const saveB = el('button', 'btn primary', '保存修改');
-      saveB.style.width = '100%';
-      saveB.onclick = async () => {
+      const saveEdits = async ({ silent = false } = {}) => {
         const tags = tagInp.value.split(/[,，;；\n]+/).map(x => x.trim()).filter(Boolean);
         await api('video_edit', { id: v.id, tags, notes: noteTa.value, state: curState });
-        toast('详情修改已保存');
-        await refreshAll();
+        state.drawerDirty = false;
+        if (!silent) {
+          toast('详情修改已保存');
+          await refreshAll({ preserveScroll: true, preserveSelection: true });
+        }
       };
+      state.drawerSaveFn = saveEdits;
+
+      const saveB = el('button', 'btn primary', '保存修改 (Ctrl+S)');
+      saveB.type = 'button';
+      saveB.style.width = '100%';
+      saveB.onclick = () => runAction(() => saveEdits({ silent: false }));
       body.append(saveB);
 
       // Markers
@@ -1382,11 +1735,15 @@
       const pl = el('div', 'd-label');
       pl.append(el('span', '', '相对路径'));
       const relB = el('button', 'mini-add', '重新定位…');
-      relB.onclick = async () => {
+      relB.type = 'button';
+      relB.onclick = () => runAction(async () => {
         const res = await window.pywebview?.api?.relink_video?.(v.id);
         if (res?.error) toast(res.error, true);
-        else if (res?.ok) { toast('已重新定位视频路径'); await refreshAll(); await loadDetailDrawer(v.id); }
-      };
+        else if (res?.ok) {
+          toast('已重新定位视频路径');
+          await refreshAll({ preserveScroll: true, preserveSelection: true });
+        }
+      });
       pl.append(relB);
       const pInp = el('input', 'd-input');
       pInp.readOnly = true;
@@ -1394,28 +1751,57 @@
       pf.append(pl, pInp);
       body.append(pf);
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       body.replaceChildren(el('p', 'modal-sub', err.message));
     }
   }
 
-  /* ---------- Milk Dashboard View ---------- */
-  async function loadMilkView() {
+  /* ---------- Milk Dashboard View (Stable Search Input + DocumentFragment) ---------- */
+  async function loadMilkView({ resultsOnly = false } = {}) {
+    const { seq, signal } = nextAbortSignal('milk');
     const m = state.milk;
-    const data = await api('milk_stats', {
-      year: m.year === 'all' ? null : m.year,
-      month: m.month,
-      date: m.date,
-      video_id: m.videoFilter?.video_id ?? null,
-      snapshot_key: m.videoFilter?.snapshot_key ?? null,
-      q: m.q,
-      sort: m.sort,
-    });
+    let data;
+    try {
+      data = await api('milk_stats', {
+        year: m.year === 'all' ? null : m.year,
+        month: m.month,
+        date: m.date,
+        video_id: m.videoFilter?.video_id ?? null,
+        snapshot_key: m.videoFilter?.snapshot_key ?? null,
+        q: m.q,
+        sort: m.sort,
+      }, { signal });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      toast(err?.message || '加载牛奶记录失败', true);
+      return;
+    }
+    if (seq !== state.reqSeq.milk) return;
     m.data = data;
     if (state.boot && data.counts) {
       state.boot.counts = { ...state.boot.counts, ...data.counts };
       $('badgeMilk').textContent = data.counts.milk_year ?? 0;
     }
-    renderMilkView();
+    if (resultsOnly && $('milkResultsHost')) {
+      renderMilkResultsOnly();
+    } else {
+      renderMilkView();
+    }
+  }
+
+  function renderMilkResultsOnly() {
+    const host = $('milkResultsHost');
+    const m = state.milk;
+    const d = m.data;
+    if (!host || !d) return;
+    host.replaceChildren();
+    const t1 = $('milkTabTimeline');
+    const t2 = $('milkTabVideos');
+    if (t1) t1.textContent = `📅 牛奶时间线 (${d.timeline.length})`;
+    if (t2) t2.textContent = `🏆 视频年度统计 (${d.videos.length})`;
+    const periodLabel = m.year === 'all' ? '全部累计' : `${m.year} 年`;
+    if (m.tab === 'timeline') renderMilkTimeline(host, d.timeline);
+    else renderMilkRanking(host, d.videos, periodLabel);
   }
 
   function renderMilkView() {
@@ -1429,28 +1815,30 @@
     const years = [...new Set([curYear, ...(d.years || [])])].sort((a, b) => b - a);
     const periodLabel = m.year === 'all' ? '全部累计' : `${m.year} 年`;
 
-    // Year Pills + Refresh
     const head = el('div', 'milk-head');
     const pills = el('div', 'year-pills');
     for (const y of years) {
       const b = el('button', 'year-pill' + (m.year === y ? ' active' : ''), `${y} 年`);
+      b.type = 'button';
       b.onclick = () => { m.year = y; m.month = null; m.date = null; loadMilkView(); };
       pills.append(b);
     }
     const allB = el('button', 'year-pill' + (m.year === 'all' ? ' active' : ''), '全部年份');
+    allB.type = 'button';
     allB.onclick = () => { m.year = 'all'; m.month = null; m.date = null; loadMilkView(); };
     pills.append(allB);
     const headRight = el('div', '');
     headRight.style.cssText = 'display:flex;gap:8px;align-items:center';
     const addOldB = el('button', 'btn amber sm', '＋ 补记牛奶');
+    addOldB.type = 'button';
     addOldB.onclick = openBackfillMilkModal;
     const refB = el('button', 'btn subtle sm', '↻ 同步刷新');
+    refB.type = 'button';
     refB.onclick = () => loadMilkView();
     headRight.append(addOldB, refB);
     head.append(pills, headRight);
     stage.append(head);
 
-    // 4 KPI Cards
     const s = d.summary;
     const kpi = el('div', 'kpi-grid');
     const addKpi = (lbl, val, sub, valCls = '', onClick = null) => {
@@ -1480,10 +1868,8 @@
     }
     stage.append(kpi);
 
-    // Dual Analytics Row: 12-Month Bars + 52-Week Calendar Heatmap
     const ag = el('div', 'analytics-grid');
 
-    // Left: Monthly bar chart
     const barCard = el('div', 'panel-card');
     const bh = el('div', 'panel-head');
     bh.append(el('span', 'panel-title', `${periodLabel}月度分布`), el('span', 'panel-hint', '点击月份筛选'));
@@ -1509,7 +1895,6 @@
     barCard.append(bars);
     ag.append(barCard);
 
-    // Right: Annual Calendar Heatmap
     const heatCard = el('div', 'panel-card');
     const hh = el('div', 'panel-head');
     const heatYear = m.year === 'all' ? curYear : m.year;
@@ -1517,15 +1902,15 @@
     heatCard.append(hh);
     const hScroll = el('div', 'heatmap-scroll');
     const hGrid = el('div', 'heatmap-grid');
+    const hFrag = document.createDocumentFragment();
     const daily = d.daily || {};
     const jan1 = new Date(heatYear, 0, 1);
     const dec31 = new Date(heatYear, 11, 31);
-    // Align start to Sunday of first week
     const startPad = jan1.getDay();
     for (let i = 0; i < startPad; i++) {
       const blank = el('div', 'heat-cell');
       blank.style.visibility = 'hidden';
-      hGrid.append(blank);
+      hFrag.append(blank);
     }
     for (let dt = new Date(jan1); dt <= dec31; dt.setDate(dt.getDate() + 1)) {
       const ds = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
@@ -1540,8 +1925,9 @@
         m.tab = 'timeline';
         loadMilkView();
       };
-      hGrid.append(cell);
+      hFrag.append(cell);
     }
+    hGrid.append(hFrag);
     hScroll.append(hGrid);
     const legend = el('div', 'heat-legend');
     legend.append(document.createTextNode('少 '));
@@ -1555,38 +1941,62 @@
     ag.append(heatCard);
     stage.append(ag);
 
-    // Filter Chips
     if (m.month || m.date || m.videoFilter) {
       const fc = el('div', 'filter-chips');
       if (m.month) {
         const ch = el('button', 'f-chip', `${m.month} 月  ✕`);
+        ch.type = 'button';
         ch.onclick = () => { m.month = null; loadMilkView(); };
         fc.append(ch);
       }
       if (m.date) {
         const ch = el('button', 'f-chip', `日期：${m.date}  ✕`);
+        ch.type = 'button';
         ch.onclick = () => { m.date = null; loadMilkView(); };
         fc.append(ch);
       }
       if (m.videoFilter) {
         const ch = el('button', 'f-chip', `视频：${m.videoFilter.label}  ✕`);
+        ch.type = 'button';
         ch.onclick = () => { m.videoFilter = null; loadMilkView(); };
         fc.append(ch);
       }
       stage.append(fc);
     }
 
-    // Tabs + Search / Sort Bar
     const tbar = el('div', 'milk-tabs-bar');
     const seg = el('div', 'tab-seg');
     const t1 = el('button', 'tab-btn' + (m.tab === 'timeline' ? ' active' : ''), `📅 牛奶时间线 (${d.timeline.length})`);
-    t1.onclick = () => { m.tab = 'timeline'; renderMilkView(); };
+    t1.id = 'milkTabTimeline';
+    t1.type = 'button';
     const t2 = el('button', 'tab-btn' + (m.tab === 'videos' ? ' active' : ''), `🏆 视频年度统计 (${d.videos.length})`);
-    t2.onclick = () => { m.tab = 'videos'; renderMilkView(); };
-    seg.append(t1, t2);
-
+    t2.id = 'milkTabVideos';
+    t2.type = 'button';
     const right = el('div', '');
     right.style.cssText = 'display:flex;align-items:center;gap:8px';
+    const sortSel = el('select', 'ctrl-select');
+    for (const [val, lbl] of [['count', '按本年杯数'], ['total', '按累计杯数'], ['recent', '按最近记录']]) {
+      const o = document.createElement('option'); o.value = val; o.textContent = lbl;
+      if (m.sort === val) o.selected = true;
+      sortSel.append(o);
+    }
+    sortSel.style.display = m.tab === 'videos' ? '' : 'none';
+    sortSel.onchange = () => { m.sort = sortSel.value; loadMilkView({ resultsOnly: true }); };
+
+    t1.onclick = () => {
+      m.tab = 'timeline';
+      t1.classList.add('active'); t2.classList.remove('active');
+      sortSel.style.display = 'none';
+      renderMilkResultsOnly();
+    };
+    t2.onclick = () => {
+      m.tab = 'videos';
+      t2.classList.add('active'); t1.classList.remove('active');
+      sortSel.style.display = '';
+      renderMilkResultsOnly();
+    };
+    seg.append(t1, t2);
+
     const sb = el('div', 'search-box');
     sb.style.width = '220px';
     sb.append(el('span', 'search-ico', '⌕'));
@@ -1594,25 +2004,19 @@
     mq.placeholder = '搜索视频名、备注或日期…';
     mq.value = m.q;
     let mTimer = null;
-    mq.oninput = () => { clearTimeout(mTimer); mTimer = setTimeout(() => { m.q = mq.value; loadMilkView(); }, 220); };
+    mq.oninput = () => {
+      clearTimeout(mTimer);
+      mTimer = setTimeout(() => { m.q = mq.value; loadMilkView({ resultsOnly: true }); }, 220);
+    };
     sb.append(mq);
-    right.append(sb);
-
-    if (m.tab === 'videos') {
-      const sel = el('select', 'ctrl-select');
-      for (const [val, lbl] of [['count', '按本年杯数'], ['total', '按累计杯数'], ['recent', '按最近记录']]) {
-        const o = document.createElement('option'); o.value = val; o.textContent = lbl;
-        if (m.sort === val) o.selected = true;
-        sel.append(o);
-      }
-      sel.onchange = () => { m.sort = sel.value; loadMilkView(); };
-      right.append(sel);
-    }
+    right.append(sb, sortSel);
     tbar.append(seg, right);
     stage.append(tbar);
 
-    if (m.tab === 'timeline') renderMilkTimeline(stage, d.timeline);
-    else renderMilkRanking(stage, d.videos, periodLabel);
+    const host = el('div', '');
+    host.id = 'milkResultsHost';
+    stage.append(host);
+    renderMilkResultsOnly();
   }
 
   function filterMilkToVideo(row) {
@@ -1623,11 +2027,11 @@
     loadMilkView();
   }
 
-  function renderMilkTimeline(stage, logs) {
+  function renderMilkTimeline(host, logs) {
     if (!logs.length) {
       const box = el('div', 'empty-state');
       box.append(el('div', 'empty-ico', '🥛'), el('h3', '', '暂无牛奶记录'), el('p', '', '在 PC、手机网页或 Android 播放视频时点击「🥛 牛奶」即可留下时间线记录。'));
-      stage.append(box);
+      host.append(box);
       return;
     }
     const grouped = new Map();
@@ -1635,6 +2039,7 @@
       if (!grouped.has(r.date)) grouped.set(r.date, []);
       grouped.get(r.date).push(r);
     }
+    const frag = document.createDocumentFragment();
     for (const [dateStr, items] of grouped) {
       const sec = el('div', 'tl-day');
       const wd = WEEKDAYS[new Date(dateStr + 'T00:00:00').getDay()] || '';
@@ -1660,6 +2065,7 @@
         info.append(el('div', 'tl-vname', it.video_exists ? it.video_name : `[已移除] ${it.video_name}`));
         const sub = el('div', 'tl-sub');
         const posBtn = el('button', 'tl-pos-btn', `▶ ${fmtDur(it.position) || '0:00'}`);
+        posBtn.type = 'button';
         posBtn.title = '从记录时刻直接播放';
         posBtn.onclick = () => {
           if (it.video_exists && it.video_id) playVideo(it.video_id, it.position);
@@ -1673,33 +2079,37 @@
 
         const acts = el('div', 'tl-actions');
         const editB = el('button', 'btn sm subtle', '编辑');
+        editB.type = 'button';
         editB.onclick = () => openEditMilkModal(it);
         const delB = el('button', 'btn sm danger', '删除');
-        delB.onclick = async () => {
+        delB.type = 'button';
+        delB.onclick = () => runAction(async () => {
           if (await confirmModal('删除牛奶记录', `确定删除 ${it.recorded_at.replace('T', ' ')} 的记录？\n视频：${it.video_name}`, '删除', true)) {
             await api('milk_delete', { log_id: it.id });
             toast('已删除记录');
             loadMilkView();
           }
-        };
+        });
         acts.append(editB, delB);
         card.append(acts);
         list.append(card);
       }
       sec.append(list);
-      stage.append(sec);
+      frag.append(sec);
     }
+    host.append(frag);
   }
 
-  function renderMilkRanking(stage, videos, periodLabel) {
+  function renderMilkRanking(host, videos, periodLabel) {
     if (!videos.length) {
       const box = el('div', 'empty-state');
       box.append(el('div', 'empty-ico', '🏆'), el('h3', '', '本周期暂无视频牛奶记录'), el('p', '', '切换年份或去播放视频记录一杯吧。'));
-      stage.append(box);
+      host.append(box);
       return;
     }
     const maxC = Math.max(1, ...videos.map(v => v.year_count));
     const list = el('div', 'rank-list');
+    const frag = document.createDocumentFragment();
     const medals = ['🥇', '🥈', '🥉'];
     videos.forEach((row, idx) => {
       const card = el('div', 'rank-card');
@@ -1732,21 +2142,37 @@
       const acts = el('div', 'tl-actions');
       if (row.video_exists && row.video_id) {
         const pb = el('button', 'btn sm primary', '▶ 播放');
+        pb.type = 'button';
         pb.onclick = () => playVideo(row.video_id);
         const ab = el('button', 'btn sm amber', '🥛 +1');
+        ab.type = 'button';
         ab.onclick = () => openMilkModal({ id: row.video_id, name: row.video_name, milk_year: row.year_count, milk_total: row.total_count }, 0);
         acts.append(pb, ab);
       }
       const tb = el('button', 'btn sm subtle', '时间线');
+      tb.type = 'button';
       tb.onclick = () => filterMilkToVideo(row);
       acts.append(tb);
       card.append(acts);
-      list.append(card);
+      frag.append(card);
     });
-    stage.append(list);
+    list.append(frag);
+    host.append(list);
   }
 
-  /* ---------- Embedded LAN Mobile Share View ---------- */
+  /* ---------- Embedded LAN Mobile Share View (Safe SVG Parsing) ---------- */
+  function appendSafeSvg(host, svgText) {
+    host.replaceChildren();
+    if (!svgText) return;
+    try {
+      const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+      const root = doc.documentElement;
+      if (root && root.nodeName.toLowerCase() === 'svg' && !doc.querySelector('parsererror')) {
+        host.append(document.importNode(root, true));
+      }
+    } catch (_) {}
+  }
+
   async function loadShareView() {
     disconnectChunkObserver();
     try {
@@ -1789,11 +2215,11 @@
     left.append(pill, title, sub);
 
     const toggleBtn = el('button', 'btn ' + (s.running ? 'danger' : 'primary'), s.running ? '⏹ 停止共享' : '▶ 开启手机共享');
+    toggleBtn.type = 'button';
     toggleBtn.style.cssText = 'height:42px;padding:0 20px;font-size:14px';
     top.append(left, toggleBtn);
     hero.append(top);
 
-    // Config row: IP + Preferred Port
     const cfg = el('div', 'share-form-grid');
     const ipField = el('div');
     ipField.append(el('div', 'd-label', '局域网 IP 地址'));
@@ -1826,7 +2252,6 @@
     cfg.append(ipField, portField);
     hero.append(cfg);
 
-    // Safe mode toggle (works live even while running!)
     const sw = el('label', 'switch-row');
     const swText = el('div');
     const swT = el('div', '', '允许手机端管理文件与资料源');
@@ -1874,7 +2299,7 @@
       const grid = el('div', 'share-grid');
       const qrBox = el('div', 'qr-card');
       const svgHost = el('div');
-      svgHost.innerHTML = s.qr_svg || '';
+      appendSafeSvg(svgHost, s.qr_svg || '');
       qrBox.append(svgHost, el('div', 'qr-cap', '使用手机相机或学迹 Android 扫码直连'));
 
       const infoCol = el('div', 'share-info-col');
@@ -1883,6 +2308,7 @@
       const addrL = el('div');
       addrL.append(el('div', 'share-code-lbl', '局域网地址（手机浏览器或 Android App 输入）'), el('div', 'share-code-val', s.address || ''));
       const copyAddr = el('button', 'btn sm subtle', '复制地址');
+      copyAddr.type = 'button';
       copyAddr.onclick = () => copyText(s.address, '局域网地址');
       addrBox.append(addrL, copyAddr);
 
@@ -1893,8 +2319,10 @@
       const pinActs = el('div');
       pinActs.style.cssText = 'display:flex;gap:6px';
       const copyPin = el('button', 'btn sm subtle', '复制');
+      copyPin.type = 'button';
       copyPin.onclick = () => copyText(s.pin, '配对码');
       const regenPin = el('button', 'btn sm subtle', '↻ 换码');
+      regenPin.type = 'button';
       regenPin.onclick = async () => {
         try {
           state.share = await api('share_regenerate_pin');
@@ -1918,15 +2346,46 @@
     stage.append(wrap);
   }
 
-  /* ---------- Duplicate Finder View ---------- */
+  /* ---------- Duplicate Finder View (Scope + Keep-Smallest + MiB Counter + O(1) Toggle) ---------- */
+  function updateDupDeleteButton() {
+    const delB = state.dup.delBtn;
+    if (!delB) return;
+    let totalBytes = 0;
+    for (const vid of state.dup.checked) totalBytes += state.dup.sizeById.get(vid) || 0;
+    const count = state.dup.checked.size;
+    delB.disabled = count === 0;
+    delB.textContent = count > 0
+      ? `🗑 移入回收站 (${count} 个 · 释放 ${fmtSize(totalBytes)})`
+      : '🗑 移入回收站 (0)';
+  }
+
   async function loadDuplicatesView() {
-    const res = await api('duplicates_scan', {
+    const { seq, signal } = nextAbortSignal('dup');
+    const payload = {
       precision: state.dup.precision,
       same_resolution: state.dup.same_resolution,
-      all: true,
-    });
+      all: state.dup.all,
+    };
+    if (!state.dup.all && state.lastSourceNav) {
+      payload.source_id = state.lastSourceNav.source_id;
+      payload.folder = state.lastSourceNav.folder || '';
+    } else {
+      payload.all = true;
+    }
+    let res;
+    try {
+      res = await api('duplicates_scan', payload, { signal });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      toast(err?.message || '查重扫描失败', true);
+      return;
+    }
+    if (seq !== state.reqSeq.dup) return;
     state.dup.groups = res.groups || [];
+    state.dup.missingMediaCount = res.missing_media_count || 0;
     state.dup.checked.clear();
+    state.dup.sizeById.clear();
+    for (const g of state.dup.groups) for (const v of g) state.dup.sizeById.set(v.id, v.size || 0);
     renderDuplicatesView();
   }
 
@@ -1934,6 +2393,20 @@
     const stage = $('stage');
     stage.replaceChildren();
     const bar = el('div', 'dup-toolbar');
+
+    const scopeSel = el('select', 'ctrl-select');
+    const oAll = document.createElement('option');
+    oAll.value = 'all'; oAll.textContent = '范围：全部资料库';
+    scopeSel.append(oAll);
+    if (state.lastSourceNav) {
+      const src = state.boot?.sources.find(x => x.id === state.lastSourceNav.source_id);
+      const lbl = state.lastSourceNav.folder ? `${src?.name || '资料源'} / ${state.lastSourceNav.folder}` : (src?.name || '当前资料源');
+      const oCur = document.createElement('option');
+      oCur.value = 'folder'; oCur.textContent = `范围：当前目录 (${lbl})`;
+      scopeSel.append(oCur);
+    }
+    scopeSel.value = (!state.dup.all && state.lastSourceNav) ? 'folder' : 'all';
+    scopeSel.onchange = () => { state.dup.all = scopeSel.value === 'all'; loadDuplicatesView(); };
 
     const precSel = el('select', 'ctrl-select');
     for (const [v, l] of [['seconds', '时长精度：秒'], ['milliseconds', '时长精度：毫秒']]) {
@@ -1952,11 +2425,19 @@
     modeSel.onchange = () => { state.dup.same_resolution = modeSel.value === '1'; loadDuplicatesView(); };
 
     const lowResB = el('button', 'btn subtle', '勾选较低分辨率');
-    lowResB.onclick = () => autoSelectDup(v => (v.width || 0) * (v.height || 0));
+    lowResB.type = 'button';
+    lowResB.onclick = () => autoSelectDup(v => (v.width || 0) * (v.height || 0), 'max');
     const smallB = el('button', 'btn subtle', '勾选较小文件');
-    smallB.onclick = () => autoSelectDup(v => v.size || 0);
-    const delB = el('button', 'btn danger', `🗑 移入回收站 (${state.dup.checked.size})`);
-    delB.disabled = state.dup.checked.size === 0;
+    smallB.type = 'button';
+    smallB.onclick = () => autoSelectDup(v => v.size || 0, 'max');
+    const keepSmallB = el('button', 'btn subtle', '勾选较大文件（留最小）');
+    keepSmallB.type = 'button';
+    keepSmallB.onclick = () => autoSelectDup(v => v.size || 0, 'min');
+
+    const delB = el('button', 'btn danger', '🗑 移入回收站 (0)');
+    delB.type = 'button';
+    state.dup.delBtn = delB;
+    updateDupDeleteButton();
     delB.onclick = async () => {
       const chosen = [];
       for (const g of state.dup.groups) for (const v of g) if (state.dup.checked.has(v.id)) chosen.push({ id: v.id, stamp: v.stamp });
@@ -1964,13 +2445,20 @@
       if (!await confirmModal('移入系统回收站', `将选中的 ${chosen.length} 个重复视频文件移入 Windows 回收站？`, '移入回收站', true)) return;
       try {
         const res = await api('duplicates_trash', { items: chosen });
-        toast(`已移入回收站 ${res.removed} 个文件`);
+        const msg = res.errors?.length
+          ? `已移入回收站 ${res.removed} 个，${res.errors.length} 个失败：${res.errors[0]}`
+          : `已移入回收站 ${res.removed} 个文件`;
+        toast(msg, Boolean(res.errors?.length));
         await refreshAll();
       } catch (err) { toast(err.message, true); }
     };
 
-    bar.append(precSel, modeSel, lowResB, smallB, delB);
+    bar.append(scopeSel, precSel, modeSel, lowResB, smallB, keepSmallB, delB);
     stage.append(bar);
+
+    if (state.dup.missingMediaCount > 0) {
+      stage.append(el('div', 'dup-warning', `⚠ 当前范围有 ${state.dup.missingMediaCount} 个视频尚未解析时长/分辨率，可能未被查重覆盖；接入硬盘后执行一次手动扫描即可补齐。`));
+    }
 
     if (!state.dup.groups.length) {
       const box = el('div', 'empty-state');
@@ -1979,45 +2467,65 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     for (const g of state.dup.groups) {
       const box = el('div', 'dup-group');
       for (const v of g) {
         const row = el('div', 'dup-item');
         const chk = document.createElement('input');
         chk.type = 'checkbox';
+        chk.dataset.dupVid = String(v.id);
         chk.checked = state.dup.checked.has(v.id);
-        chk.onchange = () => { chk.checked ? state.dup.checked.add(v.id) : state.dup.checked.delete(v.id); renderDuplicatesView(); };
+        chk.onchange = () => {
+          chk.checked ? state.dup.checked.add(v.id) : state.dup.checked.delete(v.id);
+          updateDupDeleteButton();
+        };
         const th = el('div', 'tl-thumb');
-        if (v.has_thumb) { const img = document.createElement('img'); img.src = coverUrl(v.id); th.append(img); }
-        else th.textContent = '🎬';
+        if (v.has_thumb) {
+          const img = document.createElement('img');
+          img.loading = 'lazy';
+          img.src = coverUrl(v.id);
+          img.onerror = () => { th.textContent = '🎬'; };
+          th.append(img);
+        } else th.textContent = '🎬';
         const info = el('div', 'tl-info');
         info.append(el('div', 'tl-vname', v.name), el('div', 'tl-sub', `${v.source_name} / ${v.relative_path} · ${v.width}×${v.height} · ${fmtSize(v.size)} · ${(v.ms / 1000).toFixed(1)}s`));
         const pb = el('button', 'btn sm subtle', '▶ 预览');
+        pb.type = 'button';
         pb.onclick = () => playVideo(v.id);
         row.append(chk, th, info, pb);
         box.append(row);
       }
-      stage.append(box);
+      frag.append(box);
     }
+    stage.append(frag);
   }
 
-  function autoSelectDup(scoreFn) {
+  function autoSelectDup(scoreFn, keepMode = 'max') {
     state.dup.checked.clear();
     for (const g of state.dup.groups) {
-      const best = Math.max(...g.map(scoreFn));
+      const scores = g.map(scoreFn);
+      const target = keepMode === 'min' ? Math.min(...scores) : Math.max(...scores);
       let kept = false;
       for (const v of g) {
-        if (!kept && scoreFn(v) === best) { kept = true; continue; }
+        if (!kept && scoreFn(v) === target) { kept = true; continue; }
         state.dup.checked.add(v.id);
       }
     }
-    renderDuplicatesView();
+    for (const chk of document.querySelectorAll('input[data-dup-vid]')) {
+      chk.checked = state.dup.checked.has(Number(chk.dataset.dupVid));
+    }
+    updateDupDeleteButton();
   }
 
-  /* ---------- Actions & Background Tasks ---------- */
+  /* ---------- Actions & Background Tasks (Chained Polling, Dual Tasks) ---------- */
   async function playVideo(id, start_at = null, external = false) {
     try {
-      await api('play_video', { id, start_at, external });
+      const payload = { id, start_at, external };
+      if (!external && ['collection', 'continue', 'favorites', 'tag'].includes(state.nav.kind) && state.videos.length > 1) {
+        payload.playlist_ids = state.videos.slice(0, 500).map(v => v.id);
+      }
+      await api('play_video', payload);
     } catch (err) {
       toast(err.message, true);
     }
@@ -2039,7 +2547,17 @@
     try {
       const res = await api('paste_into', { source_id: state.nav.source_id, folder: state.nav.folder || '' });
       toast(`粘贴完成：${res.count} 项`);
-      await refreshAll();
+      await refreshAll({ preserveScroll: true });
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function removeArchiveVideos(ids) {
+    if (!ids.length) return;
+    if (!await confirmModal('仅从存档移除', `从资料库移除选中的 ${ids.length} 个视频存档？\n硬盘上的原视频文件不会被删除。`, '移除存档', false)) return;
+    try {
+      await api('video_remove_archive', { ids });
+      toast(`已从存档移除 ${ids.length} 个视频`);
+      await refreshAll({ preserveScroll: true });
     } catch (err) { toast(err.message, true); }
   }
 
@@ -2048,8 +2566,11 @@
     if (!await confirmModal('移入系统回收站', `将选中的 ${ids.length} 个视频文件移入 Windows 回收站？`, '移入回收站', true)) return;
     try {
       const res = await api('video_trash', { ids });
-      toast(`已移入回收站 ${res.removed} 个视频`);
-      await refreshAll();
+      const msg = res.errors?.length
+        ? `已移入回收站 ${res.removed} 个，${res.errors.length} 个失败：${res.errors[0]}`
+        : `已移入回收站 ${res.removed} 个视频`;
+      toast(msg, Boolean(res.errors?.length));
+      await refreshAll({ preserveScroll: true });
     } catch (err) { toast(err.message, true); }
   }
 
@@ -2071,81 +2592,109 @@
   async function startThumbs(opts = {}) {
     try {
       await api('thumbs_start', opts);
-      watchTask('thumbs');
+      watchTask('thumbs', opts.video_ids || null);
     } catch (err) { toast(err.message, true); }
   }
 
-  let taskTimer = null;
-  function watchTask(kind) {
-    state.activeTask = kind;
-    $('taskPill').classList.add('show');
-    clearInterval(taskTimer);
+  const taskTimers = { scan: null, thumbs: null };
+  const taskTexts = { scan: '', thumbs: '' };
+
+  function syncTaskPill() {
+    const active = state.tasks.scan || state.tasks.thumbs;
+    $('taskPill').classList.toggle('show', active);
+    if (active) {
+      $('taskText').textContent = [state.tasks.scan ? taskTexts.scan : '', state.tasks.thumbs ? taskTexts.thumbs : ''].filter(Boolean).join(' · ');
+    }
+  }
+
+  function watchTask(kind, targetVideoIds = null) {
+    if (taskTimers[kind]) { clearTimeout(taskTimers[kind]); taskTimers[kind] = null; }
+    state.tasks[kind] = true;
+    syncTaskPill();
+
     const poll = async () => {
       try {
         if (kind === 'scan') {
           const st = await api('scan_status');
           if (st.running) {
-            $('taskText').textContent = `正在扫描 ${st.source_name} · 已找到 ${st.found || 0} 个视频…`;
+            taskTexts.scan = `正在扫描 ${st.source_name} · 已找到 ${st.found || 0} 个视频…`;
+            syncTaskPill();
+            taskTimers.scan = setTimeout(poll, 450);
           } else {
-            clearInterval(taskTimer);
-            $('taskPill').classList.remove('show');
+            state.tasks.scan = false;
+            taskTexts.scan = '';
+            syncTaskPill();
             if (st.error) toast(st.error, true);
             else if (st.summary) toast(`扫描完成：共 ${st.summary.found} 个，新增 ${st.summary.new} 个`);
-            await refreshAll();
+            await refreshAll({ preserveScroll: true });
           }
         } else {
           const st = await api('thumbs_status');
           if (st.running) {
-            $('taskText').textContent = `正在生成封面 ${st.done}/${st.total} · ${st.current || ''}`;
+            taskTexts.thumbs = `正在生成封面 ${st.done}/${st.total} · ${st.current || ''}`;
+            syncTaskPill();
+            taskTimers.thumbs = setTimeout(poll, 450);
           } else {
-            clearInterval(taskTimer);
-            $('taskPill').classList.remove('show');
+            state.tasks.thumbs = false;
+            taskTexts.thumbs = '';
+            syncTaskPill();
             if (st.error) toast(st.error, true);
             else toast(`封面生成完成：新增 ${st.saved || 0} 张`);
-            state.coverBust++;
-            await refreshAll();
+            bumpCovers(targetVideoIds);
+            await refreshAll({ preserveScroll: true, preserveSelection: true });
           }
         }
-      } catch (e) {
-        clearInterval(taskTimer);
-        $('taskPill').classList.remove('show');
+      } catch (_) {
+        state.tasks[kind] = false;
+        taskTexts[kind] = '';
+        syncTaskPill();
       }
     };
     poll();
-    taskTimer = setInterval(poll, 450);
   }
 
   $('taskCancelBtn').onclick = () => {
-    if (state.activeTask === 'scan') api('scan_cancel');
-    else if (state.activeTask === 'thumbs') api('thumbs_cancel');
+    if (state.tasks.scan) api('scan_cancel').catch(() => {});
+    if (state.tasks.thumbs) api('thumbs_cancel').catch(() => {});
   };
 
   /* ---------- Navigation & Refresh ---------- */
+  async function refreshBootstrap() {
+    state.boot = await api('bootstrap');
+    renderSidebar();
+    renderTopbar();
+  }
+
   async function openFolderNav(sid, folder) {
     state.expandedSources.add(sid);
     await api('folder_open', { source_id: sid, folder }).catch(() => {});
     await navigate({ kind: 'source', source_id: sid, folder });
   }
 
-  async function navigate(nav) {
+  async function navigate(nav, { restoreScroll = false } = {}) {
+    if (state.drawerDirty) await flushDetailDrawer();
+    state.scrollMemory.set(navScrollKey(state.nav), $('stage').scrollTop);
     state.nav = nav;
+    if (nav.kind !== 'source') state.scopedTags = null;
     renderTopbar();
     renderSidebar();
     if (nav.kind === 'milk') await loadMilkView();
     else if (nav.kind === 'duplicates') await loadDuplicatesView();
     else if (nav.kind === 'mobile_share') await loadShareView();
-    else await loadCatalog();
+    else await loadCatalog({ restoreScroll });
   }
 
-  async function refreshAll() {
+  async function refreshAll({ preserveScroll = false, preserveSelection = false } = {}) {
     state.boot = await api('bootstrap');
     renderSidebar();
     renderTopbar();
     if (state.nav.kind === 'milk') await loadMilkView();
     else if (state.nav.kind === 'duplicates') await loadDuplicatesView();
     else if (state.nav.kind === 'mobile_share') await loadShareView();
-    else await loadCatalog();
-    if (state.drawerOpen && state.detailVideoId) loadDetailDrawer(state.detailVideoId);
+    else await loadCatalog({ preserveScroll, preserveSelection });
+    if (state.drawerOpen && state.detailVideoId && !state.drawerDirty) {
+      await loadDetailDrawer(state.detailVideoId, { force: true });
+    }
   }
 
   /* ---------- Wire Controls & Shortcuts ---------- */
@@ -2165,21 +2714,29 @@
   $('navMilk').onclick = () => navigate({ kind: 'milk' });
   $('navDup').onclick = () => navigate({ kind: 'duplicates' });
   $('addSourceBtn').onclick = () => openSourceModal();
-  $('addColBtn').onclick = async () => {
+  $('addColBtn').onclick = () => runAction(async () => {
     const name = await promptModal('新建专题', '将不同硬盘的视频整理到同一课程路线。', '', '输入专题名称', '创建');
     if (name && name.trim()) {
       const res = await api('collection_new', { name: name.trim() });
       toast('专题已创建');
+      await refreshBootstrap();
       await navigate({ kind: 'collection', collection_id: res.id });
     }
-  };
+  });
   $('mobileLinkBtn').onclick = () => navigate({ kind: 'mobile_share' });
   $('backupBtn').onclick = openBackupModal;
 
   $('upBtn').onclick = () => {
     if (state.nav.kind === 'source' && state.nav.folder) {
       const parent = state.nav.folder.includes('/') ? state.nav.folder.slice(0, state.nav.folder.lastIndexOf('/')) : '';
-      navigate({ kind: 'source', source_id: state.nav.source_id, folder: parent });
+      navigate({ kind: 'source', source_id: state.nav.source_id, folder: parent }, { restoreScroll: true });
+    } else if (state.nav.kind === 'favorites' && state.favTreeMode && state.nav.source_id != null) {
+      if (state.nav.folder) {
+        const parent = state.nav.folder.includes('/') ? state.nav.folder.slice(0, state.nav.folder.lastIndexOf('/')) : '';
+        navigate({ kind: 'favorites', source_id: state.nav.source_id, folder: parent }, { restoreScroll: true });
+      } else {
+        navigate({ kind: 'favorites' }, { restoreScroll: true });
+      }
     }
   };
 
@@ -2205,7 +2762,7 @@
     const sid = state.nav.kind === 'source' ? state.nav.source_id : (state.boot?.sources[0]?.id ?? null);
     const items = [];
     if (sid != null) {
-      items.push({ label: '🔄 手动扫描当前资料源', fn: () => startScan(sid) });
+      items.push({ label: '🔄 手动扫描当前资料源 (F5)', fn: () => startScan(sid) });
       items.push({ label: '🖼 补充缺失视频封面', fn: () => startThumbs({ source_id: sid }) });
     } else {
       items.push({ label: '🖼 补充全部缺失封面', fn: () => startThumbs({}) });
@@ -2214,62 +2771,101 @@
     showCtx(rect.left, rect.bottom + 6, items);
   };
 
-  $('selBar').addEventListener('click', async e => {
+  $('selBar').addEventListener('click', e => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
-    const act = btn.dataset.act;
-    const ids = selectedVideoIds();
-    const folders = selectedFolders();
-    if (act === 'clear') { state.selected.clear(); updateSelectionUI(); return; }
-    if (act === 'like') { await api('batch_favorite', { ids, folders, add: true }); toast('已标记为喜欢'); await refreshAll(); }
-    else if (act === 'tags') openTagPickerModal(ids, folders, [], false);
-    else if (act === 'col_remove' && ids.length) await removeFromCurrentCollection(ids);
-    else if (act === 'trash') trashSelectedVideos(ids);
-    else if (act === 'state' && ids.length) {
-      openModal((card, close) => {
-        card.append(el('h3', '', `设置学习状态 (${ids.length} 个视频)`));
-        const row = el('div', 'd-btn-row');
-        for (const s of ['未学', '在学', '已学']) {
-          const b = el('button', 'btn', s);
-          b.style.flex = '1';
-          b.onclick = async () => { await api('batch_state', { ids, state: s }); close(); toast('学习状态已更新'); await refreshAll(); };
-          row.append(b);
-        }
-        card.append(row);
-      });
-    } else if (act === 'col' && ids.length) {
-      const cols = state.boot?.collections || [];
-      if (!cols.length) { toast('请先在左侧新建一个专题'); return; }
-      openModal((card, close) => {
-        card.append(el('h3', '', `加入专题 (${ids.length} 个视频)`));
-        const list = el('div', 'tl-list');
-        for (const c of cols) {
-          const b = el('button', 'btn subtle', `📚 ${c.name} (${c.count})`);
-          b.style.justifyContent = 'flex-start';
-          b.onclick = async () => { await api('collection_add', { collection_id: c.id, ids }); close(); toast(`已加入专题「${c.name}」`); await refreshAll(); };
-          list.append(b);
-        }
-        card.append(list);
-      });
-    }
+    runAction(async () => {
+      const act = btn.dataset.act;
+      const ids = selectedVideoIds();
+      const folders = selectedFolders();
+      if (act === 'clear') { state.selected.clear(); updateSelectionUI(); return; }
+      if (act === 'like') { await api('batch_favorite', { ids, folders, add: true }); toast('已标记为喜欢'); await refreshAll({ preserveScroll: true, preserveSelection: true }); }
+      else if (act === 'unlike') { await api('batch_favorite', { ids, folders, add: false }); toast('已取消喜欢'); await refreshAll({ preserveScroll: true, preserveSelection: true }); }
+      else if (act === 'tags') openTagPickerModal(ids, folders, [], false);
+      else if (act === 'col_remove' && ids.length) await removeFromCurrentCollection(ids);
+      else if (act === 'remove_archive' && ids.length) await removeArchiveVideos(ids);
+      else if (act === 'trash' && ids.length) await trashSelectedVideos(ids);
+      else if (act === 'state' && ids.length) {
+        openModal((card, close) => {
+          card.append(el('h3', '', `设置学习状态 (${ids.length} 个视频)`));
+          const row = el('div', 'd-btn-row');
+          for (const s of ['未学', '在学', '已学']) {
+            const b = el('button', 'btn', s);
+            b.type = 'button';
+            b.style.flex = '1';
+            b.onclick = () => runAction(async () => { await api('batch_state', { ids, state: s }); close(); toast('学习状态已更新'); await refreshAll({ preserveScroll: true, preserveSelection: true }); });
+            row.append(b);
+          }
+          card.append(row);
+        });
+      } else if (act === 'col' && ids.length) {
+        const cols = state.boot?.collections || [];
+        if (!cols.length) { toast('请先在左侧新建一个专题'); return; }
+        openModal((card, close) => {
+          card.append(el('h3', '', `加入专题 (${ids.length} 个视频)`));
+          const list = el('div', 'tl-list');
+          for (const c of cols) {
+            const b = el('button', 'btn subtle', `📚 ${c.name} (${c.count})`);
+            b.type = 'button';
+            b.style.justifyContent = 'flex-start';
+            b.onclick = () => runAction(async () => { await api('collection_add', { collection_id: c.id, ids }); close(); toast(`已加入专题「${c.name}」`); await refreshAll({ preserveScroll: true, preserveSelection: true }); });
+            list.append(b);
+          }
+          card.append(list);
+        });
+      }
+    });
   });
 
+  function moveSelectionByArrow(key) {
+    if (!state.catalogItems.length) return;
+    let step = 1;
+    if (key === 'ArrowLeft') step = -1;
+    else if (key === 'ArrowRight') step = 1;
+    else if (key === 'ArrowUp' || key === 'ArrowDown') {
+      if (state.viewMode === 'list') {
+        step = key === 'ArrowUp' ? -1 : 1;
+      } else {
+        const grid = $('stage').querySelector('.grid');
+        const cols = grid ? Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').length) : 4;
+        step = key === 'ArrowUp' ? -cols : cols;
+      }
+    }
+    const keys = state.catalogItems.map(it => it.key);
+    let idx = state.lastSelectedKey ? keys.indexOf(state.lastSelectedKey) : -1;
+    idx = idx < 0 ? 0 : Math.max(0, Math.min(keys.length - 1, idx + step));
+    const nextKey = keys[idx];
+    state.selected.clear();
+    state.selected.add(nextKey);
+    state.lastSelectedKey = nextKey;
+    updateSelectionUI();
+    state.nodeByKey.get(nextKey)?.scrollIntoView({ block: 'nearest' });
+  }
+
   document.addEventListener('keydown', e => {
+    if (isModalOpen()) return;
     const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.drawerOpen && state.drawerSaveFn) {
+      e.preventDefault();
+      runAction(() => state.drawerSaveFn({ silent: false }));
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       $('searchInput').focus();
       $('searchInput').select();
       return;
     }
+    if (e.key === 'F5') {
+      e.preventDefault();
+      const sid = state.nav.kind === 'source' ? state.nav.source_id : (state.boot?.sources[0]?.id ?? null);
+      if (sid != null) startScan(sid);
+      return;
+    }
     if (inInput) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
       e.preventDefault();
-      if (state.catalogItems.length) {
-        for (const it of state.catalogItems) state.selected.add(it.key);
-      } else {
-        for (const n of document.querySelectorAll('[data-key]')) state.selected.add(n.dataset.key);
-      }
+      for (const it of state.catalogItems) state.selected.add(it.key);
       updateSelectionUI();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && state.selected.size) {
       e.preventDefault(); copySelection(false);
@@ -2281,37 +2877,48 @@
       e.preventDefault(); $('upBtn').click();
     } else if (e.key === 'Delete' && selectedVideoIds().length) {
       e.preventDefault(); trashSelectedVideos(selectedVideoIds());
+    } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key) && !['milk', 'duplicates', 'mobile_share'].includes(state.nav.kind)) {
+      e.preventDefault(); moveSelectionByArrow(e.key);
     } else if (e.key === 'Enter' && state.selected.size === 1) {
       const [only] = state.selected;
-      if (only.startsWith('v:')) playVideo(Number(only.slice(2)));
+      if (only.startsWith('v:')) {
+        playVideo(Number(only.slice(2)));
+      } else if (only.startsWith('f:')) {
+        const found = state.catalogItems.find(it => it.key === only);
+        if (found) openFolderItem(found.data);
+      }
     }
   });
 
-  // Live push hook from libmpv Dark Cinema Player worker!
+  // Live push hook from libmpv Dark Cinema Player worker and embedded Mobile LAN Share!
   window.onNativeEvent = ev => {
     if (!ev) return;
     if (ev.event === 'changed') {
-      if (ev.kind === 'cover') state.coverBust++;
-      refreshAll();
+      if (ev.kind === 'cover') bumpCovers(ev.video_id ? [ev.video_id] : null);
+      runAction(() => refreshAll({ preserveScroll: true, preserveSelection: true }));
     } else if (ev.event === 'error' && ev.message) {
       toast(ev.message, true);
     }
   };
 
-  // Auto-sync phone/Android milk records every 4 seconds while viewing Milk dashboard
-  setInterval(async () => {
-    if (state.nav.kind !== 'milk' || document.hidden) return;
-    try {
-      const res = await api('milk_signature');
-      const sigStr = JSON.stringify(res.sig);
-      if (state.milk.sig && state.milk.sig !== sigStr) {
-        state.milk.sig = sigStr;
-        await loadMilkView();
-      } else {
-        state.milk.sig = sigStr;
-      }
-    } catch (_) {}
-  }, 4000);
+  // Chained auto-sync poller for Milk dashboard (no overlapping in-flight requests)
+  (function scheduleMilkPoll() {
+    setTimeout(async () => {
+      try {
+        if (state.nav.kind === 'milk' && !document.hidden) {
+          const res = await api('milk_signature');
+          const sigStr = JSON.stringify(res.sig);
+          if (state.milk.sig && state.milk.sig !== sigStr) {
+            state.milk.sig = sigStr;
+            await loadMilkView();
+          } else {
+            state.milk.sig = sigStr;
+          }
+        }
+      } catch (_) {}
+      scheduleMilkPoll();
+    }, 4000);
+  })();
 
   // Boot!
   applyTheme(state.theme);

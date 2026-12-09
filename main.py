@@ -159,11 +159,13 @@ def main():
                 return 0
 
         if not args.classic:
+            run_desktop = None
             try:
                 from xueji.web_desktop import run_desktop
-                return run_desktop(data_dir)
             except ImportError:
-                pass
+                run_desktop = None
+            if run_desktop is not None:
+                return run_desktop(data_dir)
         return _run_classic_tk(data_dir)
     except Exception as exc:
         log = data_dir / 'error.log'

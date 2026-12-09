@@ -66,6 +66,10 @@ final class UiUtils {
     }
 
     static void applyImmersiveSystemBars(Activity activity, boolean immersive) {
+        applyImmersiveSystemBars(activity, immersive, false);
+    }
+
+    static void applyImmersiveSystemBars(Activity activity, boolean immersive, boolean darkBars) {
         try {
             Window w = activity.getWindow();
             if (w == null) return;
@@ -80,6 +84,8 @@ final class UiUtils {
             if (Build.VERSION.SDK_INT >= 30) {
                 if (immersive) {
                     w.setDecorFitsSystemWindows(false);
+                } else if (Build.VERSION.SDK_INT < 35) {
+                    w.setDecorFitsSystemWindows(true);
                 }
                 WindowInsetsController ctrl = w.getInsetsController();
                 if (ctrl != null) {
@@ -88,6 +94,9 @@ final class UiUtils {
                         ctrl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
                     } else {
                         ctrl.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                        ctrl.setSystemBarsAppearance(
+                                darkBars ? 0 : WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
                     }
                 }
             } else {
@@ -98,7 +107,7 @@ final class UiUtils {
                                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                                 | View.SYSTEM_UI_FLAG_FULLSCREEN
                                 | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
-                        : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+                        : (darkBars ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR));
             }
         } catch (Throwable ignored) {
         }

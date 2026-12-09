@@ -1,8 +1,8 @@
-import ctypes
 from datetime import datetime, timedelta
-import os
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+
+from .win32_ui import apply_tk_titlebar_dark
 
 _DARK_BG = '#0D1117'
 _DARK_PANEL = '#141A24'
@@ -14,18 +14,7 @@ _DARK_SELECT_BG = '#263459'
 
 
 def _set_tk_dark_titlebar(window):
-    if os.name != 'nt':
-        return
-    try:
-        window.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
-        val = ctypes.c_int(1)
-        dwm = ctypes.windll.dwmapi
-        for attr in (20, 19):
-            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
-                break
-    except (OSError, AttributeError, tk.TclError):
-        pass
+    apply_tk_titlebar_dark(window, True)
 
 
 class Form(tk.Toplevel):
@@ -63,8 +52,14 @@ class Form(tk.Toplevel):
         self.update_idletasks()
         if self.dark:
             _set_tk_dark_titlebar(self)
-        x = self.master.winfo_rootx() + max(0, (self.master.winfo_width() - self.winfo_reqwidth()) // 2)
-        y = self.master.winfo_rooty() + max(0, (self.master.winfo_height() - self.winfo_reqheight()) // 2)
+        req_w = self.winfo_reqwidth()
+        req_h = self.winfo_reqheight()
+        scr_w = self.winfo_screenwidth()
+        scr_h = self.winfo_screenheight()
+        x = self.master.winfo_rootx() + max(0, (self.master.winfo_width() - req_w) // 2)
+        y = self.master.winfo_rooty() + max(0, (self.master.winfo_height() - req_h) // 2)
+        x = max(0, min(x, max(0, scr_w - req_w)))
+        y = max(0, min(y, max(0, scr_h - req_h)))
         self.geometry(f'+{x}+{y}')
         self.deiconify()
         self.grab_set()

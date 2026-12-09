@@ -1,4 +1,6 @@
 """Read-only video decoding. FFmpeg writes PNG bytes to stdout, never to disk."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -6,6 +8,8 @@ import subprocess
 import sys
 import time
 import zlib
+
+from .paths import resolve_video
 
 WIDTH, HEIGHT = 256, 144
 MAX_IMAGE_BYTES = 512 * 1024
@@ -31,7 +35,7 @@ def find_ffmpeg():
         if bundled.is_file():
             _FFMPEG_CACHE[cache_key] = bundled
             return bundled
-        raise FileNotFoundError('未找到内置视频缩略图组件，请使用完整的新版 EXE。')
+        raise FileNotFoundError('未找到内置视频缩略图组件，请使用完整的学迹程序包。')
     project = Path(__file__).resolve().parents[1]
     for pattern in (
         project / '.build' / 'ffmpeg.exe',
@@ -48,7 +52,7 @@ def find_ffmpeg():
         found = Path(installed)
         _FFMPEG_CACHE[cache_key] = found
         return found
-    raise FileNotFoundError('未找到视频缩略图组件，请使用完整的新版 EXE。')
+    raise FileNotFoundError('未找到视频缩略图组件，请使用完整的学迹程序包。')
 
 
 def validate_png(data):
@@ -90,7 +94,7 @@ def validate_png(data):
         raise ValueError('缩略图像素不完整。')
 
 
-def extract_frame(path, cancelled=lambda: False, timeout=12, *, still=False):
+def extract_frame(path, cancelled=lambda: False, timeout=12, *, still=False, duration=None):
     if cancelled():
         raise ThumbnailCancelled()
     path = Path(path)
@@ -98,7 +102,13 @@ def extract_frame(path, cancelled=lambda: False, timeout=12, *, still=False):
         raise FileNotFoundError('视频暂不可用，请接入资料硬盘。')
     executable = find_ffmpeg()
     still_bytes = path.read_bytes() if (still and '%' in str(path)) else None
-    for seek in (('0',) if still else ('5', '0')):
+    if still:
+        seeks = ('0',)
+    elif duration is not None and 0 < float(duration) < 6.0:
+        seeks = ('0',)
+    else:
+        seeks = ('5', '0')
+    for seek in seeks:
         if cancelled():
             raise ThumbnailCancelled()
         if still_bytes is not None:
@@ -142,3 +152,80 @@ def extract_frame(path, cancelled=lambda: False, timeout=12, *, still=False):
                 except subprocess.TimeoutExpired:
                     pass
     raise ValueError('未能读取视频画面，可能是格式不支持或文件损坏。')
+
+
+def extract_job_frame(job, cancelled=lambda: False):
+    """Safely resolve a thumbnail job, verify file freshness, and decode one frame."""
+    if cancelled():
+        raise ThumbnailCancelled()
+    try:
+        target = resolve_video(job['root'], job['relative_path'])
+    except (ValueError, OSError):
+        return None
+    if not target.is_file():
+        return None
+    try:
+        st = target.stat()
+    except OSError:
+        return None
+    if st.st_size != job['size'] or st.st_mtime != job['modified']:
+        return None
+    dur = job.get('duration')
+    return extract_frame(target, cancelled=cancelled, duration=dur if dur else None)
+
+
+def run_thumbnail_batch(jobs, save_fn, *, cancelled=lambda: False, on_progress=None, max_workers=None):
+    """Run FFmpeg thumbnail extraction concurrently and invoke save_fn(job, img) on the calling thread."""
+    if not jobs:
+        return 0, 0
+    workers = max_workers or min(4, max(1, (os.cpu_count() or 2) // 2), len(jobs))
+    saved = 0
+    skipped = 0
+    done = 0
+
+    def _work(job):
+        try:
+            return job, extract_job_frame(job, cancelled=cancelled), None
+        except ThumbnailCancelled as exc:
+            return job, None, exc
+        except Exception:
+            return job, None, None
+
+    if workers <= 1:
+        for job in jobs:
+            if cancelled():
+                break
+            if on_progress:
+                on_progress(done, saved, skipped, job['name'])
+            _, img, err = _work(job)
+            if isinstance(err, ThumbnailCancelled) or cancelled():
+                break
+            if img is not None and save_fn(job, img):
+                saved += 1
+            else:
+                skipped += 1
+            done += 1
+            if on_progress:
+                on_progress(done, saved, skipped, job['name'])
+        return saved, skipped
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_work, job) for job in jobs]
+        for fut in as_completed(futures):
+            if cancelled():
+                for f in futures:
+                    f.cancel()
+                break
+            job, img, err = fut.result()
+            if isinstance(err, ThumbnailCancelled) or cancelled():
+                for f in futures:
+                    f.cancel()
+                break
+            if img is not None and save_fn(job, img):
+                saved += 1
+            else:
+                skipped += 1
+            done += 1
+            if on_progress:
+                on_progress(done, saved, skipped, job['name'])
+    return saved, skipped

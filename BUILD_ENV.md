@@ -11,7 +11,7 @@
 | 成品 | 路径 | 生成脚本 |
 |---|---|---|
 | PC 桌面端（WebView2 + libmpv + FFmpeg + 内置局域网共享，`--onedir` 秒开） | `dist\XueJi\XueJi.exe` | `powershell -ExecutionPolicy Bypass -File build.ps1` |
-| 电脑手机连接端（可选独立小工具） | `mobile\XueJi-Android-Link.exe` | `powershell -ExecutionPolicy Bypass -File mobile\build-link.ps1` |
+| 电脑手机连接端（可选独立小工具） | `dist\XueJi-Android-Link-2.0.0.exe` | `powershell -ExecutionPolicy Bypass -File mobile\build-link.ps1` |
 | Android 原生客户端（LibVLC，`2.0.0`） | `mobile\XueJi-Android.apk` | `powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1` |
 
 全部环境就绪后，项目根目录下的 `.build\` 应满足以下关键文件全部存在：
@@ -129,7 +129,7 @@ Expand-Archive -Path '.build\downloads\libvlc-all-3.7.8.zip' -DestinationPath '.
 Remove-Item '.build\downloads' -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
-> **签名密钥提醒**：首次运行 `mobile\build-apk.ps1` 时，如果 `.build\android\xueji-mobile.jks` 不存在，脚本会自动生成一把新的本地签名密钥并把随机密码保存到 `.build\android\keystore.pass`。如果手机上之前装过**另一台电脑**签名的 `XueJi-Android.apk`，覆盖安装会报签名不一致，**先卸载旧版再装新版**（或把原电脑的 `.build\android\xueji-mobile.jks` 及密码拷过来）即可。
+> **签名密钥提醒**：首次运行 `mobile\build-apk.ps1` 时，如果 `.build\android\xueji-mobile.jks` 不存在，脚本会自动生成一把新的本地签名密钥并把随机密码保存到 `.build\android\keystore.pass`。若已从旧电脑拷入 `.build\android\xueji-mobile.jks`，请务必同时配置环境变量 `$env:XUEJI_APK_KEYSTORE_PASS` 或将密码写入 `.build\android\keystore.pass`（脚本不再内置默认弱密码）。如果手机上之前装过**另一台电脑**签名的 `XueJi-Android.apk`，覆盖安装会报签名不一致，**先卸载旧版再装新版**即可。
 
 ---
 
@@ -159,8 +159,8 @@ Remove-Item '.build\downloads' -Recurse -Force -ErrorAction SilentlyContinue
 ### 5.1 运行全量单元测试
 
 ```powershell
-$env:TCL_LIBRARY = (Resolve-Path '.build\tcl\tcl8.6').Path
-$env:TK_LIBRARY  = (Resolve-Path '.build\tcl\tk8.6').Path
+if (Test-Path '.build\tcl\tcl8.6') { $env:TCL_LIBRARY = (Resolve-Path '.build\tcl\tcl8.6').Path }
+if (Test-Path '.build\tcl\tk8.6')  { $env:TK_LIBRARY  = (Resolve-Path '.build\tcl\tk8.6').Path }
 .build\venv\Scripts\python.exe -m compileall -q xueji mobile tools tests main.py
 .build\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
@@ -171,7 +171,7 @@ $env:TK_LIBRARY  = (Resolve-Path '.build\tcl\tk8.6').Path
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-> 默认使用 `--onedir` 目录版，双击 `run.cmd` 无需解压临时目录即可 0.5 秒内瞬开（如需单文件版可加 `-OneFile`）。若刚跑完单元测试，可加 `-SkipTests` 跳过重复单测直接打包：`powershell -ExecutionPolicy Bypass -File build.ps1 -SkipTests`。
+> 默认使用增量 `--onedir` 目录版，双击 `run.cmd` 无需解压临时目录即可 0.5 秒内瞬开（加 `-Clean` 强制清缓存重编，加 `-OneFile` 打单文件版）。若刚跑完单元测试，可加 `-SkipTests` 跳过重复单测直接打包：`powershell -ExecutionPolicy Bypass -File build.ps1 -SkipTests`。
 
 成品独立自检（不触碰真实资料库）：
 
@@ -185,7 +185,7 @@ Remove-Item '.build\smoke-packaged.json' -ErrorAction SilentlyContinue
 
 预期输出：`EXIT=0` 且 `"ok": true`。
 
-### 5.3 编译电脑手机连接端（`mobile\XueJi-Android-Link.exe`）
+### 5.3 编译电脑手机连接端（`dist\XueJi-Android-Link-<版本>.exe`）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File mobile\build-link.ps1
@@ -194,10 +194,11 @@ powershell -ExecutionPolicy Bypass -File mobile\build-link.ps1
 ### 5.4 编译 Android 客户端（`mobile\XueJi-Android.apk`）
 
 ```powershell
+# 默认仅打包现代手机常用的 arm64-v8a（体积更小）；如需同时兼容旧 32 位设备可加 -AllAbis
 powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1
 ```
 
-预期末尾输出 `Built successfully: ...\mobile\XueJi-Android.apk (~43 MB)` 且 `apksigner verify` 通过。
+预期末尾输出 `Built successfully: ...\mobile\XueJi-Android.apk` 且 `apksigner verify` 通过。
 
 ---
 

@@ -307,6 +307,7 @@ class WebDesktopTests(unittest.TestCase):
             root.destroy()
 
     def test_cinema_slider_widget_updates_and_markers(self):
+        from xueji.web_desktop import DesktopBridge
         root = tk.Tk()
         root.withdraw()
         try:
@@ -317,6 +318,160 @@ class WebDesktopTests(unittest.TestCase):
             self.assertEqual(len(slider._markers), 3)
         finally:
             root.destroy()
+        self.assertIsNotNone(DesktopBridge)
+
+    def test_security_guards_boot_nonce_host_origin_and_content_type(self):
+        import threading
+        self.server.boot_nonce = secrets.token_hex(24)
+        self.server.session_cookie = secrets.token_hex(24)
+        self.server.auth_lock = threading.Lock()
+        self.server.server_address = ('127.0.0.1', 12345)
+
+        # Bad Host rejected (DNS rebinding guard)
+        st, _, _ = self.request('GET', '/', headers={'Host': 'evil.com:12345'})
+        self.assertEqual(st, 403)
+
+        # Unauthenticated GET / rejected
+        st, _, _ = self.request('GET', '/')
+        self.assertEqual(st, 403)
+
+        # One-time boot nonce exchanges for HttpOnly SameSite=Strict cookie; replay rejected
+        nonce = self.server.boot_nonce
+        st, hdrs, _ = self.request('GET', f'/?boot={nonce}')
+        self.assertEqual(st, 302)
+        sc = hdrs.get('Set-Cookie', '')
+        self.assertIn('xueji_sid=', sc)
+        self.assertIn('HttpOnly', sc)
+        self.assertIn('SameSite=Strict', sc)
+        cookie_hdr = sc.split(';', 1)[0]
+
+        st_replay, _, _ = self.request('GET', f'/?boot={nonce}')
+        self.assertEqual(st_replay, 403)
+
+        # Authenticated GET / returns security headers
+        st, hdrs, _ = self.request('GET', '/', headers={'Cookie': cookie_hdr})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get('X-Frame-Options'), 'DENY')
+        self.assertIn("default-src 'self'", hdrs.get('Content-Security-Policy', ''))
+
+        # Cross-origin Origin / Sec-Fetch-Site rejected on POST /api
+        base_hdrs = {
+            'Cookie': cookie_hdr,
+            'X-XueJi-Token': self.server.token,
+            'Content-Type': 'application/json',
+        }
+        st, _, _ = self.request('POST', '/api', b'{"op":"bootstrap"}', {**base_hdrs, 'Origin': 'https://evil.test'})
+        self.assertEqual(st, 403)
+        st, _, _ = self.request('POST', '/api', b'{"op":"bootstrap"}', {**base_hdrs, 'Sec-Fetch-Site': 'cross-site'})
+        self.assertEqual(st, 403)
+
+        # Non-JSON Content-Type rejected with 415
+        st, _, _ = self.request('POST', '/api', b'{"op":"bootstrap"}', {**base_hdrs, 'Content-Type': 'text/plain'})
+        self.assertEqual(st, 415)
+
+        # Malformed JSON and missing required key -> 400
+        st, _, _ = self.request('POST', '/api', b'{bad-json', base_hdrs)
+        self.assertEqual(st, 400)
+        st, _, _ = self.request('POST', '/api', b'{"op":"video_detail"}', base_hdrs)
+        self.assertEqual(st, 400)
+
+    def test_copy_paths_traversal_batch_ops_favorite_tree_and_partial_errors(self):
+        # copy_paths must reject directory traversal and absolute paths
+        for bad in ('../secret.mp4', 'Unit1/../../etc/passwd', str(self.base / 'outside.mp4')):
+            st, err = self.api('copy_paths', {'source_id': self.sid, 'folders': [bad]})
+            self.assertEqual(st, 400, bad)
+            self.assertIn('error', err)
+
+        # share_start must reject arbitrary non-LAN IP
+        st, err = self.api('share_start', {'host': '8.8.8.8'})
+        self.assertEqual(st, 400)
+        self.assertIn('error', err)
+
+        # batch_tags replace, batch_favorite like/unlike, folder_pin, folder_open, video_picker
+        st, _ = self.api('batch_tags', {'ids': [self.vid1, self.vid2], 'tags': ['A', 'B'], 'replace': True})
+        self.assertEqual(st, 200)
+        st, d1 = self.api('video_detail', {'id': self.vid1})
+        self.assertEqual(d1['tags'], ['A', 'B'])
+
+        st, _ = self.api('batch_favorite', {'ids': [self.vid1], 'add': True})
+        self.assertEqual(st, 200)
+        st, ft_root = self.api('list', {'favorite': True, 'favorite_tree': True})
+        self.assertEqual(st, 200)
+        self.assertTrue(ft_root['favorite_tree'])
+        self.assertEqual(len(ft_root['folders']), 1)
+        st, ft_src = self.api('list', {'favorite': True, 'favorite_tree': True, 'source_id': self.sid})
+        self.assertEqual([f['name'] for f in ft_src['folders']], ['Unit1'])
+        st, ft_leaf = self.api('list', {'favorite': True, 'favorite_tree': True, 'source_id': self.sid, 'folder': 'Unit1'})
+        self.assertEqual([v['id'] for v in ft_leaf['videos']], [self.vid1])
+
+        st, _ = self.api('batch_favorite', {'ids': [self.vid1], 'add': False})
+        self.assertEqual(st, 200)
+        st, _ = self.api('folder_pin', {'source_id': self.sid, 'folder': 'Unit1', 'value': True})
+        self.assertEqual(st, 200)
+        st, _ = self.api('folder_open', {'source_id': self.sid, 'folder': 'Unit1'})
+        self.assertEqual(st, 200)
+
+        st, picker = self.api('video_picker', {'q': 'hd'})
+        self.assertEqual(st, 200)
+        self.assertEqual([v['id'] for v in picker['videos']], [self.vid2])
+
+        # duplicates_trash rejects wrong stamp
+        st, err = self.api('duplicates_trash', {'items': [{'id': self.vid1, 'stamp': [0, 0, 'bad']}]})
+        self.assertEqual(st, 400)
+        self.assertIn('error', err)
+
+        # video_remove_archive removes DB record without deleting disk file
+        st, res = self.api('video_remove_archive', {'ids': [self.vid2]})
+        self.assertEqual(st, 200)
+        self.assertEqual(res['removed'], 1)
+        self.assertTrue(self.clip2.is_file())
+
+        # video_trash reports partial errors cleanly when one item fails and one succeeds
+        def selective_trash(path):
+            p = Path(path)
+            if p.name == 'intro.mp4':
+                p.unlink()
+        with patch('send2trash.win.modern.send2trash', side_effect=selective_trash):
+            st, res = self.api('video_trash', {'ids': [self.vid1, 999999]})
+        self.assertEqual(st, 200)
+        self.assertEqual(res['removed'], 1)
+        self.assertEqual(len(res['errors']), 1)
+        self.assertFalse(self.clip1.exists())
+
+    def test_desktop_bridge_relink_export_and_restore(self):
+        from xueji.web_desktop import DesktopBridge
+        import sys
+        fake_webview = SimpleNamespace(FileDialog=SimpleNamespace(OPEN=1, SAVE=2, FOLDER=3))
+        bridge = DesktopBridge(self.controller)
+        moved = self.src / 'Unit1' / 'intro_renamed.mp4'
+        moved.write_bytes(b'12345')
+        outside = self.base / 'outside.mp4'
+        outside.write_bytes(b'999')
+
+        with patch.dict(sys.modules, {'webview': fake_webview}):
+            # Outside source root rejected
+            bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: [str(outside)])
+            res_bad = bridge.relink_video(self.vid1)
+            self.assertIn('error', res_bad)
+
+            # Valid relink succeeds
+            bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: [str(moved)])
+            res_ok = bridge.relink_video(self.vid1)
+            self.assertTrue(res_ok.get('ok'))
+            self.assertEqual(res_ok['relative_path'], 'Unit1/intro_renamed.mp4')
+
+            # Export and restore backup
+            bk = self.base / 'bridge_export.xueji'
+            bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: str(bk))
+            exp = bridge.export_backup()
+            self.assertTrue(exp.get('ok'))
+            self.assertTrue(bk.is_file())
+
+            bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: [str(bk)])
+            with patch.object(self.controller, 'quiesce_workers', wraps=self.controller.quiesce_workers) as qmock:
+                rst = bridge.restore_backup()
+            self.assertTrue(rst.get('ok'))
+            qmock.assert_called_once()
 
 
 if __name__ == '__main__':

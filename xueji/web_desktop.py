@@ -1,9 +1,8 @@
 """Modern WebView2 desktop shell backend, native dialog bridge, and libmpv IPC controller."""
-from contextlib import closing
-import ctypes
 from datetime import datetime
 import hashlib
 import hmac
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -15,18 +14,42 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .duplicates import Candidate, candidates as find_duplicates
+from .catalog_service import (
+    StorePool,
+    build_milk_stats_payload,
+    coerce_recorded_at,
+    enrich_videos,
+    scan_duplicates_payload,
+    sort_videos,
+)
+from .duplicates import Candidate
 from .favorites import favorite_nodes
 from .file_ops import copy_paths, paste_files
-from .paths import normalize_relative, resolve_video
+from .paths import has_reparse_component, normalize_relative, resolve_video
+from .prefs import load_prefs, record_recent_played, safe_int, save_prefs
 from .recycle import remove_candidate
 from .scanner import ScanCancelled, VIDEO_EXTENSIONS, scan
 from .store import STATES, Store
-from .thumbnails import ThumbnailCancelled, extract_frame
+from .thumbnails import run_thumbnail_batch
+from .win32_ui import ProcessJob, apply_webview_titlebar_dark
+
+_HTML_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+_STATIC_LOCK = threading.Lock()
+_STATIC_CACHE = {}
 
 
 def _ui_dir():
@@ -34,40 +57,54 @@ def _ui_dir():
     return base / 'xueji' / 'desktop_ui'
 
 
-def _prefs_path(db_path):
-    return Path(db_path).parent / 'ui-prefs.json'
+def _read_static_asset(filename):
+    path = _ui_dir() / filename
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    with _STATIC_LOCK:
+        cached = _STATIC_CACHE.get(filename)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+    raw = path.read_bytes()
+    etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+    with _STATIC_LOCK:
+        _STATIC_CACHE[filename] = (sig, raw, etag)
+    return raw, etag
 
 
-def _load_prefs(db_path):
-    try:
-        data = json.loads(_prefs_path(db_path).read_text(encoding='utf-8'))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_prefs(store, updates):
-    path = _prefs_path(store.path)
-    if store.is_source_location(path):
-        return {}
-    current = _load_prefs(store.path)
-    if isinstance(updates, dict):
-        current.update(updates)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
-    except OSError:
-        pass
-    return current
+def _close_proc_quietly(proc):
+    if proc is None:
+        return
+    for stream in (getattr(proc, 'stdin', None), getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except OSError:
+                pass
+        except OSError:
+            pass
 
 
 class PlayerClient:
     """Manages a persistent child-process Dark Cinema libmpv player over JSON-line stdin/stdout."""
+
     def __init__(self, db_path, on_event=None):
         self.db_path = Path(db_path)
         self.on_event = on_event
         self._lock = threading.Lock()
         self._proc = None
+        self._job = ProcessJob()
+        self._closed_ack = threading.Event()
 
     def _spawn_args(self):
         if getattr(sys, 'frozen', False):
@@ -78,6 +115,10 @@ class PlayerClient:
     def _ensure_started(self):
         if self._proc is not None and self._proc.poll() is None:
             return
+        old = self._proc
+        self._proc = None
+        if old is not None:
+            _close_proc_quietly(old)
         env = os.environ.copy()
         kwargs = {
             'stdin': subprocess.PIPE,
@@ -91,6 +132,7 @@ class PlayerClient:
         if os.name == 'nt':
             kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         proc = subprocess.Popen(self._spawn_args(), **kwargs)
+        self._job.assign(proc)
         self._proc = proc
         threading.Thread(target=self._read_events, args=(proc,), daemon=True).start()
 
@@ -104,6 +146,8 @@ class PlayerClient:
                     event = json.loads(line)
                 except ValueError:
                     continue
+                if isinstance(event, dict) and event.get('event') == 'closed':
+                    self._closed_ack.set()
                 if self.on_event:
                     try:
                         self.on_event(event)
@@ -111,6 +155,8 @@ class PlayerClient:
                         pass
         except OSError:
             pass
+        finally:
+            self._closed_ack.set()
 
     def _send(self, payload):
         with self._lock:
@@ -119,93 +165,50 @@ class PlayerClient:
                 self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
                 self._proc.stdin.flush()
             except OSError:
+                old = self._proc
                 self._proc = None
+                _close_proc_quietly(old)
                 self._ensure_started()
                 self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
                 self._proc.stdin.flush()
 
-    def play(self, video_id, start_at=None):
-        self._send({'cmd': 'play', 'video_id': int(video_id), 'start_at': start_at})
+    def play(self, video_id, start_at=None, playlist_ids=None):
+        payload = {'cmd': 'play', 'video_id': int(video_id), 'start_at': start_at}
+        if playlist_ids:
+            payload['playlist_ids'] = [int(x) for x in playlist_ids[:500]]
+        self._send(payload)
 
-    def close_window(self):
+    def close_window(self, *, wait=True, timeout=2.0):
+        proc = None
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
+                proc = self._proc
+                self._closed_ack.clear()
                 try:
-                    self._proc.stdin.write(json.dumps({'cmd': 'close'}) + '\n')
-                    self._proc.stdin.flush()
+                    proc.stdin.write(json.dumps({'cmd': 'close'}) + '\n')
+                    proc.stdin.flush()
                 except OSError:
-                    pass
+                    proc = None
+        if proc is not None and wait:
+            self._closed_ack.wait(timeout=timeout)
 
     def shutdown(self):
         with self._lock:
             proc = self._proc
             self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.stdin.write(json.dumps({'cmd': 'quit'}) + '\n')
-                proc.stdin.flush()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=2.5)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-
-
-def _coerce_recorded_at(raw):
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s:
-        return None
-    s = s.replace(' ', 'T')
-    if len(s) == 16 and s[10] == 'T':
-        s += ':00'
-    return s
-
-
-def _record_recent_played(store, vid):
-    current = _load_prefs(store.path)
-    recent = [int(x) for x in current.get('recent_played', []) if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
-    vid = int(vid)
-    recent = [vid] + [x for x in recent if x != vid][:99]
-    _save_prefs(store, {'recent_played': recent})
-
-
-def _apply_webview_titlebar(window, dark):
-    """Synchronize Windows 10/11 native titlebar color with WebView2 light/dark theme."""
-    if os.name != 'nt' or window is None:
-        return False
-    try:
-        hwnd = 0
-        native = getattr(window, 'native', None)
-        if native is not None:
-            handle = getattr(native, 'Handle', None)
-            if handle is not None:
-                hwnd = int(handle.ToInt64()) if hasattr(handle, 'ToInt64') else int(handle)
-        if not hwnd:
-            title = getattr(window, 'title', '') or ''
-            if title:
-                hwnd = int(ctypes.windll.user32.FindWindowW(None, title))
-        if not hwnd:
-            return False
-        val = ctypes.c_int(1 if dark else 0)
-        dwm = ctypes.windll.dwmapi
-        applied = False
-        for attr in (20, 19):
-            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
-                applied = True
-                break
-        if applied:
-            # Force Windows to repaint the non-client titlebar immediately without flashing.
-            SWP_NOSIZE = 0x0001
-            SWP_NOMOVE = 0x0002
-            SWP_NOZORDER = 0x0004
-            SWP_FRAMECHANGED = 0x0020
-            ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
-        return applied
-    except Exception:
-        return False
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write(json.dumps({'cmd': 'quit'}) + '\n')
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            _close_proc_quietly(proc)
+        self._job.close()
 
 
 def _import_share_module():
@@ -219,8 +222,10 @@ def _import_share_module():
 
 class EmbeddedShareManager:
     """Manages an embedded LAN companion HTTP server + UDP discovery beacon bound to the active catalog DB."""
-    def __init__(self, db_path):
+
+    def __init__(self, db_path, *, on_change=None):
         self.db_path = Path(db_path)
+        self.on_change = on_change
         self._lock = threading.Lock()
         self._server = None
         self._thread = None
@@ -229,8 +234,10 @@ class EmbeddedShareManager:
     def _status_unlocked(self):
         share_mod = _import_share_module()
         ips = share_mod.discover_lan_ips()
-        prefs = _load_prefs(self.db_path)
-        pref_port = int(prefs.get('share_preferred_port', share_mod.DEFAULT_SHARE_PORT) or share_mod.DEFAULT_SHARE_PORT)
+        prefs = load_prefs(self.db_path)
+        pref_port = safe_int(prefs.get('share_preferred_port'), share_mod.DEFAULT_SHARE_PORT)
+        if not 0 <= pref_port <= 65535:
+            pref_port = share_mod.DEFAULT_SHARE_PORT
         saved_host = prefs.get('share_host', '')
         default_host = saved_host if saved_host in ips else (ips[0] if ips else '')
         srv = self._server
@@ -251,15 +258,17 @@ class EmbeddedShareManager:
                 'hostname': socket.gethostname() or '学迹电脑',
             }
         host, port = srv.server_address
+        with srv.auth_lock:
+            pin = srv.pin
         address = f'{host}:{port}'
-        connect_uri = f'xueji://connect?addr={address}&pin={srv.pin}'
+        connect_uri = f'xueji://connect?addr={address}&pin={pin}'
         return {
             'running': True,
             'ips': ips,
             'host': host,
             'port': port,
             'preferred_port': pref_port,
-            'pin': srv.pin,
+            'pin': pin,
             'allow_file_ops': bool(srv.allow_file_ops),
             'url': f'http://{address}/',
             'address': address,
@@ -280,48 +289,73 @@ class EmbeddedShareManager:
             if self._server is not None:
                 return self._status_unlocked()
             ips = share_mod.discover_lan_ips()
-            prefs = _load_prefs(self.db_path)
-            chosen_host = (host or '').strip() or (prefs.get('share_host') if prefs.get('share_host') in ips else (ips[0] if ips else ''))
+            prefs = load_prefs(self.db_path)
+            raw_host = (host or '').strip()
+            if raw_host:
+                if raw_host not in ips and raw_host != '127.0.0.1':
+                    raise ValueError('仅允许绑定已检测到的局域网私有 IP 地址。')
+                chosen_host = raw_host
+            else:
+                saved = prefs.get('share_host')
+                chosen_host = saved if saved in ips else (ips[0] if ips else '')
             if not chosen_host:
                 raise ValueError('未检测到可用的局域网 IP 地址，请先将电脑连接到 Wi-Fi 或路由器。')
             if preferred_port is None:
-                pref_port = int(prefs.get('share_preferred_port', share_mod.DEFAULT_SHARE_PORT) or share_mod.DEFAULT_SHARE_PORT)
+                pref_port = safe_int(prefs.get('share_preferred_port'), share_mod.DEFAULT_SHARE_PORT)
             else:
                 pref_port = int(preferred_port)
-                if not 0 <= pref_port <= 65535:
-                    raise ValueError('端口号必须在 0 到 65535 之间（0 表示自动随机端口）。')
+            if not 0 <= pref_port <= 65535:
+                raise ValueError('端口号必须在 0 到 65535 之间（0 表示自动随机端口）。')
             allow = bool(prefs.get('share_allow_file_ops', False)) if allow_file_ops is None else bool(allow_file_ops)
-            srv = share_mod.create_server_preferred(
-                chosen_host, self.db_path,
-                preferred_port=pref_port,
-                allow_file_ops=allow,
-                enable_discovery=enable_discovery,
-            )
-            self._server = srv
-            actual_host, actual_port = srv.server_address
-            connect_uri = f'xueji://connect?addr={actual_host}:{actual_port}&pin={srv.pin}'
-            self._qr_svg = share_mod.make_qr_svg(connect_uri)
-            self._thread = threading.Thread(target=srv.serve_forever, daemon=True)
-            self._thread.start()
-            store = Store(self.db_path, initialize_schema=False)
+            create_kwargs = {
+                'preferred_port': pref_port,
+                'allow_file_ops': allow,
+                'enable_discovery': enable_discovery,
+            }
+            if self.on_change is not None:
+                create_kwargs['on_change'] = self.on_change
             try:
-                _save_prefs(store, {
-                    'share_host': chosen_host,
-                    'share_preferred_port': pref_port,
-                    'share_allow_file_ops': allow,
-                })
-            finally:
-                store.close(checkpoint=False)
+                srv = share_mod.create_server_preferred(chosen_host, self.db_path, **create_kwargs)
+            except TypeError:
+                create_kwargs.pop('on_change', None)
+                srv = share_mod.create_server_preferred(chosen_host, self.db_path, **create_kwargs)
+            try:
+                actual_host, actual_port = srv.server_address
+                with srv.auth_lock:
+                    pin = srv.pin
+                connect_uri = f'xueji://connect?addr={actual_host}:{actual_port}&pin={pin}'
+                qr_svg = share_mod.make_qr_svg(connect_uri)
+                store = Store(self.db_path, initialize_schema=False)
+                try:
+                    save_prefs(store, {
+                        'share_host': chosen_host,
+                        'share_preferred_port': pref_port,
+                        'share_allow_file_ops': allow,
+                    })
+                finally:
+                    store.close(checkpoint=False)
+                self._server = srv
+                self._qr_svg = qr_svg
+                self._thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                self._thread.start()
+            except Exception:
+                share_mod.stop_server_instance(srv)
+                self._server = None
+                self._thread = None
+                self._qr_svg = ''
+                raise
             return self._status_unlocked()
 
     def stop(self):
         with self._lock:
             srv, self._server = self._server, None
-            self._thread = None
+            thread, self._thread = self._thread, None
             self._qr_svg = ''
             if srv is not None:
                 share_mod = _import_share_module()
                 share_mod.stop_server_instance(srv)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
             return self._status_unlocked()
 
     def set_file_ops(self, allow):
@@ -331,7 +365,7 @@ class EmbeddedShareManager:
                 self._server.allow_file_ops = allow
             store = Store(self.db_path, initialize_schema=False)
             try:
-                _save_prefs(store, {'share_allow_file_ops': allow})
+                save_prefs(store, {'share_allow_file_ops': allow})
             finally:
                 store.close(checkpoint=False)
             return self._status_unlocked()
@@ -341,57 +375,98 @@ class EmbeddedShareManager:
             if self._server is None:
                 raise ValueError('局域网共享尚未开启。')
             share_mod = _import_share_module()
-            self._server.pin = f'{secrets.randbelow(10**8):08}'
-            self._server.token = secrets.token_hex(32)
+            if hasattr(self._server, 'rotate_credentials'):
+                pin = self._server.rotate_credentials()
+            else:
+                with self._server.auth_lock:
+                    self._server.pin = f'{secrets.randbelow(10**8):08}'
+                    self._server.token = secrets.token_hex(32)
+                    if hasattr(self._server, 'attempts'):
+                        self._server.attempts.clear()
+                    pin = self._server.pin
             host, port = self._server.server_address
-            self._qr_svg = share_mod.make_qr_svg(f'xueji://connect?addr={host}:{port}&pin={self._server.pin}')
+            self._qr_svg = share_mod.make_qr_svg(f'xueji://connect?addr={host}:{port}&pin={pin}')
             return self._status_unlocked()
 
 
 class DesktopController:
-    """Stateless-per-request catalog API + background scan/thumbnail tasks for the desktop WebView2 UI."""
+    """Catalog API + background scan/thumbnail workers for the desktop WebView2 UI."""
+
     def __init__(self, db_path, *, on_push=None):
         self.db_path = Path(db_path)
         self.on_push = on_push
-        self.lock = threading.Lock()
+        self.pool = StorePool(self.db_path)
         self.player = PlayerClient(self.db_path, on_event=self._on_player_event)
-        self.share_manager = EmbeddedShareManager(self.db_path)
+        self.share_manager = EmbeddedShareManager(self.db_path, on_change=self._on_share_change)
         self._scan_lock = threading.Lock()
         self._scan_state = {'running': False}
         self._scan_cancel = threading.Event()
+        self._scan_thread = None
         self._thumb_lock = threading.Lock()
         self._thumb_state = {'running': False}
         self._thumb_cancel = threading.Event()
+        self._thumb_thread = None
+        self._handlers = self._build_dispatch_table()
 
     def _on_player_event(self, event):
+        if not isinstance(event, dict):
+            return
+        if event.get('event') == 'changed':
+            self.pool.invalidate_covers()
         if self.on_push and event.get('event') in ('changed', 'error'):
             self.on_push(event)
+
+    def _on_share_change(self, op_name=None):
+        self.pool.invalidate_covers()
+        if self.on_push:
+            self.on_push({'event': 'changed', 'source': 'mobile', 'op': op_name or ''})
 
     def _open_store(self):
         return Store(self.db_path, initialize_schema=False)
 
-    def _milk_counts_map(self, store):
-        year_str = str(datetime.now().year)
-        rows = store.db.execute(
-            '''SELECT video_id,
-                      COALESCE(SUM(CASE WHEN substr(recorded_at,1,4)=? THEN 1 ELSE 0 END), 0),
-                      COUNT(*)
-               FROM milk_logs WHERE video_id IS NOT NULL GROUP BY video_id''',
-            (year_str,),
-        )
-        return {vid: (yc, tc) for vid, yc, tc in rows}
+    def _get_store(self):
+        return self.pool.get_store()
 
-    def _milk_daily_map(self, store, year):
-        if year is not None:
-            rows = store.db.execute(
-                'SELECT substr(recorded_at,1,10), COUNT(*) FROM milk_logs WHERE substr(recorded_at,1,4)=? GROUP BY 1',
-                (f'{int(year):04d}',),
-            )
-        else:
-            rows = store.db.execute(
-                'SELECT substr(recorded_at,1,10), COUNT(*) FROM milk_logs GROUP BY 1'
-            )
-        return {day: cnt for day, cnt in rows if day}
+    def _build_dispatch_table(self):
+        return {
+            'bootstrap': lambda s, p: self._bootstrap(s),
+            'list': self._list,
+            'video_picker': self._video_picker,
+            'video_detail': lambda s, p: self._video_detail(s, int(p['id'])),
+            'video_edit': self._op_video_edit,
+            'batch_tags': self._op_batch_tags,
+            'batch_state': self._op_batch_state,
+            'batch_favorite': self._op_batch_favorite,
+            'set_like_count': self._op_set_like_count,
+            'folder_pin': self._op_folder_pin,
+            'folder_open': self._op_folder_open,
+            'video_remove_archive': self._op_video_remove_archive,
+            'video_trash': self._op_video_trash,
+            'source_add': self._op_source_add,
+            'source_edit': self._op_source_edit,
+            'source_delete': self._op_source_delete,
+            'scan_start': self._op_scan_start,
+            'thumbs_start': self._op_thumbs_start,
+            'collection_new': lambda s, p: {'id': s.add_collection(p['name'])},
+            'collection_rename': self._op_collection_rename,
+            'collection_delete': self._op_collection_delete,
+            'collection_add': self._op_collection_add,
+            'collection_remove': self._op_collection_remove,
+            'collection_move': self._op_collection_move,
+            'collection_reorder': self._op_collection_reorder,
+            'milk_add': self._op_milk_add,
+            'milk_update': self._op_milk_update,
+            'milk_delete': self._op_milk_delete,
+            'milk_stats': self._op_milk_stats,
+            'milk_signature': lambda s, p: {'sig': list(s.milk_signature())},
+            'duplicates_scan': self._duplicates_scan,
+            'duplicates_trash': self._duplicates_trash,
+            'play_video': self._op_play_video,
+            'open_folder': self._op_open_folder,
+            'copy_paths': self._op_copy_paths,
+            'paste_into': self._op_paste_into,
+            'save_prefs': lambda s, p: {'prefs': save_prefs(s, p.get('prefs', {}))},
+        }
 
     def handle(self, op, p):
         if not isinstance(op, str):
@@ -402,16 +477,16 @@ class DesktopController:
             with self._scan_lock:
                 return dict(self._scan_state)
         if op == 'scan_cancel':
-            self._scan_cancel.set()
+            with self._scan_lock:
+                self._scan_cancel.set()
             return {'ok': True}
         if op == 'thumbs_status':
             with self._thumb_lock:
                 return dict(self._thumb_state)
         if op == 'thumbs_cancel':
-            self._thumb_cancel.set()
+            with self._thumb_lock:
+                self._thumb_cancel.set()
             return {'ok': True}
-        if op == 'open_mobile_link':
-            return self._open_mobile_link()
         if op == 'share_status':
             return self.share_manager.status()
         if op == 'share_start':
@@ -427,211 +502,272 @@ class DesktopController:
         if op == 'share_regenerate_pin':
             return self.share_manager.regenerate_pin()
 
-        store = self._open_store()
-        try:
-            if op == 'bootstrap':
-                return self._bootstrap(store)
-            if op == 'list':
-                return self._list(store, p)
-            if op == 'video_detail':
-                return self._video_detail(store, int(p['id']))
-            if op == 'video_edit':
-                vid = int(p['id'])
-                store.edit_video(vid, p.get('tags', []), p.get('notes', ''), p.get('state', '未学'))
-                return self._video_detail(store, vid)
-            if op == 'batch_tags':
-                ids = [int(x) for x in p.get('ids', [])]
-                folders = [(int(f['source_id']), f['relative_path']) for f in p.get('folders', [])]
-                tags = p.get('tags', [])
-                if ids:
-                    if p.get('replace'):
-                        for vid in ids:
-                            store.set_video_tags(vid, tags)
-                    else:
-                        store.add_tags(ids, tags)
-                if folders:
-                    store.tag_folders(folders, tags, replace=bool(p.get('replace')))
-                return {'ok': True}
-            if op == 'batch_state':
-                store.set_state([int(x) for x in p.get('ids', [])], p['state'])
-                return {'ok': True}
-            if op == 'batch_favorite':
-                ids = [int(x) for x in p.get('ids', [])]
-                folders = [(int(f['source_id']), f['relative_path']) for f in p.get('folders', [])]
-                if p.get('add', True):
-                    store.add_like(ids, folders)
-                else:
-                    if folders:
-                        store.mark_folders(folders, 'favorite', False)
-                    if ids:
-                        store.set_favorite(ids, False)
-                return {'ok': True}
-            if op == 'set_like_count':
-                folder = None
-                if p.get('folder'):
-                    folder = (int(p['folder']['source_id']), p['folder']['relative_path'])
-                vid = int(p['vid']) if p.get('vid') is not None else None
-                store.set_like_count(int(p['value']), vid=vid, folder=folder)
-                return {'ok': True}
-            if op == 'folder_pin':
-                store.mark_folders([(int(p['source_id']), p['folder'])], 'pinned', bool(p['value']))
-                return {'ok': True}
-            if op == 'folder_open':
-                store.record_folder_open(int(p['source_id']), p['folder'])
-                return {'ok': True}
-            if op == 'video_remove_archive':
-                ids = [int(x) for x in p.get('ids', [])]
-                if ids:
-                    self.player.close_window()
-                    store.delete_videos(ids)
-                return {'ok': True}
-            if op == 'video_trash':
-                ids = [int(x) for x in p.get('ids', [])]
-                self.player.close_window()
-                removed = 0
-                for vid in ids:
-                    v = store.video(vid)
-                    cand = Candidate(
-                        Path(v['root']) / v['relative_path'], v['size'],
-                        v.get('width') or 0, v.get('height') or 0, 0, vid, v['modified'],
-                    )
-                    remove_candidate(store, cand, True)
-                    removed += 1
-                return {'removed': removed}
-            if op == 'source_add':
-                sid = store.add_source(p['name'], p['root'])
-                if p.get('scan'):
-                    self._start_scan(sid)
-                return {'id': sid}
-            if op == 'source_edit':
-                store.update_source(int(p['source_id']), p['name'], p['root'])
-                return {'ok': True}
-            if op == 'source_delete':
-                self.player.close_window()
-                store.delete_source(int(p['source_id']))
-                return {'ok': True}
-            if op == 'scan_start':
-                self._start_scan(int(p['source_id']))
-                return {'ok': True}
-            if op == 'thumbs_start':
-                sid = int(p['source_id']) if p.get('source_id') is not None else None
-                vids = [int(x) for x in p['video_ids']] if p.get('video_ids') is not None else None
-                self._start_thumbs(source_id=sid, video_ids=vids, force=bool(p.get('force')))
-                return {'ok': True}
-            if op == 'collection_new':
-                cid = store.add_collection(p['name'])
-                return {'id': cid}
-            if op == 'collection_rename':
-                store.rename_collection(int(p['collection_id']), p['name'])
-                return {'ok': True}
-            if op == 'collection_delete':
-                store.delete_collection(int(p['collection_id']))
-                return {'ok': True}
-            if op == 'collection_add':
-                store.add_to_collection(int(p['collection_id']), [int(x) for x in p.get('ids', [])])
-                return {'ok': True}
-            if op == 'collection_remove':
-                store.remove_from_collection(int(p['collection_id']), [int(x) for x in p.get('ids', [])])
-                return {'ok': True}
-            if op == 'collection_move':
-                store.move_in_collection(int(p['collection_id']), int(p['video_id']), int(p['direction']))
-                return {'ok': True}
-            if op == 'collection_reorder':
-                store.reorder_collection(int(p['collection_id']), [int(x) for x in p.get('ids', [])])
-                return {'ok': True}
-            if op == 'milk_add':
-                entry = store.add_milk_log(
-                    int(p['video_id']),
-                    position=float(p.get('position') or 0.0),
-                    note=str(p.get('note') or ''),
-                    recorded_at=_coerce_recorded_at(p.get('recorded_at')),
-                )
-                return {
-                    'entry': entry,
-                    'video_milk': store.video_milk_counts(int(p['video_id'])),
-                    'counts': store.counts(),
-                }
-            if op == 'milk_update':
-                rec = _coerce_recorded_at(p.get('recorded_at')) if 'recorded_at' in p else None
-                note_val = str(p.get('note') or '') if 'note' in p else None
-                store.update_milk_log(int(p['log_id']), note=note_val, recorded_at=rec)
-                return {'ok': True}
-            if op == 'milk_delete':
-                if not store.delete_milk_log(int(p['log_id'])):
-                    raise ValueError('牛奶记录不存在。')
-                return {'ok': True, 'counts': store.counts()}
-            if op == 'milk_stats':
-                raw_year = p.get('year')
-                year = None if raw_year in (None, '', 'all') else int(raw_year)
-                raw_month = p.get('month')
-                month = None if raw_month in (None, '') else int(raw_month)
-                date = p.get('date') or None
-                vid = int(p['video_id']) if p.get('video_id') not in (None, '') else None
-                snap = tuple(p['snapshot_key']) if p.get('snapshot_key') else None
-                q = str(p.get('q') or '')
-                sort = str(p.get('sort') or 'count')
-                return {
-                    'years': store.milk_years(),
-                    'summary': store.milk_summary(year=year),
-                    'daily': self._milk_daily_map(store, year),
-                    'timeline': store.milk_timeline(
-                        year=year, month=month, date=date, video_id=vid, snapshot_key=snap, query=q,
-                    ),
-                    'videos': store.milk_video_stats(year=year, month=month, query=q, sort=sort),
-                    'counts': store.counts(),
-                }
-            if op == 'milk_signature':
-                sig = store.milk_signature()
-                return {'sig': list(sig), 'counts': store.counts()}
-            if op == 'duplicates_scan':
-                return self._duplicates_scan(store, p)
-            if op == 'duplicates_trash':
-                return self._duplicates_trash(store, p)
-            if op == 'play_video':
-                return self._play_video(store, int(p['id']), start_at=p.get('start_at'), external=bool(p.get('external')))
-            if op == 'open_folder':
-                v = store.video(int(p['id']))
-                target = resolve_video(v['root'], v['relative_path'])
-                if not target.is_file():
-                    raise ValueError(f'请先接入“{v["source_name"]}”对应的硬盘：\n{target}')
-                subprocess.Popen(['explorer.exe', '/select,', str(target)])
-                return {'ok': True}
-            if op == 'copy_paths':
-                paths = []
-                sources = {s['id']: Path(s['root']) for s in store.sources()}
-                for vid in p.get('ids', []):
-                    v = store.video(int(vid))
-                    paths.append(Path(v['root']) / v['relative_path'])
-                for f in p.get('folders', []):
-                    root = sources.get(int(f['source_id']))
-                    if root and f.get('relative_path'):
-                        paths.append(root / f['relative_path'])
-                if not paths:
-                    raise ValueError('没有可复制的项目。')
-                copy_paths(paths, bool(p.get('cut')))
-                return {'count': len(paths)}
-            if op == 'paste_into':
-                sid = int(p['source_id'])
-                folder = p.get('folder') or ''
-                count = paste_files(store, sid, folder, 0, on_before_move=lambda _: self.player.close_window())
-                return {'count': count}
-            if op == 'save_prefs':
-                return {'prefs': _save_prefs(store, p.get('prefs', {}))}
+        handler = self._handlers.get(op)
+        if handler is None:
             raise ValueError(f'未知操作：{op}')
-        finally:
-            store.close(checkpoint=False)
+        store = self._get_store()
+        return handler(store, p)
+
+    # --- Operation handlers ---
+
+    def _op_video_edit(self, store, p):
+        vid = int(p['id'])
+        store.edit_video(vid, p.get('tags', []), p.get('notes', ''), p.get('state', '未学'))
+        return self._video_detail(store, vid)
+
+    def _op_batch_tags(self, store, p):
+        ids = [int(x) for x in p.get('ids', [])]
+        folders = [(int(f['source_id']), f['relative_path']) for f in p.get('folders', [])]
+        tags = p.get('tags', [])
+        if ids:
+            if p.get('replace'):
+                store.set_videos_tags(ids, tags)
+            else:
+                store.add_tags(ids, tags)
+        if folders:
+            store.tag_folders(folders, tags, replace=bool(p.get('replace')))
+        return {'ok': True}
+
+    def _op_batch_state(self, store, p):
+        store.set_state([int(x) for x in p.get('ids', [])], p['state'])
+        return {'ok': True}
+
+    def _op_batch_favorite(self, store, p):
+        ids = [int(x) for x in p.get('ids', [])]
+        folders = [(int(f['source_id']), f['relative_path']) for f in p.get('folders', [])]
+        if p.get('add', True):
+            store.add_like(ids, folders)
+        else:
+            if folders:
+                store.mark_folders(folders, 'favorite', False)
+            if ids:
+                store.set_favorite(ids, False)
+        return {'ok': True}
+
+    def _op_set_like_count(self, store, p):
+        folder = None
+        if p.get('folder'):
+            folder = (int(p['folder']['source_id']), p['folder']['relative_path'])
+        vid = int(p['vid']) if p.get('vid') is not None else None
+        store.set_like_count(int(p['value']), vid=vid, folder=folder)
+        return {'ok': True}
+
+    def _op_folder_pin(self, store, p):
+        store.mark_folders([(int(p['source_id']), p['folder'])], 'pinned', bool(p['value']))
+        return {'ok': True}
+
+    def _op_folder_open(self, store, p):
+        store.record_folder_open(int(p['source_id']), p['folder'])
+        return {'ok': True}
+
+    def _op_video_remove_archive(self, store, p):
+        ids = [int(x) for x in p.get('ids', [])]
+        if ids:
+            self.player.close_window()
+            store.delete_videos(ids)
+            self.pool.invalidate_covers()
+        return {'ok': True, 'removed': len(ids)}
+
+    def _op_video_trash(self, store, p):
+        ids = [int(x) for x in p.get('ids', [])]
+        if not ids:
+            return {'removed': 0, 'errors': []}
+        self.player.close_window()
+        removed = 0
+        errors = []
+        for vid in ids:
+            try:
+                v = store.video(vid)
+                cand = Candidate(
+                    Path(v['root']) / v['relative_path'], v['size'],
+                    v.get('width') or 0, v.get('height') or 0, 0, vid, v['modified'],
+                )
+                remove_candidate(store, cand, True)
+                removed += 1
+            except (ValueError, OSError) as exc:
+                errors.append(str(exc))
+        if removed:
+            self.pool.invalidate_covers()
+        if errors and removed == 0:
+            raise ValueError(errors[0])
+        return {'removed': removed, 'errors': errors}
+
+    def _op_source_add(self, store, p):
+        sid = store.add_source(p['name'], p['root'])
+        if p.get('scan'):
+            self._start_scan(sid)
+        return {'id': sid}
+
+    def _op_source_edit(self, store, p):
+        store.update_source(int(p['source_id']), p['name'], p['root'])
+        return {'ok': True}
+
+    def _op_source_delete(self, store, p):
+        self.player.close_window()
+        store.delete_source(int(p['source_id']))
+        self.pool.invalidate_covers()
+        return {'ok': True}
+
+    def _op_scan_start(self, store, p):
+        self._start_scan(int(p['source_id']))
+        return {'ok': True}
+
+    def _op_thumbs_start(self, store, p):
+        sid = int(p['source_id']) if p.get('source_id') is not None else None
+        vids = [int(x) for x in p['video_ids']] if p.get('video_ids') is not None else None
+        self._start_thumbs(source_id=sid, video_ids=vids, force=bool(p.get('force')))
+        return {'ok': True}
+
+    def _op_collection_rename(self, store, p):
+        store.rename_collection(int(p['collection_id']), p['name'])
+        return {'ok': True}
+
+    def _op_collection_delete(self, store, p):
+        store.delete_collection(int(p['collection_id']))
+        return {'ok': True}
+
+    def _op_collection_add(self, store, p):
+        store.add_to_collection(int(p['collection_id']), [int(x) for x in p.get('ids', [])])
+        return {'ok': True}
+
+    def _op_collection_remove(self, store, p):
+        store.remove_from_collection(int(p['collection_id']), [int(x) for x in p.get('ids', [])])
+        return {'ok': True}
+
+    def _op_collection_move(self, store, p):
+        store.move_in_collection(int(p['collection_id']), int(p['video_id']), int(p['direction']))
+        return {'ok': True}
+
+    def _op_collection_reorder(self, store, p):
+        store.reorder_collection(int(p['collection_id']), [int(x) for x in p.get('ids', [])])
+        return {'ok': True}
+
+    def _op_milk_add(self, store, p):
+        vid = int(p['video_id'])
+        entry = store.add_milk_log(
+            vid,
+            position=float(p.get('position') or 0.0),
+            note=str(p.get('note') or ''),
+            recorded_at=coerce_recorded_at(p.get('recorded_at')),
+        )
+        return {
+            'entry': entry,
+            'video_milk': store.video_milk_counts(vid),
+            'counts': store.counts(),
+        }
+
+    def _op_milk_update(self, store, p):
+        rec = coerce_recorded_at(p.get('recorded_at')) if 'recorded_at' in p else None
+        note_val = str(p.get('note') or '') if 'note' in p else None
+        store.update_milk_log(int(p['log_id']), note=note_val, recorded_at=rec)
+        return {'ok': True}
+
+    def _op_milk_delete(self, store, p):
+        if not store.delete_milk_log(int(p['log_id'])):
+            raise ValueError('牛奶记录不存在。')
+        return {'ok': True, 'counts': store.counts()}
+
+    def _op_milk_stats(self, store, p):
+        raw_year = p.get('year')
+        year = None if raw_year in (None, '', 'all') else int(raw_year)
+        raw_month = p.get('month')
+        month = None if raw_month in (None, '') else int(raw_month)
+        date = p.get('date') or None
+        vid = int(p['video_id']) if p.get('video_id') not in (None, '') else None
+        snap = tuple(p['snapshot_key']) if p.get('snapshot_key') else None
+        q = str(p.get('q') or '')
+        sort = str(p.get('sort') or 'count')
+        return build_milk_stats_payload(
+            store,
+            year=year,
+            month=month,
+            date=date,
+            video_id=vid,
+            snapshot_key=snap,
+            query=q,
+            sort=sort,
+            include_daily=True,
+            include_counts=True,
+        )
+
+    def _op_play_video(self, store, p):
+        return self._play_video(
+            store,
+            int(p['id']),
+            start_at=p.get('start_at'),
+            external=bool(p.get('external')),
+            playlist_ids=p.get('playlist_ids'),
+        )
+
+    def _op_open_folder(self, store, p):
+        v = store.video(int(p['id']))
+        target = resolve_video(v['root'], v['relative_path'])
+        if not target.is_file():
+            raise ValueError(f'请先接入“{v["source_name"]}”对应的硬盘：\n{target}')
+        subprocess.Popen(['explorer.exe', '/select,', str(target)])
+        return {'ok': True}
+
+    def _op_copy_paths(self, store, p):
+        paths = []
+        ids = [int(x) for x in p.get('ids', [])]
+        if ids:
+            for v in store.videos_by_ids(ids):
+                paths.append(resolve_video(v['root'], v['relative_path']))
+        folders = p.get('folders', [])
+        if folders:
+            sources = {s['id']: Path(s['root']) for s in store.sources()}
+            for f in folders:
+                root = sources.get(int(f['source_id']))
+                raw_rel = f.get('relative_path')
+                if not root or not raw_rel:
+                    continue
+                rel = normalize_relative(raw_rel)
+                if has_reparse_component(root, rel):
+                    raise ValueError('不支持直接复制或移动符号链接文件夹。')
+                base = root.resolve()
+                target = (base / rel).resolve()
+                if not target.is_relative_to(base):
+                    raise ValueError('文件夹路径超出了资料源根目录。')
+                paths.append(target)
+        if not paths:
+            raise ValueError('没有可复制的项目。')
+        copy_paths(paths, bool(p.get('cut')))
+        return {'count': len(paths)}
+
+    def _op_paste_into(self, store, p):
+        sid = int(p['source_id'])
+        folder = p.get('folder') or ''
+        count = paste_files(store, sid, folder, 0, on_before_move=lambda _: self.player.close_window())
+        return {'count': count}
+
+    def _video_picker(self, store, p):
+        """Lightweight video list (id, name, source_name) for pickers like Milk backfill."""
+        q = str(p.get('q') or '').strip()
+        limit = min(500, max(10, safe_int(p.get('limit'), 150)))
+        args = []
+        where = ['v.missing=0']
+        if q:
+            needle = '%' + q.replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+            where.append("(v.name LIKE ? ESCAPE '!' OR v.relative_path LIKE ? ESCAPE '!')")
+            args.extend([needle, needle])
+        sql = f'''SELECT v.id, v.name, s.name AS source_name,
+                         (SELECT COUNT(*) FROM milk_logs m WHERE m.video_id=v.id) AS milk_total
+                  FROM videos v JOIN sources s ON s.id=v.source_id
+                  WHERE {' AND '.join(where)}
+                  ORDER BY milk_total DESC, v.name COLLATE NOCASE, v.id
+                  LIMIT ?'''
+        args.append(limit)
+        return {'videos': [dict(r) for r in store.db.execute(sql, args)]}
 
     def _bootstrap(self, store):
         sources = store.sources()
         folder_meta_raw = store.folder_metadata()
-        folder_meta = {
-            f'{sid}:{path}': meta for (sid, path), meta in folder_meta_raw.items()
-        }
+        all_folders = store.all_folders_by_source()
         folders_by_source = {}
         for s in sources:
             sid = s['id']
             items = []
-            for path in store.folders(sid):
+            for path in all_folders.get(sid, ()):
                 meta = folder_meta_raw.get((sid, path.casefold()), {})
                 items.append({
                     'path': path,
@@ -651,10 +787,8 @@ class DesktopController:
             'collections': store.collections(),
             'counts': counts,
             'tags': [{'tag': t, 'count': c} for t, c in store.tags()],
-            'folder_meta': folder_meta,
             'folders_by_source': folders_by_source,
-            'prefs': _load_prefs(self.db_path),
-            'milk_years': store.milk_years(),
+            'prefs': load_prefs(self.db_path),
             'states': list(STATES),
         }
 
@@ -665,23 +799,113 @@ class DesktopController:
         tag = p.get('tag') or None
         state = p.get('state') or None
         favorite = bool(p.get('favorite'))
+        fav_tree = bool(p.get('favorite_tree'))
         continue_only = bool(p.get('continue_watching'))
         q = str(p.get('q') or '')
         sort = str(p.get('sort') or 'name')
         sort_desc = bool(p.get('sort_desc'))
+        limit = safe_int(p.get('limit'), 0) or None
+        offset = max(0, safe_int(p.get('offset'), 0))
 
-        folder_meta = store.folder_metadata()
-        source_names = store.source_names()
         hierarchical = (
             sid is not None and not tag and not q.strip() and state not in STATES
             and collection_id is None and not favorite and not continue_only
         )
-        rows = store.videos(
-            query=q, source_id=sid, folder=folder or None, collection_id=collection_id,
-            tag=tag, state=state, favorite=favorite, recursive=not hierarchical,
-        )
+
+        # Favorites hierarchical drill-down (matching classic 1.8 source -> folder -> video tree)
+        if favorite and fav_tree and not tag and collection_id is None and not continue_only:
+            all_fav_videos = store.videos(query=q, source_id=sid, folder=folder or None, state=state, favorite=True, recursive=True)
+            thumbed = store.thumbnailed_video_ids([v['id'] for v in all_fav_videos])
+            for v in all_fav_videos:
+                v['cover_id'] = v['id'] if v['id'] in thumbed else None
+            nodes_map = favorite_nodes(all_fav_videos)
+            folder_meta = store.folder_metadata()
+            source_names = store.source_names()
+            if sid is None:
+                source_nodes = [n for n in nodes_map.values() if n['parent'] == 'favorites']
+                seen_sids = {n['scope']['source_id'] for n in source_nodes}
+                fav_sources_from_folders = {
+                    s_id for (s_id, _), meta in folder_meta.items() if meta.get('favorite')
+                }
+                folders = [{
+                    'kind': 'source',
+                    'source_id': n['scope']['source_id'],
+                    'source_name': n['source_name'],
+                    'name': n['name'],
+                    'relative_path': '',
+                    'video_count': n['video_count'],
+                    'cover_ids': list(n.get('cover_ids') or []),
+                    'pinned': False, 'favorite': 1, 'tags': [], 'opens': 0,
+                } for n in source_nodes]
+                for extra_sid in sorted(fav_sources_from_folders - seen_sids):
+                    if extra_sid in source_names:
+                        folders.append({
+                            'kind': 'source',
+                            'source_id': extra_sid,
+                            'source_name': source_names[extra_sid],
+                            'name': source_names[extra_sid],
+                            'relative_path': '',
+                            'video_count': 0,
+                            'cover_ids': [],
+                            'pinned': False, 'favorite': 1, 'tags': [], 'opens': 0,
+                        })
+                return {'videos': [], 'folders': folders, 'hierarchical': True, 'favorite_tree': True}
+            norm_folder = normalize_relative(folder) if folder else ''
+            parent_key_cf = (f'favfolder:{sid}:{norm_folder}' if norm_folder else f'favsource:{sid}').casefold()
+            child_nodes = [n for n in nodes_map.values() if n['parent'].casefold() == parent_key_cf]
+            folders = []
+            for n in child_nodes:
+                meta = folder_meta.get((sid, n['relative_path'].casefold()), {})
+                folders.append({
+                    'kind': 'folder',
+                    'source_id': sid,
+                    'source_name': source_names.get(sid, ''),
+                    'name': n['name'],
+                    'relative_path': n['relative_path'],
+                    'video_count': n['video_count'],
+                    'cover_ids': list(n.get('cover_ids') or []),
+                    'pinned': bool(meta.get('pinned')),
+                    'favorite': meta.get('favorite', 0),
+                    'tags': meta.get('tags', []),
+                    'opens': meta.get('opens', 0),
+                })
+            folders.sort(key=lambda f: (not f['pinned'], -f['favorite'], f['name'].casefold()))
+            norm_cf = norm_folder.casefold()
+            direct_rows = [
+                v for v in all_fav_videos
+                if v['relative_path'].rpartition('/')[0].casefold() == norm_cf
+            ]
+            for v in direct_rows:
+                v.pop('cover_id', None)
+            enrich_videos(store, direct_rows)
+            sort_videos(direct_rows, sort, sort_desc)
+            return {'videos': direct_rows, 'folders': folders, 'hierarchical': True, 'favorite_tree': True}
+
+        if continue_only:
+            c_ids = store.continue_watching_ids()
+            rows = store.videos(
+                query=q, source_id=sid, folder=folder or None,
+                state=state, favorite=favorite, recursive=True, video_ids=c_ids,
+            )
+            c_rank = {vid: i for i, vid in enumerate(c_ids)}
+            recent = [
+                int(x) for x in load_prefs(store.path).get('recent_played', [])
+                if (isinstance(x, int) and not isinstance(x, bool)) or (isinstance(x, str) and x.isdigit())
+            ]
+            r_rank = {vid: i for i, vid in enumerate(recent)}
+            rows.sort(key=lambda r: (0, r_rank[r['id']]) if r['id'] in r_rank else (1, c_rank[r['id']]))
+        else:
+            rows = store.videos(
+                query=q, source_id=sid, folder=folder or None, collection_id=collection_id,
+                tag=tag, state=state, favorite=favorite, recursive=not hierarchical,
+                limit=limit if (sort == 'name' and not sort_desc and collection_id is not None) else None,
+                offset=offset if (sort == 'name' and not sort_desc and collection_id is not None) else 0,
+            )
+
         folders = []
         if hierarchical:
+            folder_meta = store.folder_metadata()
+            source_names = store.source_names()
             for d in store.child_folders(sid, folder):
                 meta = folder_meta.get((sid, d['relative_path'].casefold()), {})
                 folders.append({
@@ -696,83 +920,69 @@ class DesktopController:
                     'tags': meta.get('tags', []),
                     'opens': meta.get('opens', 0),
                 })
-        elif favorite or tag:
-            if state not in STATES:
-                covers = store.navigation_covers()
-                wanted_tag = tag.casefold() if tag else ''
-                q_cf = q.strip().casefold()
-                for s in store.sources():
-                    s_id = s['id']
-                    if sid is not None and s_id != sid:
+        elif (favorite or tag) and state not in STATES:
+            folder_meta = store.folder_metadata()
+            source_names = store.source_names()
+            wanted_tag = tag.casefold() if tag else ''
+            q_cf = q.strip().casefold()
+            # Filter directly from folder_meta instead of scanning every source's folders N+1 times.
+            matched_keys = []
+            for (s_id, path_cf), meta in folder_meta.items():
+                if sid is not None and s_id != sid:
+                    continue
+                if s_id not in source_names:
+                    continue
+                if tag:
+                    if wanted_tag not in (t.casefold() for t in meta.get('tags', ())):
                         continue
-                    for path in store.folders(s_id):
-                        meta = folder_meta.get((s_id, path.casefold()), {})
-                        matched = (wanted_tag in [t.casefold() for t in meta.get('tags', [])]) if tag else bool(meta.get('favorite'))
-                        if not matched or (q_cf and q_cf not in path.casefold()):
-                            continue
-                        cid = covers.get((s_id, path.casefold()))
-                        folders.append({
-                            'source_id': s_id,
-                            'source_name': source_names.get(s_id, ''),
-                            'name': path.rsplit('/', 1)[-1],
-                            'relative_path': path,
-                            'video_count': None,
-                            'cover_ids': [cid] if cid is not None else [],
-                            'pinned': bool(meta.get('pinned')),
-                            'favorite': meta.get('favorite', 0),
-                            'tags': meta.get('tags', []),
-                            'opens': meta.get('opens', 0),
-                        })
+                elif not meta.get('favorite'):
+                    continue
+                if q_cf and q_cf not in path_cf:
+                    continue
+                matched_keys.append((s_id, path_cf, meta))
+            if matched_keys:
+                covers = store.navigation_covers()
+                canon_map = {}
+                needed_sids = {s_id for s_id, _, _ in matched_keys}
+                for s_id in needed_sids:
+                    for canon_path in store.folders(s_id):
+                        canon_map[(s_id, canon_path.casefold())] = canon_path
+                for s_id, path_cf, meta in matched_keys:
+                    canon_path = canon_map.get((s_id, path_cf))
+                    if not canon_path:
+                        continue
+                    cid = covers.get((s_id, path_cf))
+                    folders.append({
+                        'source_id': s_id,
+                        'source_name': source_names.get(s_id, ''),
+                        'name': canon_path.rsplit('/', 1)[-1],
+                        'relative_path': canon_path,
+                        'video_count': None,
+                        'cover_ids': [cid] if cid is not None else [],
+                        'pinned': bool(meta.get('pinned')),
+                        'favorite': meta.get('favorite', 0),
+                        'tags': meta.get('tags', []),
+                        'opens': meta.get('opens', 0),
+                    })
 
         folders.sort(key=lambda f: (not f['pinned'], -f['favorite'], f['name'].casefold()))
 
-        if continue_only:
-            c_ids = store.continue_watching_ids()
-            c_rank = {vid: i for i, vid in enumerate(c_ids)}
-            recent = [int(x) for x in _load_prefs(store.path).get('recent_played', [])
-                      if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
-            r_rank = {vid: i for i, vid in enumerate(recent)}
-            rows = [r for r in rows if r['id'] in c_rank]
-            rows.sort(key=lambda r: (0, r_rank[r['id']]) if r['id'] in r_rank else (1, c_rank[r['id']]))
+        enrich_videos(store, rows)
+        sort_videos(rows, sort, sort_desc, collection_id=collection_id, continue_only=continue_only)
 
-        vid_ids = [r['id'] for r in rows]
-        thumb_ids = store.thumbnailed_video_ids(vid_ids)
-        pb_map = store.playback_map(vid_ids)
-        milk_map = self._milk_counts_map(store)
-        for r in rows:
-            r['has_thumb'] = r['id'] in thumb_ids
-            yc, tc = milk_map.get(r['id'], (0, 0))
-            r['milk_year'] = yc
-            r['milk_total'] = tc
-            pb = pb_map.get(r['id']) or {}
-            r['play_position'] = pb.get('position', 0.0)
-            r['play_duration'] = pb.get('duration', 0.0)
-            r['play_ratio'] = pb.get('ratio', 0.0)
-            r.pop('root', None)
+        total_videos = len(rows)
+        if limit is not None and not (sort == 'name' and not sort_desc and collection_id is not None):
+            rows = rows[offset:offset + limit]
 
-        if collection_id is None and not continue_only:
-            if sort == 'opens':
-                rows.sort(key=lambda r: r.get('opens', 0), reverse=not sort_desc)
-            elif sort == 'size':
-                rows.sort(key=lambda r: r.get('size', 0), reverse=not sort_desc)
-            elif sort == 'modified':
-                rows.sort(key=lambda r: r.get('modified', 0), reverse=not sort_desc)
-            elif sort == 'duration':
-                rows.sort(key=lambda r: r.get('duration') or 0, reverse=not sort_desc)
-            elif sort == 'milk':
-                rows.sort(key=lambda r: (r['milk_year'], r['milk_total']), reverse=not sort_desc)
-            else:
-                rows.sort(key=lambda r: r['name'].casefold(), reverse=sort_desc)
-            # Keep favorites floating first (matching classic behavior unless explicitly sorting by milk/size/etc.).
-            if sort == 'name' and not sort_desc:
-                rows.sort(key=lambda r: -r['favorite'])
-
-        return {
+        result = {
             'videos': rows,
             'folders': folders,
-            'tags': [{'tag': t, 'count': c} for t, c in store.tags(sid)],
             'hierarchical': hierarchical,
+            'total_videos': total_videos,
         }
+        if sid is not None or p.get('include_tags'):
+            result['tags'] = [{'tag': t, 'count': c} for t, c in store.tags(sid)]
+        return result
 
     def _video_detail(self, store, vid):
         v = store.video(vid)
@@ -780,75 +990,51 @@ class DesktopController:
         v['playback'] = store.playback(vid)
         v['markers'] = store.markers(vid)
         v['milk'] = store.video_milk_counts(vid)
-        v['collection_ids'] = [
-            r[0] for r in store.db.execute('SELECT collection_id FROM collection_items WHERE video_id=?', (vid,))
-        ]
+        v['collection_ids'] = store.video_collection_ids(vid)
         v.pop('root', None)
         return v
 
     def _duplicates_scan(self, store, p):
-        raw_prec = p.get('precision', 'seconds')
-        precision = 'milliseconds' if raw_prec in ('ms', 'milliseconds') else 'seconds'
-        same_res = bool(p.get('same_resolution', True))
-        scan_all = bool(p.get('all', True))
         sid = int(p['source_id']) if p.get('source_id') not in (None, '') else None
-        folder = p.get('folder') or ''
-        groups = find_duplicates(
-            store.db, precision,
-            source_id=None if scan_all else sid,
-            folder='' if scan_all else folder,
-            same_resolution=same_res,
+        return scan_duplicates_payload(
+            store,
+            precision=p.get('precision', 'seconds'),
+            same_resolution=bool(p.get('same_resolution', True)),
+            scan_all=bool(p.get('all', True)),
+            source_id=sid,
+            folder=p.get('folder') or '',
+            recursive=bool(p.get('recursive', False)),
         )
-        if scan_all and sid is not None:
-            groups = [g for g in groups if g[0][0] == sid]
-        source_map = {s['id']: s for s in store.sources()}
-        thumb_ids = store.thumbnailed_video_ids([r.video_id for _, rows in groups for r in rows])
-        result = []
-        for (group_sid, _, _), rows in groups:
-            src = source_map.get(group_sid)
-            root = Path(src['root']) if src else None
-            items = []
-            for r in rows:
-                try:
-                    rel = r.path.relative_to(root).as_posix() if root else r.path.name
-                except ValueError:
-                    rel = store.video(r.video_id)['relative_path']
-                items.append({
-                    'id': r.video_id,
-                    'name': r.path.name,
-                    'relative_path': rel,
-                    'source_name': src['name'] if src else '',
-                    'width': r.width,
-                    'height': r.height,
-                    'size': r.size,
-                    'ms': r.ms,
-                    'has_thumb': r.video_id in thumb_ids,
-                    'stamp': [group_sid, rel, r.size, r.modified],
-                })
-            result.append(items)
-        return {'groups': result}
 
     def _duplicates_trash(self, store, p):
         items = p.get('items') or []
         if not items:
-            return {'removed': 0}
+            return {'removed': 0, 'errors': []}
         self.player.close_window()
         removed = 0
+        errors = []
         for item in items:
-            vid = int(item['id'])
-            v = store.video(vid)
-            expected = [v['source_id'], v['relative_path'], v['size'], v['modified']]
-            if item.get('stamp') != expected:
-                raise ValueError(f'视频「{v["name"]}」已变化，请重新扫描查重后再试。')
-            cand = Candidate(
-                Path(v['root']) / v['relative_path'], v['size'],
-                v.get('width') or 0, v.get('height') or 0, 0, vid, v['modified'],
-            )
-            remove_candidate(store, cand, True)
-            removed += 1
-        return {'removed': removed}
+            try:
+                vid = int(item['id'])
+                v = store.video(vid)
+                expected = [v['source_id'], v['relative_path'], v['size'], v['modified']]
+                if item.get('stamp') != expected:
+                    raise ValueError(f'视频「{v["name"]}」已变化，请重新扫描查重后再试。')
+                cand = Candidate(
+                    Path(v['root']) / v['relative_path'], v['size'],
+                    v.get('width') or 0, v.get('height') or 0, 0, vid, v['modified'],
+                )
+                remove_candidate(store, cand, True)
+                removed += 1
+            except (ValueError, OSError) as exc:
+                errors.append(str(exc))
+        if removed:
+            self.pool.invalidate_covers()
+        if errors and removed == 0:
+            raise ValueError(errors[0])
+        return {'removed': removed, 'errors': errors}
 
-    def _play_video(self, store, vid, *, start_at=None, external=False):
+    def _play_video(self, store, vid, *, start_at=None, external=False, playlist_ids=None):
         v = store.video(vid)
         target = resolve_video(v['root'], v['relative_path'])
         if not target.is_file():
@@ -858,32 +1044,11 @@ class DesktopController:
         if external:
             os.startfile(str(target))
             store.record_video_open(vid)
-            _record_recent_played(store, vid)
+            record_recent_played(store, vid)
             return {'ok': True, 'external': True}
-        _record_recent_played(store, vid)
-        self.player.play(vid, start_at=None if start_at is None else float(start_at))
+        record_recent_played(store, vid)
+        self.player.play(vid, start_at=None if start_at is None else float(start_at), playlist_ids=playlist_ids)
         return {'ok': True}
-
-    def _open_mobile_link(self):
-        roots = []
-        if getattr(sys, 'frozen', False):
-            exe_dir = Path(sys.executable).parent
-            roots.extend([exe_dir, exe_dir / 'mobile', exe_dir.parent / 'mobile'])
-        else:
-            roots.append(Path(__file__).resolve().parents[1] / 'mobile')
-        for folder in roots:
-            candidates = [folder / 'XueJi-Android-Link.exe']
-            if folder.is_dir():
-                candidates.extend(sorted(folder.glob('XueJi-Android-Link-*.exe'), reverse=True))
-            for candidate in candidates:
-                if candidate.is_file():
-                    subprocess.Popen([str(candidate)], cwd=str(folder))
-                    return {'message': '已打开手机连接窗口（局域网共享）。'}
-        script = Path(__file__).resolve().parents[1] / 'mobile' / 'share.py'
-        if not getattr(sys, 'frozen', False) and script.is_file():
-            subprocess.Popen([sys.executable, str(script)], cwd=str(script.parent))
-            return {'message': '已启动手机连接服务（局域网共享）。'}
-        raise ValueError('未找到手机连接组件（XueJi-Android-Link.exe）。')
 
     def _start_scan(self, sid):
         with self._scan_lock:
@@ -895,34 +1060,39 @@ class DesktopController:
                 cached = store.media_cache(sid)
             finally:
                 store.close(checkpoint=False)
-            self._scan_cancel = threading.Event()
+            self._scan_cancel.clear()
             self._scan_state = {
                 'running': True, 'source_id': sid, 'source_name': source['name'],
                 'found': 0, 'done': False, 'error': None, 'summary': None,
             }
 
-        def worker():
-            try:
-                entries = scan(
-                    source['root'],
-                    cancelled=self._scan_cancel.is_set,
-                    progress=lambda count: self._update_scan(found=count),
-                    cached_media=cached,
-                )
-                s = self._open_store()
+            def worker():
                 try:
-                    summary = s.apply_scan(sid, entries)
-                finally:
-                    s.close(checkpoint=False)
-                self._update_scan(running=False, done=True, summary=summary)
-                if self.on_push:
-                    self.on_push({'event': 'scan_done', 'source_id': sid, 'summary': summary})
-            except ScanCancelled:
-                self._update_scan(running=False, done=True, error='已取消扫描，原存档保持不变。')
-            except Exception as exc:
-                self._update_scan(running=False, done=True, error=str(exc))
+                    entries = scan(
+                        source['root'],
+                        cancelled=self._scan_cancel.is_set,
+                        progress=lambda count: self._update_scan(found=count),
+                        cached_media=cached,
+                    )
+                    if self._scan_cancel.is_set():
+                        raise ScanCancelled('已取消扫描，原存档保持不变。')
+                    s = self._open_store()
+                    try:
+                        summary = s.apply_scan(sid, entries)
+                    finally:
+                        s.close(checkpoint=False)
+                    self.pool.invalidate_covers()
+                    self._update_scan(running=False, done=True, summary=summary)
+                    if self.on_push:
+                        self.on_push({'event': 'scan_done', 'source_id': sid, 'summary': summary})
+                except ScanCancelled:
+                    self._update_scan(running=False, done=True, error='已取消扫描，原存档保持不变。')
+                except Exception as exc:
+                    self._update_scan(running=False, done=True, error=str(exc))
 
-        threading.Thread(target=worker, daemon=True).start()
+            t = threading.Thread(target=worker, daemon=True)
+            self._scan_thread = t
+            t.start()
 
     def _update_scan(self, **fields):
         with self._scan_lock:
@@ -938,133 +1108,258 @@ class DesktopController:
             finally:
                 store.close(checkpoint=False)
             if not jobs:
-                self._thumb_state = {'running': False, 'done': 0, 'total': 0, 'saved': 0, 'skipped': 0, 'finished': True, 'error': None}
+                self._thumb_state = {
+                    'running': False, 'done': 0, 'total': 0, 'saved': 0,
+                    'skipped': 0, 'finished': True, 'error': None,
+                }
                 return
-            self._thumb_cancel = threading.Event()
+            self._thumb_cancel.clear()
             self._thumb_state = {
                 'running': True, 'done': 0, 'total': len(jobs), 'saved': 0,
                 'skipped': 0, 'current': '', 'finished': False, 'error': None,
             }
 
-        def worker():
-            saved = skipped = 0
-            try:
-                for idx, job in enumerate(jobs, start=1):
-                    if self._thumb_cancel.is_set():
-                        break
-                    self._update_thumbs(current=job['name'], done=idx - 1)
-                    target = resolve_video(job['root'], job['relative_path'])
-                    if not target.is_file():
-                        skipped += 1
-                        self._update_thumbs(done=idx, skipped=skipped)
-                        continue
-                    try:
-                        img = extract_frame(target, cancelled=self._thumb_cancel.is_set)
-                        s = self._open_store()
-                        try:
-                            if s.set_thumbnail(job, img):
-                                saved += 1
-                            else:
-                                skipped += 1
-                        finally:
-                            s.close(checkpoint=False)
-                    except ThumbnailCancelled:
-                        break
-                    except Exception:
-                        skipped += 1
-                    self._update_thumbs(done=idx, saved=saved, skipped=skipped)
-                self._update_thumbs(running=False, finished=True)
-                if self.on_push:
-                    self.on_push({'event': 'thumbs_done', 'saved': saved, 'skipped': skipped})
-            except Exception as exc:
-                self._update_thumbs(running=False, finished=True, error=str(exc))
+            def worker():
+                saved = skipped = 0
+                writer = None
+                try:
+                    writer = self._open_store()
 
-        threading.Thread(target=worker, daemon=True).start()
+                    def _save(job, img):
+                        try:
+                            return writer.set_thumbnail(job, img)
+                        except Exception:
+                            return False
+
+                    def _progress(done, sv, sk, current_name):
+                        self._update_thumbs(done=done, saved=sv, skipped=sk, current=current_name)
+
+                    saved, skipped = run_thumbnail_batch(
+                        jobs,
+                        _save,
+                        cancelled=self._thumb_cancel.is_set,
+                        on_progress=_progress,
+                    )
+                    self.pool.invalidate_covers()
+                    self._update_thumbs(running=False, finished=True, saved=saved, skipped=skipped)
+                    if self.on_push:
+                        self.on_push({'event': 'thumbs_done', 'saved': saved, 'skipped': skipped, 'video_ids': video_ids or []})
+                except Exception as exc:
+                    self._update_thumbs(running=False, finished=True, error=str(exc))
+                finally:
+                    if writer is not None:
+                        writer.close(checkpoint=False)
+
+            t = threading.Thread(target=worker, daemon=True)
+            self._thumb_thread = t
+            t.start()
 
     def _update_thumbs(self, **fields):
         with self._thumb_lock:
             self._thumb_state.update(fields)
 
+    def quiesce_workers(self, *, stop_share=True, close_player=True, timeout=5.0):
+        """Cancel and wait for active background workers and close pooled DB connections."""
+        with self._scan_lock:
+            self._scan_cancel.set()
+            scan_t = self._scan_thread
+        with self._thumb_lock:
+            self._thumb_cancel.set()
+            thumb_t = self._thumb_thread
+        if scan_t is not None and scan_t.is_alive():
+            scan_t.join(timeout=timeout)
+        if thumb_t is not None and thumb_t.is_alive():
+            thumb_t.join(timeout=timeout)
+        if stop_share:
+            try:
+                self.share_manager.stop()
+            except Exception:
+                pass
+        if close_player:
+            self.player.close_window(wait=True, timeout=min(timeout, 2.5))
+        self.pool.close_all()
+
     def shutdown(self):
-        self._scan_cancel.set()
-        self._thumb_cancel.set()
-        try:
-            self.share_manager.stop()
-        except Exception:
-            pass
+        self.quiesce_workers(stop_share=True, close_player=False, timeout=4.0)
         self.player.shutdown()
 
 
 class DesktopHandler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    socket_timeout = 15
+
+    def setup(self):
+        super().setup()
+        if hasattr(self.connection, 'settimeout'):
+            self.connection.settimeout(self.socket_timeout)
 
     def log_message(self, *_):
         pass
 
-    def _send(self, status, data, mime='application/json; charset=utf-8', *, cache='no-store', etag=None):
+    def _expected_origin(self):
+        addr = getattr(self.server, 'server_address', None)
+        if addr and len(addr) >= 2 and addr[1]:
+            return f'127.0.0.1:{addr[1]}'
+        return None
+
+    def _check_host(self):
+        host = (self.headers.get('Host') or '').strip().lower()
+        expected = self._expected_origin()
+        if expected is not None:
+            return host == expected
+        return bool(re.fullmatch(r'127\.0\.0\.1:\d+', host))
+
+    def _has_valid_session_cookie(self):
+        expected = getattr(self.server, 'session_cookie', None)
+        if not expected:
+            return True
+        raw_cookie = self.headers.get('Cookie') or ''
+        if not raw_cookie:
+            return False
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return False
+        morsel = jar.get('xueji_sid')
+        if morsel is None:
+            return False
+        return hmac.compare_digest(morsel.value.encode('utf-8'), expected.encode('utf-8'))
+
+    def _has_valid_token_header(self):
+        tok = self.headers.get('X-XueJi-Token', '')
+        return bool(tok) and hmac.compare_digest(tok.encode('utf-8'), self.server.token.encode('utf-8'))
+
+    def _check_post_origin(self):
+        sec_site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        if sec_site and sec_site not in ('same-origin', 'none'):
+            return False
+        origin = (self.headers.get('Origin') or '').strip().lower()
+        if origin:
+            expected = self._expected_origin()
+            if expected is not None:
+                return origin == f'http://{expected}'
+            return bool(re.fullmatch(r'http://127\.0\.0\.1:\d+', origin))
+        return True
+
+    def _send(self, status, data, mime='application/json; charset=utf-8', *, cache='no-store',
+              etag=None, extra_headers=None, csp=False):
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', cache)
         self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        if csp:
+            self.send_header('Content-Security-Policy', _HTML_CSP)
         if etag:
             self.send_header('ETag', etag)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         if data:
             self.wfile.write(data)
 
+    def _consume_boot_nonce(self, query_string):
+        lock = getattr(self.server, 'auth_lock', None)
+        if not query_string:
+            return False
+        boot = parse_qs(query_string).get('boot', [''])[0]
+        if not boot:
+            return False
+        if lock is not None:
+            with lock:
+                nonce = getattr(self.server, 'boot_nonce', None)
+                if nonce and hmac.compare_digest(boot.encode('utf-8'), nonce.encode('utf-8')):
+                    self.server.boot_nonce = None
+                    return True
+            return False
+        nonce = getattr(self.server, 'boot_nonce', None)
+        if nonce and hmac.compare_digest(boot.encode('utf-8'), nonce.encode('utf-8')):
+            self.server.boot_nonce = None
+            return True
+        return False
+
     def do_GET(self):
+        if not self._check_host():
+            return self._send(403, b'Forbidden', 'text/plain')
         url = urlsplit(self.path)
         path = url.path
-        ui = _ui_dir()
         try:
             if path == '/' or path == '/index.html':
-                html = (ui / 'index.html').read_text(encoding='utf-8')
-                html = html.replace('__XUEJI_TOKEN__', self.server.token)
-                return self._send(200, html.encode('utf-8'), 'text/html; charset=utf-8')
+                extra = {}
+                if getattr(self.server, 'session_cookie', None):
+                    if self._consume_boot_nonce(url.query):
+                        cookie_val = f'xueji_sid={self.server.session_cookie}; HttpOnly; SameSite=Strict; Path=/'
+                        return self._send(
+                            302, b'', 'text/plain',
+                            extra_headers={'Set-Cookie': cookie_val, 'Location': '/'},
+                        )
+                    if not (self._has_valid_session_cookie() or self._has_valid_token_header()):
+                        return self._send(403, b'Forbidden', 'text/plain')
+                raw_html, _ = _read_static_asset('index.html')
+                html = raw_html.decode('utf-8').replace('__XUEJI_TOKEN__', self.server.token)
+                return self._send(200, html.encode('utf-8'), 'text/html; charset=utf-8', extra_headers=extra, csp=True)
             if path == '/app.css':
-                return self._send(200, (ui / 'app.css').read_bytes(), 'text/css; charset=utf-8')
+                raw, etag = _read_static_asset('app.css')
+                if self.headers.get('If-None-Match') == etag:
+                    return self._send(304, b'', 'text/css; charset=utf-8', cache='no-cache', etag=etag)
+                return self._send(200, raw, 'text/css; charset=utf-8', cache='no-cache', etag=etag)
             if path == '/app.js':
-                return self._send(200, (ui / 'app.js').read_bytes(), 'application/javascript; charset=utf-8')
+                raw, etag = _read_static_asset('app.js')
+                if self.headers.get('If-None-Match') == etag:
+                    return self._send(304, b'', 'application/javascript; charset=utf-8', cache='no-cache', etag=etag)
+                return self._send(200, raw, 'application/javascript; charset=utf-8', cache='no-cache', etag=etag)
             m = re.fullmatch(r'/cover/(\d+)', path)
             if m:
+                if getattr(self.server, 'session_cookie', None):
+                    if not (self._has_valid_session_cookie() or self._has_valid_token_header()):
+                        return self._send(403, b'Forbidden', 'text/plain')
+                sec_site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+                if sec_site and sec_site not in ('same-origin', 'none'):
+                    return self._send(403, b'Forbidden', 'text/plain')
                 vid = int(m.group(1))
-                with closing(sqlite3.connect(self.server.db_path.as_uri() + '?mode=ro', uri=True)) as db:
-                    db.execute('PRAGMA busy_timeout=5000')
-                    row = db.execute(
-                        '''SELECT t.image FROM thumbnails t JOIN videos v ON v.id=t.video_id
-                           WHERE v.id=? AND t.size=v.size AND t.modified=v.modified
-                           AND t.relative_path=v.relative_path COLLATE NOCASE''',
-                        (vid,),
-                    ).fetchone()
-                if not row:
+                cover = self.server.controller.pool.get_cover(vid)
+                if not cover:
                     return self._send(404, b'', 'text/plain')
-                img = row[0]
-                etag = '"' + hashlib.sha256(img).hexdigest()[:16] + '"'
+                etag, img = cover
                 if self.headers.get('If-None-Match') == etag:
                     return self._send(304, b'', 'image/png', cache='private, max-age=300', etag=etag)
                 return self._send(200, img, 'image/png', cache='private, max-age=300', etag=etag)
             return self._send(404, b'Not Found', 'text/plain')
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
+        except sqlite3.Error:
+            self._send(503, b'Database Busy', 'text/plain')
         except OSError:
             self._send(500, b'Internal Error', 'text/plain')
 
     def do_POST(self):
+        if not self._check_host() or not self._check_post_origin():
+            return self._send(403, b'{"error":"Forbidden"}')
         if self.path != '/api':
             return self._send(404, b'{"error":"Not Found"}')
-        tok = self.headers.get('X-XueJi-Token', '')
-        if not hmac.compare_digest(tok.encode('utf-8'), self.server.token.encode('utf-8')):
+        if not self._has_valid_token_header():
             return self._send(403, b'{"error":"Forbidden"}')
+        if getattr(self.server, 'session_cookie', None):
+            # When Origin/Cookie session is active, allow valid header token (already verified above).
+            pass
+        ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+        if ctype and ctype != 'application/json':
+            return self._send(415, b'{"error":"Unsupported Media Type"}')
         try:
             length = int(self.headers.get('Content-Length', '0'))
             if not 0 < length <= 2_000_000:
                 return self._send(413, b'{"error":"Payload too large"}')
             body = json.loads(self.rfile.read(length).decode('utf-8'))
+            if not isinstance(body, dict):
+                return self._send(400, json.dumps({'error': '请求体必须是 JSON 对象。'}, ensure_ascii=False).encode('utf-8'))
             op = body.get('op')
             result = self.server.controller.handle(op, body)
             return self._send(200, json.dumps(result, ensure_ascii=False).encode('utf-8'))
-        except (ValueError, PermissionError, json.JSONDecodeError) as exc:
+        except (ValueError, PermissionError, KeyError, TypeError, json.JSONDecodeError) as exc:
             return self._send(400, json.dumps({'error': str(exc)}, ensure_ascii=False).encode('utf-8'))
         except (OSError, sqlite3.Error) as exc:
             return self._send(500, json.dumps({'error': str(exc)}, ensure_ascii=False).encode('utf-8'))
@@ -1072,24 +1367,29 @@ class DesktopHandler(BaseHTTPRequestHandler):
 
 class DesktopServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = False
+    request_queue_size = 64
 
     def __init__(self, db_path, controller):
         self.db_path = Path(db_path)
         self.controller = controller
         self.token = secrets.token_hex(32)
+        self.boot_nonce = secrets.token_hex(24)
+        self.session_cookie = secrets.token_hex(24)
+        self.auth_lock = threading.Lock()
         super().__init__(('127.0.0.1', 0), DesktopHandler)
 
 
 class DesktopBridge:
     """JS-callable native Windows file/folder picker & titlebar theme bridge via pywebview."""
+
     def __init__(self, controller):
         self.controller = controller
         self.window = None
 
     def set_theme(self, theme):
         dark = str(theme).lower() == 'dark'
-        return {'ok': _apply_webview_titlebar(self.window, dark)}
+        return {'ok': apply_webview_titlebar_dark(self.window, dark)}
 
     def pick_folder(self, title='选择资料源根目录'):
         import webview
@@ -1123,6 +1423,7 @@ class DesktopBridge:
             rel = normalize_relative(target.relative_to(base).as_posix())
             self.controller.player.close_window()
             store.relink_video(int(video_id), rel)
+            self.controller.pool.invalidate_covers()
             return {'ok': True, 'relative_path': rel}
         except Exception as exc:
             return {'error': str(exc)}
@@ -1164,15 +1465,16 @@ class DesktopBridge:
         if not res or len(res) == 0:
             return {'cancelled': True}
         src = str(res[0])
+        self.controller.quiesce_workers(stop_share=True, close_player=True, timeout=5.0)
         store = self.controller._open_store()
         try:
-            self.controller.player.close_window()
             before = store.restore(src)
             return {'ok': True, 'before': str(before)}
         except Exception as exc:
             return {'error': str(exc)}
         finally:
-            store.close(checkpoint=False)
+            store.close(checkpoint=True)
+            self.controller.pool.invalidate_covers()
 
 
 def run_desktop(data_dir):
@@ -1181,7 +1483,6 @@ def run_desktop(data_dir):
 
     data_dir = Path(data_dir)
     db_path = data_dir / 'library.sqlite3'
-    # Ensure database schema is initialized/upgraded up front before starting threads.
     init_store = Store(db_path, initialize_schema=True)
     init_store.close(checkpoint=False)
 
@@ -1192,7 +1493,7 @@ def run_desktop(data_dir):
         if win is None:
             return
         try:
-            payload = json.dumps(event, ensure_ascii=False)
+            payload = json.dumps(event, ensure_ascii=True)
             win.evaluate_js(f'window.onNativeEvent && window.onNativeEvent({payload})')
         except Exception:
             pass
@@ -1202,12 +1503,12 @@ def run_desktop(data_dir):
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     port = server.server_address[1]
-    url = f'http://127.0.0.1:{port}/'
+    url = f'http://127.0.0.1:{port}/?boot={server.boot_nonce}'
 
     bridge = DesktopBridge(controller)
-    prefs = _load_prefs(db_path)
-    width = int(prefs.get('web_width', 1360))
-    height = int(prefs.get('web_height', 860))
+    prefs = load_prefs(db_path)
+    width = safe_int(prefs.get('web_width'), 1360)
+    height = safe_int(prefs.get('web_height'), 860)
     initial_dark = prefs.get('theme') == 'dark'
     icon_path = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1])) / 'assets' / 'app.ico'
 
@@ -1225,24 +1526,37 @@ def run_desktop(data_dir):
     window_holder['window'] = window
 
     def on_shown():
-        _apply_webview_titlebar(window, initial_dark)
+        apply_webview_titlebar_dark(window, initial_dark)
 
     window.events.shown += on_shown
 
-    def on_closing():
+    cleaned_up = {'done': False}
+
+    def _cleanup_all():
+        if cleaned_up['done']:
+            return
+        cleaned_up['done'] = True
         try:
             store = Store(db_path, initialize_schema=False)
             try:
-                _save_prefs(store, {'web_width': window.width, 'web_height': window.height})
+                save_prefs(store, {'web_width': window.width, 'web_height': window.height})
             finally:
-                store.close(checkpoint=True)
+                store.close(checkpoint=False)
         except Exception:
             pass
         controller.shutdown()
-        server.shutdown()
-        server.server_close()
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        try:
+            final_store = Store(db_path, initialize_schema=False)
+            final_store.close(checkpoint=True)
+        except Exception:
+            pass
 
-    window.events.closing += on_closing
+    window.events.closing += _cleanup_all
 
     start_kwargs = {'gui': 'edgechromium'}
     if icon_path.exists():
@@ -1250,13 +1564,7 @@ def run_desktop(data_dir):
     try:
         webview.start(**start_kwargs)
     except TypeError:
-        # Older pywebview builds may not accept `icon` kwarg on Windows.
         webview.start(gui='edgechromium')
     finally:
-        controller.shutdown()
-        try:
-            server.shutdown()
-            server.server_close()
-        except Exception:
-            pass
+        _cleanup_all()
     return 0

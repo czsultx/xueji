@@ -1,52 +1,41 @@
 """Dedicated child-process host for the Dark Cinema libmpv Player (avoids WinForms/Tk thread clashes)."""
 import base64
+from collections import OrderedDict
 import json
 from pathlib import Path
 import sys
 import threading
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 
 from .dialogs import IntegerDialog
 from .player import Player
+from .prefs import load_prefs, record_recent_played, save_prefs
 from .store import Store
+
+_MAX_IMAGE_CACHE = 200
 
 
 class _WorkerApp:
     """Minimal Application adapter used when Player runs inside the IPC worker process."""
+
     def __init__(self, root, store, emit):
         self.root = root
         self.store = store
         self._emit = emit
         self.player = None
-        self.prefs = self._load_prefs()
-        self._images = {}
+        self.prefs = load_prefs(self.store.path)
+        self._images = OrderedDict()
         self.placeholder = tk.PhotoImage(width=86, height=48)
         self.placeholder.put('#1D2534', to=(0, 0, 86, 48))
 
-    def _prefs_path(self):
-        return self.store.path.parent / 'ui-prefs.json'
-
-    def _load_prefs(self):
-        try:
-            data = json.loads(self._prefs_path().read_text(encoding='utf-8'))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
     def save_prefs(self):
-        path = self._prefs_path()
-        try:
-            if self.store.is_source_location(path):
-                return
-            current = self._load_prefs()
-            for key in ('player_volume', 'player_speed', 'player_list_mode', 'player_geometry'):
-                if key in self.prefs:
-                    current[key] = self.prefs[key]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
-        except OSError:
-            pass
+        updates = {}
+        for key in ('player_volume', 'player_speed', 'player_list_mode', 'player_geometry'):
+            if key in self.prefs:
+                updates[key] = self.prefs[key]
+        if updates:
+            save_prefs(self.store, updates)
 
     def flush_editor(self):
         pass
@@ -68,33 +57,27 @@ class _WorkerApp:
 
     def record_video_open(self, video_id):
         self.store.record_video_open(video_id)
-        path = self._prefs_path()
-        try:
-            if not self.store.is_source_location(path):
-                current = self._load_prefs()
-                recent = [int(x) for x in current.get('recent_played', []) if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
-                vid = int(video_id)
-                current['recent_played'] = [vid] + [x for x in recent if x != vid][:99]
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
-        except OSError:
-            pass
+        record_recent_played(self.store, video_id)
 
     def cached_image(self, video_id):
         if video_id in self._images:
+            self._images.move_to_end(video_id)
             return self._images[video_id]
         raw = self.store.thumbnail(video_id)
         if not raw:
-            self._images[video_id] = None
-            return None
-        try:
-            full = tk.PhotoImage(data=base64.b64encode(raw).decode('ascii'))
-            small = full.subsample(3, 3)
-            self._images[video_id] = (full, small)
-            return self._images[video_id]
-        except tk.TclError:
-            self._images[video_id] = None
-            return None
+            val = None
+        else:
+            try:
+                full = tk.PhotoImage(data=base64.b64encode(raw).decode('ascii'))
+                small = full.subsample(3, 3)
+                val = (full, small)
+            except tk.TclError:
+                val = None
+        self._images[video_id] = val
+        self._images.move_to_end(video_id)
+        while len(self._images) > _MAX_IMAGE_CACHE:
+            self._images.popitem(last=False)
+        return val
 
     def add_like_count_menu(self, menu, *, vid=None, folder=None, player=None):
         def set_count(value=None):
@@ -138,7 +121,6 @@ def run_worker(db_path):
         root.tk.call('tk', 'scaling', 4 / 3)
         style = ttk.Style(root)
         style.theme_use('clam')
-        # Match light styling for modal dialogs spawned from player (MilkDialog/TagDialog/NotesDialog).
         style.configure('.', font=('Microsoft YaHei UI', 10), background='#F6F7FB', foreground='#111827')
         style.configure('TFrame', background='#F6F7FB')
         style.configure('TLabel', background='#F6F7FB', foreground='#111827')
@@ -154,32 +136,46 @@ def run_worker(db_path):
     icon = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1])) / 'assets' / 'app.ico'
     store = Store(Path(db_path), initialize_schema=False)
     app = _WorkerApp(root, store, emit)
+    store_closed = {'done': False}
+
+    def close_store_once():
+        if not store_closed['done']:
+            store_closed['done'] = True
+            try:
+                store.close(checkpoint=False)
+            except Exception:
+                pass
 
     def handle_cmd(msg):
+        if not isinstance(msg, dict):
+            return
         cmd = msg.get('cmd')
         if cmd == 'quit':
             if app.player and app.player.winfo_exists():
                 app.player.close()
-            store.close(checkpoint=False)
+            emit({'event': 'closed'})
+            close_store_once()
             root.quit()
             return
         if cmd == 'close':
             if app.player and app.player.winfo_exists():
                 app.player.close()
+            emit({'event': 'closed'})
             return
         if cmd == 'play':
-            vid = int(msg['video_id'])
-            start_at = msg.get('start_at')
-            if start_at is not None:
-                start_at = float(start_at)
             try:
+                vid = int(msg['video_id'])
+                start_at = msg.get('start_at')
+                if start_at is not None:
+                    start_at = float(start_at)
+                playlist_ids = msg.get('playlist_ids')
                 if app.player and app.player.winfo_exists():
-                    app.player.load(vid, start_at=start_at)
+                    app.player.load(vid, start_at=start_at, playlist_ids=playlist_ids)
                     app.player.deiconify()
                     app.player.lift()
                     app.player.focus_force()
                 else:
-                    app.player = Player(app, vid, start_at=start_at)
+                    app.player = Player(app, vid, start_at=start_at, playlist_ids=playlist_ids)
                     if icon.exists():
                         try:
                             app.player.iconbitmap(str(icon))
@@ -189,10 +185,6 @@ def run_worker(db_path):
                     app.player.focus_force()
             except Exception as exc:
                 emit({'event': 'error', 'message': str(exc)})
-                try:
-                    messagebox.showerror('播放器未能启动', str(exc), parent=root)
-                except tk.TclError:
-                    pass
 
     def reader():
         try:
@@ -219,6 +211,12 @@ def run_worker(db_path):
     try:
         root.mainloop()
     finally:
+        if app.player and app.player.winfo_exists():
+            try:
+                app.player.close()
+            except Exception:
+                pass
+        close_store_once()
         try:
             root.destroy()
         except tk.TclError:

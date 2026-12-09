@@ -145,7 +145,7 @@ class ThumbnailUI:
                 info = path.stat()
                 if info.st_size != job['size'] or info.st_mtime != job['modified']:
                     raise ValueError('文件已变化，请手动更新目录')
-                data = extract_frame(path, cancelled.is_set)
+                data = extract_frame(path, cancelled.is_set, duration=job.get('duration') or None)
                 post((job, data))
             except ThumbnailCancelled:
                 return

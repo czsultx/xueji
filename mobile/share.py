@@ -1,5 +1,6 @@
 """Paired local network companion for XueJi Android."""
 from contextlib import closing
+import gzip
 import hashlib
 import hmac
 import html
@@ -29,6 +30,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from catalog import catalog, Store
+from xueji.catalog_service import StorePool
 
 _EXTRA_MIME = {
     '.mp4': 'video/mp4',
@@ -42,6 +44,11 @@ _EXTRA_MIME = {
     '.ts': 'video/mp2t',
     '.mts': 'video/mp2t',
     '.m2ts': 'video/mp2t',
+    '.mpg': 'video/mpeg',
+    '.mpeg': 'video/mpeg',
+    '.vob': 'video/mpeg',
+    '.rm': 'application/vnd.rn-realmedia',
+    '.rmvb': 'application/vnd.rn-realmedia',
     '.ogv': 'video/ogg',
     '.3gp': 'video/3gpp',
 }
@@ -55,9 +62,21 @@ _HTML_CSP = (
     "frame-ancestors 'none'"
 )
 
+_WRITE_OPS = frozenset({
+    'like', 'milk', 'milk_update', 'milk_delete', 'count', 'edit', 'tags',
+    'open', 'progress', 'cover', 'marker', 'unmark', 'trash', 'trash_folder',
+    'paste', 'source_scan', 'source_add', 'source_edit', 'source_delete',
+    'restore', 'collection_new', 'collection_rename', 'collection_delete',
+    'collection_add', 'collection_remove', 'collection_move',
+    'folder_like', 'folder_count', 'folder_pin', 'folder_tags', 'folder_open',
+})
 
 DISCOVERY_PORT = 41888
 DEFAULT_SHARE_PORT = 8080
+
+_ASSET_LOCK = threading.Lock()
+_ASSET_CACHE = {}
+_PLAY_TOKEN_RE = re.compile(r'\{\{(TITLE|VIDEO_ID|DL_URL)\}\}')
 
 
 def _asset_dir():
@@ -67,6 +86,21 @@ def _asset_dir():
     if (base / 'mobile' / 'library.html').is_file():
         return base / 'mobile'
     return Path(__file__).resolve().parent
+
+
+def _read_asset(filename):
+    path = _asset_dir() / filename
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    with _ASSET_LOCK:
+        cached = _ASSET_CACHE.get(filename)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+    raw = path.read_bytes()
+    etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+    with _ASSET_LOCK:
+        _ASSET_CACHE[filename] = (sig, raw, etag)
+    return raw, etag
 
 
 def make_qr_svg(data, *, box_size=8, border=3):
@@ -89,8 +123,17 @@ def make_qr_svg(data, *, box_size=8, border=3):
     return ''.join(parts)
 
 
+def _subnet_broadcast(host_ip):
+    try:
+        net = ipaddress.IPv4Network(f'{host_ip}/24', strict=False)
+        return str(net.broadcast_address)
+    except ValueError:
+        return None
+
+
 class LanDiscoveryBeacon:
-    """UDP LAN auto-discovery responder & broadcaster on port 41888 (never leaks pairing PIN)."""
+    """UDP LAN auto-discovery responder & NIC-bound broadcaster on port 41888 (never leaks PIN)."""
+
     def __init__(self, host, port, *, name=None, discovery_port=DISCOVERY_PORT):
         self.host = host
         self.port = int(port)
@@ -104,6 +147,7 @@ class LanDiscoveryBeacon:
         from xueji import __version__
         return json.dumps({
             'app': 'xueji',
+            'proto': 1,
             'version': __version__,
             'name': self.name,
             'host': self.host,
@@ -115,17 +159,29 @@ class LanDiscoveryBeacon:
             return
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == 'nt' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.settimeout(0.5)
-            try:
-                sock.bind(('', self.discovery_port))
+            bound = False
+            for bind_addr in (('', self.discovery_port), (self.host, self.discovery_port)):
+                try:
+                    sock.bind(bind_addr)
+                    bound = True
+                    break
+                except OSError:
+                    continue
+            if bound:
                 self._sock = sock
                 t_listen = threading.Thread(target=self._listen_loop, args=(sock,), daemon=True)
                 t_listen.start()
                 self._threads.append(t_listen)
-            except OSError:
-                # Port already bound by another instance; still allow outbound announce pulses.
+            else:
                 sock.close()
         except OSError:
             return
@@ -150,17 +206,28 @@ class LanDiscoveryBeacon:
 
     def _announce_loop(self):
         msg = self.payload_bytes()
+        targets = []
+        sub_bcast = _subnet_broadcast(self.host)
+        if sub_bcast and sub_bcast != '255.255.255.255':
+            targets.append(sub_bcast)
+        targets.append('255.255.255.255')
         try:
             bcast = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             bcast.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                # Bind to the active LAN interface so Windows does not route broadcasts out WSL/VPN adapters.
+                bcast.bind((self.host, 0))
+            except OSError:
+                pass
         except OSError:
             return
         try:
             while not self._stop.is_set():
-                try:
-                    bcast.sendto(msg, ('255.255.255.255', self.discovery_port))
-                except OSError:
-                    pass
+                for dest in targets:
+                    try:
+                        bcast.sendto(msg, (dest, self.discovery_port))
+                    except OSError:
+                        pass
                 self._stop.wait(2.5)
         finally:
             try:
@@ -176,19 +243,23 @@ class LanDiscoveryBeacon:
                 sock.close()
             except OSError:
                 pass
-        self._threads.clear()
+        threads, self._threads = list(self._threads), []
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=1.0)
 
 
 def play_page(video_id, name):
-    template = (_asset_dir() / 'player.html').read_text(encoding='utf-8')
+    raw, _ = _read_asset('player.html')
+    template = raw.decode('utf-8')
     title = html.escape(name)
-    dl_url = f'/download/{video_id}?{urlencode({"name": name})}'
-    rendered = (
-        template
-        .replace('{{TITLE}}', title)
-        .replace('{{VIDEO_ID}}', str(int(video_id)))
-        .replace('{{DL_URL}}', html.escape(dl_url, quote=True))
-    )
+    dl_url = f'/download/{int(video_id)}?{urlencode({"name": name})}'
+    subs = {
+        'TITLE': title,
+        'VIDEO_ID': str(int(video_id)),
+        'DL_URL': html.escape(dl_url, quote=True),
+    }
+    rendered = _PLAY_TOKEN_RE.sub(lambda m: subs[m.group(1)], template)
     return rendered.encode('utf-8')
 
 
@@ -223,11 +294,28 @@ def extract_session_cookie(raw_header):
     return morsel.value if morsel is not None else ''
 
 
+def _default_route_ip():
+    """Probe the OS default-route local IPv4 without sending any packets on the wire."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('192.0.2.1', 80))
+            ip = s.getsockname()[0]
+            addr = ipaddress.ip_address(ip)
+            if addr.version == 4 and addr.is_private and not addr.is_loopback and not addr.is_link_local:
+                return ip
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def discover_lan_ips():
+    primary = _default_route_ip()
     try:
         raw = socket.gethostbyname_ex(socket.gethostname())[2]
     except OSError:
         raw = []
+    if primary:
+        raw = [primary, *raw]
     ips = []
     for ip in dict.fromkeys(raw):
         try:
@@ -236,30 +324,75 @@ def discover_lan_ips():
             continue
         if addr.version == 4 and addr.is_private and not addr.is_loopback and not addr.is_link_local:
             ips.append(ip)
-    # Prioritize common home/office LAN ranges (192.168.x.x) over virtual adapters (172.x / 10.x).
-    ips.sort(key=lambda ip: (0 if ip.startswith('192.168.') else 1 if ip.startswith('10.') else 2, ip))
+    ips.sort(key=lambda ip: (0 if ip == primary else 1, 0 if ip.startswith('192.168.') else 1 if ip.startswith('10.') else 2, ip))
     return ips
 
 
 class ShareServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
+
+    def rotate_credentials(self):
+        with self.auth_lock:
+            self.pin = f'{secrets.randbelow(10**8):08}'
+            self.token = secrets.token_hex(32)
+            self.attempts.clear()
+            return self.pin
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    socket_timeout = 15
+
+    def setup(self):
+        super().setup()
+        if hasattr(self.connection, 'settimeout'):
+            self.connection.settimeout(self.socket_timeout)
+
     def log_message(self, *args):
         pass
 
+    def _check_host(self):
+        addr = getattr(self.server, 'server_address', None)
+        if not addr or len(addr) < 2 or not addr[0] or addr[0] in ('0.0.0.0', ''):
+            return True
+        host = (self.headers.get('Host') or '').strip().lower()
+        if not host:
+            return False
+        expected = f'{addr[0]}:{addr[1]}'.lower()
+        if host == expected:
+            return True
+        if addr[1] == 80 and host == addr[0].lower():
+            return True
+        return False
+
     def _is_authed(self):
         token = extract_session_cookie(self.headers.get('Cookie', ''))
-        return bool(token) and hmac.compare_digest(token.encode('utf-8'), self.server.token.encode('utf-8'))
+        if not token:
+            return False
+        with self.server.auth_lock:
+            expected = self.server.token
+        return hmac.compare_digest(token.encode('utf-8'), expected.encode('utf-8'))
 
-    def send(self, status, data, mime='text/html; charset=utf-8', cookie=None, cache='no-store', etag=None, location=None):
+    def _accepts_gzip(self):
+        return 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+
+    def send(self, status, data, mime='text/html; charset=utf-8', cookie=None, cache='no-store',
+             etag=None, location=None, head_only=False):
+        compressed = False
+        if (data and len(data) >= 1024 and self._accepts_gzip()
+                and (mime.startswith('text/') or mime.startswith('application/json'))):
+            data = gzip.compress(data, compresslevel=5)
+            compressed = True
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', cache)
         self.send_header('X-Content-Type-Options', 'nosniff')
+        if compressed:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
         if mime.startswith('text/html'):
             self.send_header('X-Frame-Options', 'DENY')
             self.send_header('Content-Security-Policy', _HTML_CSP)
@@ -270,10 +403,46 @@ class Handler(BaseHTTPRequestHandler):
         if cookie:
             self.send_header('Set-Cookie', f'session={cookie}; HttpOnly; SameSite=Strict; Path=/')
         self.end_headers()
-        if data:
+        if data and not head_only:
             self.wfile.write(data)
 
+    def _run_catalog_rpc(self, args, allow_file_ops):
+        srv = self.server
+        op = args.get('op') if isinstance(args, dict) else None
+        pool = getattr(srv, 'pool', None)
+        heavy_lock = getattr(srv, 'heavy_lock', None)
+        if op in ('source_scan', 'paste', 'backup', 'restore'):
+            def _exec_heavy():
+                if op == 'restore' and pool is not None:
+                    pool.close_all()
+                store = Store(srv.db, initialize_schema=False)
+                try:
+                    return catalog(store, args, allow_file_ops=allow_file_ops)
+                finally:
+                    store.close(checkpoint=(op == 'restore'))
+                    if pool is not None:
+                        pool.invalidate_covers()
+            if heavy_lock is not None:
+                with heavy_lock:
+                    return _exec_heavy()
+            return _exec_heavy()
+
+        with srv.lock:
+            if pool is not None:
+                store = pool.get_store()
+                result = catalog(store, args, allow_file_ops=allow_file_ops)
+                if op in ('cover', 'trash', 'trash_folder', 'source_delete'):
+                    pool.invalidate_covers()
+                return result
+            store = Store(srv.db, initialize_schema=False)
+            try:
+                return catalog(store, args, allow_file_ops=allow_file_ops)
+            finally:
+                store.close(checkpoint=False)
+
     def do_POST(self):
+        if not self._check_host():
+            return self.send_error(403)
         if self.path == '/library':
             if (not self._is_authed()
                     or self.headers.get('X-XueJi') != 'catalog'
@@ -284,20 +453,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < length <= 800_000:
                     return self.send_error(413)
                 args = json.loads(self.rfile.read(length))
+                if not isinstance(args, dict):
+                    raise ValueError('请求格式无效')
                 allow_file_ops = bool(getattr(self.server, 'allow_file_ops', False))
-                op = args.get('op') if isinstance(args, dict) else None
-                store = Store(self.server.db, initialize_schema=False)
-                try:
-                    # Heavy host disk ops run outside the short RPC mutex; SQLite WAL + busy_timeout coordinates DB access.
-                    if op in ('source_scan', 'paste', 'backup', 'restore'):
-                        result = catalog(store, args, allow_file_ops=allow_file_ops)
-                    else:
-                        with self.server.lock:
-                            result = catalog(store, args, allow_file_ops=allow_file_ops)
-                finally:
-                    store.close(checkpoint=False)
+                op = args.get('op')
+                result = self._run_catalog_rpc(args, allow_file_ops)
+                on_change = getattr(self.server, 'on_change', None)
+                if on_change is not None and op in _WRITE_OPS:
+                    try:
+                        on_change(op)
+                    except Exception:
+                        pass
                 return self.send(200, json.dumps(result, ensure_ascii=False).encode('utf-8'), 'application/json')
-            except (ValueError, PermissionError, json.JSONDecodeError) as exc:
+            except (ValueError, PermissionError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 return self.send(400, json.dumps({'error': str(exc)}, ensure_ascii=False).encode('utf-8'), 'application/json')
             except (OSError, sqlite3.Error):
                 return self.send(500, json.dumps({'error': '电脑端处理失败，请检查资料盘和学迹状态。'}, ensure_ascii=False).encode('utf-8'), 'application/json')
@@ -313,6 +481,14 @@ class Handler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0] if self.client_address else 'unknown'
         with srv.auth_lock:
             now = time.monotonic()
+            # Prune stale IPs opportunistically to keep attempts map bounded
+            if len(srv.attempts) > 64:
+                for ip_key in list(srv.attempts.keys()):
+                    kept = [t for t in srv.attempts[ip_key] if now - t < 60]
+                    if kept:
+                        srv.attempts[ip_key] = kept
+                    else:
+                        srv.attempts.pop(ip_key, None)
             recent = [t for t in srv.attempts.get(client_ip, []) if now - t < 60]
             srv.attempts[client_ip] = recent
             if len(recent) >= 8:
@@ -321,20 +497,62 @@ class Handler(BaseHTTPRequestHandler):
                 recent.append(now)
                 return self.send(403, page('配对码错误', '<a href="/">重新输入</a>'))
             srv.attempts.pop(client_ip, None)
-        self.send(303, b'', 'text/html; charset=utf-8', cookie=srv.token, location='/')
+            issued_token = srv.token
+        self.send(303, b'', 'text/html; charset=utf-8', cookie=issued_token, location='/')
+
+    def do_HEAD(self):
+        self._dispatch_get(head_only=True)
 
     def do_GET(self):
+        self._dispatch_get(head_only=False)
+
+    def _dispatch_get(self, *, head_only=False):
+        if not self._check_host():
+            return self.send_error(403)
         try:
-            self.serve()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.serve(head_only=head_only)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
             pass
         except (FileNotFoundError, PermissionError, ValueError):
             self.send_error(404)
         except sqlite3.Error:
-            self.send(503, page('资料库暂不可用', '请检查电脑上的学迹资料库。'))
+            self.send(503, page('资料库暂不可用', '请检查电脑上的学迹资料库。'), head_only=head_only)
 
-    def serve(self):
-        srv = self.server
+    def _lookup_cover(self, vid):
+        pool = getattr(self.server, 'pool', None)
+        if pool is not None:
+            return pool.get_cover(vid)
+        with closing(sqlite3.connect(self.server.db.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('PRAGMA busy_timeout=5000')
+            row = db.execute(
+                '''SELECT t.image FROM thumbnails t JOIN videos v ON v.id=t.video_id
+                   WHERE v.id=? AND v.missing=0 AND t.size=v.size AND t.modified=v.modified
+                   AND t.relative_path=v.relative_path COLLATE NOCASE''',
+                (vid,),
+            ).fetchone()
+        if not row:
+            return None
+        img = row[0]
+        return '"' + hashlib.sha256(img).hexdigest()[:16] + '"', img
+
+    def _lookup_video_path(self, vid):
+        pool = getattr(self.server, 'pool', None)
+        if pool is not None:
+            conn = pool._get_ro_conn()
+            return conn.execute(
+                '''SELECT root,relative_path,v.name FROM videos v JOIN sources s ON s.id=v.source_id
+                   WHERE v.id=? AND missing=0''',
+                (vid,),
+            ).fetchone()
+        with closing(sqlite3.connect(self.server.db.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('PRAGMA busy_timeout=5000')
+            return db.execute(
+                '''SELECT root,relative_path,v.name FROM videos v JOIN sources s ON s.id=v.source_id
+                   WHERE v.id=? AND missing=0''',
+                (vid,),
+            ).fetchone()
+
+    def serve(self, *, head_only=False):
         if not self._is_authed():
             return self.send(
                 401,
@@ -343,38 +561,31 @@ class Handler(BaseHTTPRequestHandler):
                     '<form method=post action="/pair">电脑上的配对码<br>'
                     '<input name=pin inputmode=numeric required maxlength=8><button>连接</button></form>',
                 ),
+                head_only=head_only,
             )
         url = urlsplit(self.path)
         if url.path == '/':
-            return self.send(200, (_asset_dir() / 'library.html').read_bytes())
+            raw, etag = _read_asset('library.html')
+            if self.headers.get('If-None-Match') == etag:
+                return self.send(304, b'', 'text/html; charset=utf-8', cache='no-cache', etag=etag, head_only=head_only)
+            return self.send(200, raw, 'text/html; charset=utf-8', cache='no-cache', etag=etag, head_only=head_only)
 
         match = re.fullmatch(r'/(cover|play|video|download)/(\d+)', url.path)
         if not match:
             return self.send_error(404)
         kind, i = match.groups()
+        vid = int(i)
 
-        with closing(sqlite3.connect(srv.db.as_uri() + '?mode=ro', uri=True)) as db:
-            db.execute('PRAGMA busy_timeout=5000')
-            if kind == 'cover':
-                row = db.execute(
-                    '''SELECT t.image FROM thumbnails t JOIN videos v ON v.id=t.video_id
-                       WHERE v.id=? AND v.missing=0 AND t.size=v.size AND t.modified=v.modified
-                       AND t.relative_path=v.relative_path COLLATE NOCASE''',
-                    (i,),
-                ).fetchone()
-                if not row:
-                    return self.send_error(404)
-                img = row[0]
-                etag = '"' + hashlib.sha256(img).hexdigest()[:16] + '"'
-                if self.headers.get('If-None-Match') == etag:
-                    return self.send(304, b'', 'image/png', cache='private, max-age=300', etag=etag)
-                return self.send(200, img, 'image/png', cache='private, max-age=300', etag=etag)
+        if kind == 'cover':
+            cover = self._lookup_cover(vid)
+            if not cover:
+                return self.send_error(404)
+            etag, img = cover
+            if self.headers.get('If-None-Match') == etag:
+                return self.send(304, b'', 'image/png', cache='private, max-age=300', etag=etag, head_only=head_only)
+            return self.send(200, img, 'image/png', cache='private, max-age=300', etag=etag, head_only=head_only)
 
-            row = db.execute(
-                '''SELECT root,relative_path,v.name FROM videos v JOIN sources s ON s.id=v.source_id
-                   WHERE v.id=? AND missing=0''',
-                (i,),
-            ).fetchone()
+        row = self._lookup_video_path(vid)
         if not row:
             return self.send_error(404)
         root = Path(row[0]).resolve(strict=True)
@@ -382,20 +593,27 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_relative_to(root) or not target.is_file():
             return self.send_error(404)
         if kind == 'play':
-            return self.send(200, play_page(i, row[2]))
+            return self.send(200, play_page(vid, row[2]), head_only=head_only)
 
         with target.open('rb') as stream:
-            size = os.fstat(stream.fileno()).st_size
+            st = os.fstat(stream.fileno())
+            size = st.st_size
+            file_etag = f'"{size:x}-{st.st_mtime_ns:x}"'
             requested = self.headers.get('Range')
+            if_range = self.headers.get('If-Range')
+            if requested and if_range and if_range.strip() != file_etag:
+                requested = None
             if size == 0:
                 if requested:
                     self.send_response(416)
                     self.send_header('Content-Range', 'bytes */0')
+                    self.send_header('Content-Length', '0')
                     self.end_headers()
                     return
                 self.send_response(200)
                 self.send_header('Accept-Ranges', 'bytes')
                 self.send_header('Content-Type', guess_video_mime(target.name))
+                self.send_header('ETag', file_etag)
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('Content-Length', '0')
@@ -419,21 +637,31 @@ class Handler(BaseHTTPRequestHandler):
                 if start > end or start >= size:
                     self.send_response(416)
                     self.send_header('Content-Range', f'bytes */{size}')
+                    self.send_header('Content-Length', '0')
                     self.end_headers()
                     return
 
             self.send_response(206 if requested else 200)
             self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('ETag', file_etag)
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Cache-Control', 'no-store')
             if requested:
                 self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
             self.send_header('Content-Type', guess_video_mime(target.name))
             if kind == 'download':
-                self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(row[2])}")
+                ascii_fallback = re.sub(r'[^A-Za-z0-9._-]+', '_', row[2]).strip('_') or f'video_{vid}{target.suffix}'
+                self.send_header(
+                    'Content-Disposition',
+                    f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(row[2])}',
+                )
             left = end - start + 1
             self.send_header('Content-Length', str(left))
             self.end_headers()
+            if head_only:
+                return
+            if hasattr(self.connection, 'settimeout'):
+                self.connection.settimeout(30)
             stream.seek(start)
             while left > 0:
                 chunk = stream.read(min(left, 256 * 1024))
@@ -443,18 +671,20 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
 
 
-def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery=False):
-    # Ensure schema is initialized once at server startup instead of on every HTTP request.
+def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery=False, on_change=None):
     with closing(Store(db_path)) as _:
         pass
     srv = ShareServer((host, port), Handler)
     srv.db = Path(db_path)
+    srv.pool = StorePool(db_path)
     srv.pin = f'{secrets.randbelow(10**8):08}'
     srv.token = secrets.token_hex(32)
     srv.lock = threading.Lock()
+    srv.heavy_lock = threading.Lock()
     srv.auth_lock = threading.Lock()
     srv.attempts = {}
     srv.allow_file_ops = bool(allow_file_ops)
+    srv.on_change = on_change
     srv.beacon = None
     if enable_discovery:
         actual_host, actual_port = srv.server_address
@@ -463,15 +693,26 @@ def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery
     return srv
 
 
-def create_server_preferred(host, db_path, *, preferred_port=DEFAULT_SHARE_PORT, allow_file_ops=False, enable_discovery=True):
+def create_server_preferred(host, db_path, *, preferred_port=DEFAULT_SHARE_PORT, allow_file_ops=False,
+                            enable_discovery=True, on_change=None):
     """Try preferred_port first (so phones keep the same address); fall back to OS ephemeral port if busy."""
     pref = int(preferred_port or 0)
     if 1 <= pref <= 65535:
         try:
-            return create_server(host, pref, db_path, allow_file_ops=allow_file_ops, enable_discovery=enable_discovery)
+            return create_server(
+                host, pref, db_path,
+                allow_file_ops=allow_file_ops,
+                enable_discovery=enable_discovery,
+                on_change=on_change,
+            )
         except OSError:
             pass
-    return create_server(host, 0, db_path, allow_file_ops=allow_file_ops, enable_discovery=enable_discovery)
+    return create_server(
+        host, 0, db_path,
+        allow_file_ops=allow_file_ops,
+        enable_discovery=enable_discovery,
+        on_change=on_change,
+    )
 
 
 def stop_server_instance(srv):
@@ -488,6 +729,12 @@ def stop_server_instance(srv):
         srv.server_close()
     except OSError:
         pass
+    pool = getattr(srv, 'pool', None)
+    if pool is not None:
+        try:
+            pool.close_all()
+        except Exception:
+            pass
 
 
 def main():

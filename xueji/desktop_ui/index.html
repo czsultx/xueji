@@ -32,19 +32,19 @@
 
     <div class="nav-scroll" id="navScroll">
       <div class="nav-group">
-        <button class="nav-item active" data-nav="all" id="navAll">
+        <button class="nav-item active" data-nav="all" id="navAll" type="button">
           <span class="nav-ico">🎬</span><span class="nav-lbl">全部视频</span><span class="nav-badge" id="badgeAll">0</span>
         </button>
-        <button class="nav-item" data-nav="continue" id="navContinue">
+        <button class="nav-item" data-nav="continue" id="navContinue" type="button">
           <span class="nav-ico">⏱</span><span class="nav-lbl">继续观看</span><span class="nav-badge" id="badgeContinue">0</span>
         </button>
-        <button class="nav-item" data-nav="favorites" id="navFav">
+        <button class="nav-item" data-nav="favorites" id="navFav" type="button">
           <span class="nav-ico fav">♥</span><span class="nav-lbl">我喜欢的</span><span class="nav-badge" id="badgeFav">0</span>
         </button>
-        <button class="nav-item" data-nav="milk" id="navMilk">
+        <button class="nav-item" data-nav="milk" id="navMilk" type="button">
           <span class="nav-ico">🥛</span><span class="nav-lbl">牛奶记录</span><span class="nav-badge amber" id="badgeMilk">0</span>
         </button>
-        <button class="nav-item" data-nav="duplicates" id="navDup">
+        <button class="nav-item" data-nav="duplicates" id="navDup" type="button">
           <span class="nav-ico">✨</span><span class="nav-lbl">视频查重</span>
         </button>
       </div>
@@ -67,7 +67,7 @@
 
       <div class="nav-section">
         <div class="nav-sec-head">
-          <span>标签</span>
+          <span id="tagSecTitle">标签</span>
         </div>
         <div class="tag-cloud" id="tagNav"></div>
       </div>
@@ -121,13 +121,15 @@
     <div class="selection-bar" id="selBar">
       <span class="sel-count" id="selCount">已选 0 项</span>
       <span class="sel-div"></span>
-      <button class="sel-act" data-act="like">♥ 喜欢</button>
-      <button class="sel-act" data-act="tags">🏷 标签</button>
-      <button class="sel-act" data-act="state">📘 状态</button>
-      <button class="sel-act" data-act="col">📚 专题</button>
-      <button class="sel-act" data-act="col_remove" id="selColRemoveBtn" style="display:none">↩ 移出专题</button>
-      <button class="sel-act danger" data-act="trash">🗑 移入回收站</button>
-      <button class="sel-act muted" data-act="clear">取消</button>
+      <button class="sel-act" data-act="like" type="button">♥ 喜欢</button>
+      <button class="sel-act" data-act="unlike" type="button">♡ 取消喜欢</button>
+      <button class="sel-act" data-act="tags" type="button">🏷 标签</button>
+      <button class="sel-act" data-act="state" type="button">📘 状态</button>
+      <button class="sel-act" data-act="col" type="button">📚 专题</button>
+      <button class="sel-act" data-act="col_remove" id="selColRemoveBtn" type="button" style="display:none">↩ 移出专题</button>
+      <button class="sel-act" data-act="remove_archive" type="button">🗂 仅移出存档</button>
+      <button class="sel-act danger" data-act="trash" type="button">🗑 移入回收站</button>
+      <button class="sel-act muted" data-act="clear" type="button">取消</button>
     </div>
 
     <div class="task-pill" id="taskPill">
@@ -150,7 +152,7 @@
 <div class="modal-backdrop" id="modalBackdrop">
   <div class="modal-card" id="modalCard" role="dialog" aria-modal="true"></div>
 </div>
-<div class="toast-stack" id="toasts"></div>
+<div class="toast-stack" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
 <script src="/app.js"></script>
 </body>

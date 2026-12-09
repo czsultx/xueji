@@ -14,7 +14,7 @@ class MarkerPanel(ttk.Frame):
         self.player = player
         self.rows = []
         self.title_var = tk.StringVar()
-        ttk.Label(self, text='记下当前时刻，点击标记即可跳转', style='Player.Muted.TLabel').pack(anchor='w', pady=(0, 8))
+        ttk.Label(self, text='记下当前时刻，单击选中改名/删除，双击跳转', style='Player.Muted.TLabel').pack(anchor='w', pady=(0, 8))
         ttk.Entry(self, textvariable=self.title_var, width=27, style='Player.TEntry').pack(fill='x')
         ttk.Button(self, text='＋ 标记当前时刻', style='Player.Primary.TButton', command=self.add).pack(fill='x', pady=(8, 10))
         listing_frame = ttk.Frame(self, style='Player.Panel.TFrame')
@@ -31,6 +31,7 @@ class MarkerPanel(ttk.Frame):
         scroll.pack(side='right', fill='y')
         self.listing.pack(fill='both', expand=True)
         self.listing.bind('<ButtonRelease-1>', self.clicked)
+        self.listing.bind('<Double-1>', self.jump)
         self.listing.bind('<Return>', self.jump)
         footer = ttk.Frame(self, style='Player.Panel.TFrame')
         footer.pack(side='bottom', fill='x')
@@ -44,6 +45,10 @@ class MarkerPanel(ttk.Frame):
         listing_frame.pack(fill='both', expand=True)
 
     def refresh(self, sync=False):
+        if not self.player.current:
+            self.rows = []
+            self.listing.delete(*self.listing.get_children())
+            return
         self.rows = self.player.app.store.markers(self.player.current['id'])
         self.listing.delete(*self.listing.get_children())
         for i, marker in enumerate(self.rows):
@@ -62,6 +67,8 @@ class MarkerPanel(ttk.Frame):
         return int(items[0]) if items else None
 
     def persist(self, rows):
+        if not self.player.current:
+            return
         try:
             self.player.app.store.save_markers(self.player.current['id'],rows)
             self.refresh()
@@ -73,7 +80,7 @@ class MarkerPanel(ttk.Frame):
             messagebox.showerror('标记保存提示',str(exc),parent=self.player)
 
     def add(self):
-        if not self.player.ready:
+        if not self.player.ready or not self.player.current:
             self.player.status.set('视频加载完成后可添加标记')
             return
         value = max(0,self.player.position)
@@ -82,7 +89,7 @@ class MarkerPanel(ttk.Frame):
 
     def rename(self):
         index = self.selected()
-        if index is None:
+        if index is None or not self.player.current:
             return
         title = self.title_var.get().strip()
         if not title:
@@ -94,7 +101,7 @@ class MarkerPanel(ttk.Frame):
 
     def remove(self):
         index = self.selected()
-        if index is not None:
+        if index is not None and self.player.current:
             self.persist([row for i,row in enumerate(self.rows) if i!=index])
 
     def clicked(self,event):
@@ -102,7 +109,6 @@ class MarkerPanel(ttk.Frame):
         if item:
             self.listing.selection_set(item)
             self.title_var.set(self.rows[int(item)]['title'])
-            self.jump()
 
     def jump(self,_=None):
         index = self.selected()
@@ -117,6 +123,8 @@ class MarkerPanel(ttk.Frame):
         return 'break'
 
     def show_config(self):
+        if not self.player.current:
+            return
         try:
             store = self.player.app.store
             path = store.marker_config_path(self.player.current['id'])

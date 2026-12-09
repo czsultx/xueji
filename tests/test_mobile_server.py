@@ -279,6 +279,118 @@ class MobileServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(mk['milk_entry']['recorded_at'], '2025-10-01T21:00:00')
 
+        # milk_update edits note & recorded_at
+        log_id = mk['milk_entry']['id']
+        status, upd = self.api({
+            'op': 'milk_update', 'log_id': log_id, 'note': '修改后备注', 'recorded_at': '2025-10-02T22:30',
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(upd['ok'])
+        status, mstats = self.api({'op': 'milk_stats', 'year': 2025})
+        self.assertEqual(mstats['timeline'][0]['note'], '修改后备注')
+        self.assertEqual(mstats['timeline'][0]['recorded_at'], '2025-10-02T22:30:00')
+
+        # queue respects sort parameter
+        status, q_size = self.api({'op': 'queue', 'source': self.sid, 'recursive': True, 'sort': 'size'})
+        self.assertEqual(status, 200)
+        self.assertEqual(q_size[0]['id'], self.vid)
+
+    def test_head_gzip_multichunk_download_if_range_malformed_range_and_host_guard(self):
+        import gzip
+        # Add a >512 KB clip to verify multi-chunk streaming and /download Content-Disposition
+        big = self.src / 'Course' / '大视频 test.mp4'
+        big_data = (b'ABCDEFGH' * (70 * 1024))  # 560 KiB
+        big.write_bytes(big_data)
+        store = Store(self.db_path)
+        try:
+            st_big = big.stat()
+            store.apply_scan(self.sid, [
+                ScanEntry('Course/lesson.mkv', self.clip.stat().st_size, self.clip.stat().st_mtime, 120.0, 1920, 1080),
+                ScanEntry('Course/empty.mp4', 0, self.empty_clip.stat().st_mtime, 120.0, 1280, 720),
+                ScanEntry('Course/大视频 test.mp4', st_big.st_size, st_big.st_mtime, 300.0, 1920, 1080),
+            ])
+            big_vid = {v['name']: v['id'] for v in store.videos()}['大视频 test.mp4']
+        finally:
+            store.close()
+
+        cookie = {'Cookie': f'session={self.server.token}'}
+
+        # Host check rejects mismatched host when server_address is bound
+        self.server.server_address = ('192.168.1.10', 8080)
+        st, _, _ = self.request('GET', '/', headers={**cookie, 'Host': 'evil.com:8080'})
+        self.assertEqual(st, 403)
+
+        # HEAD on /video/<id> returns headers without body
+        st, hdrs, body = self.request('HEAD', f'/video/{big_vid}', headers=cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(int(hdrs.get('Content-Length', 0)), len(big_data))
+        self.assertEqual(body, b'')
+        etag = hdrs.get('ETag')
+        self.assertTrue(etag)
+
+        # If-Range matching ETag -> 206; mismatched ETag -> full 200
+        st, _, chunk = self.request('GET', f'/video/{big_vid}', headers={**cookie, 'Range': 'bytes=0-15', 'If-Range': etag})
+        self.assertEqual(st, 206)
+        self.assertEqual(chunk, big_data[:16])
+        st, _, full_body = self.request('GET', f'/video/{big_vid}', headers={**cookie, 'Range': 'bytes=0-15', 'If-Range': '"stale"'})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(full_body), len(big_data))
+
+        # Multi-chunk /download/<id> streams full bytes with ASCII fallback + filename*
+        st, hdrs, dl = self.request('GET', f'/download/{big_vid}', headers=cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(dl, big_data)
+        cd = hdrs.get('Content-Disposition', '')
+        self.assertIn('attachment; filename="', cd)
+        self.assertIn("filename*=UTF-8''", cd)
+
+        # Malformed Range -> 416 with Content-Length: 0
+        for bad_range in ('bytes=999-100', 'bytes=abc-def', 'bytes=99999999-'):
+            st, hdrs, body = self.request('GET', f'/video/{self.vid}', headers={**cookie, 'Range': bad_range})
+            self.assertEqual(st, 416, bad_range)
+            self.assertEqual(hdrs.get('Content-Length'), '0')
+            self.assertEqual(body, b'')
+
+        # Gzip compression on / and /library
+        st, hdrs, gz_html = self.request('GET', '/', headers={**cookie, 'Accept-Encoding': 'gzip, deflate'})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get('Content-Encoding'), 'gzip')
+        self.assertIn(b'parseHashView', gzip.decompress(gz_html))
+
+        # source_add rejects directory containing the SQLite database
+        self.server.allow_file_ops = True
+        st, err = self.api({'op': 'source_add', 'name': 'DBParent', 'root': str(self.base)})
+        self.assertEqual(st, 400)
+        self.assertIn('数据库', err['error'])
+
+    def test_beacon_proto_version_and_concurrent_rpc_and_streaming(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from xueji.catalog_service import StorePool
+
+        beacon = share.LanDiscoveryBeacon('192.168.1.10', 8080, name='LabPC')
+        payload = json.loads(beacon.payload_bytes().decode('utf-8'))
+        self.assertEqual(payload['proto'], 1)
+        self.assertNotIn('pin', payload)
+
+        # Wire StorePool + heavy_lock onto self.server and stress concurrent RPC + Range streaming
+        pool = StorePool(self.db_path)
+        self.server.pool = pool
+        self.server.heavy_lock = threading.Lock()
+        cookie = {'Cookie': f'session={self.server.token}'}
+        try:
+            def worker(idx):
+                if idx % 2 == 0:
+                    st, data = self.api({'op': 'list', 'source': self.sid, 'recursive': True})
+                    return st == 200 and len(data['videos']) == 2
+                st, _, chunk = self.request('GET', f'/video/{self.vid}', headers={**cookie, 'Range': 'bytes=2-7'})
+                return st == 206 and chunk == b'234567'
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(worker, range(24)))
+            self.assertTrue(all(results), results)
+        finally:
+            pool.close_all()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -11,9 +11,12 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
 .topbar h1{margin:0;font-size:15.5px;font-weight:650;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .btn{border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.08);color:#fff;border-radius:18px;padding:7px 13px;font:600 13px system-ui,sans-serif;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .btn:active{background:rgba(115,134,255,.28)}
+.btn:disabled{opacity:.42;cursor:default}
 .btn.accent{background:#5B6EF5;color:#fff;border-color:transparent}
 .btn.liked{background:rgba(251,113,133,.22);border-color:rgba(251,113,133,.65);color:#FDA4AF}
 .btn.milked{background:rgba(251,191,36,.22);border-color:rgba(251,191,36,.65);color:#FDE68A}
+.btn.loopon{background:rgba(92,225,198,.22);border-color:rgba(92,225,198,.65);color:#5CE1C6}
+.btn.danger{background:rgba(239,68,68,.2);border-color:rgba(239,68,68,.45);color:#FCA5A5}
 .modal{position:fixed;inset:0;background:rgba(5,8,14,.76);display:none;align-items:center;justify-content:center;padding:18px;z-index:40;backdrop-filter:blur(6px)}
 .modal.open{display:flex}
 .modal-box{width:100%;max-width:400px;background:#131A28;border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:20px;box-shadow:0 18px 48px rgba(0,0,0,.55)}
@@ -40,17 +43,24 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
 #seek{flex:1;accent-color:#7386FF;height:4px;cursor:pointer}
 .act-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .spacer{flex:1}
-#hud{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);padding:9px 16px;border-radius:14px;background:rgba(15,21,32,.9);border:1px solid rgba(255,255,255,.18);font:600 14px system-ui,sans-serif;color:#fff;pointer-events:none;opacity:0;transition:opacity .16s}
+#hud{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);padding:9px 16px;border-radius:14px;background:rgba(15,21,32,.9);border:1px solid rgba(255,255,255,.18);font:600 14px system-ui,sans-serif;color:#fff;pointer-events:none;opacity:0;transition:opacity .16s;max-width:86%;text-align:center}
 #hud.show{opacity:1}
+#errBanner{display:none;position:absolute;inset:0;background:rgba(11,15,23,.92);z-index:6;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;gap:10px}
+#errBanner.show{display:flex}
+#errBanner p{margin:0;color:#CBD5E1;font-size:13.5px;max-width:340px;line-height:1.55}
 .panel{max-width:820px;margin:14px auto;padding:0 14px 28px}
 .card{background:#131A28;border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:15px;margin-bottom:12px}
-.card h2{margin:0 0 10px;font-size:15px;color:#E8EEF9}
+.card h2{margin:0 0 10px;font-size:15px;color:#E8EEF9;display:flex;align-items:center;justify-content:space-between}
 .meta{color:#9BA8BE;font-size:13px;line-height:1.6}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .rates{display:flex;gap:6px;flex-wrap:wrap}
 .rate.active{background:#5B6EF5;color:#fff;border-color:transparent}
+.loop-info{font:12.5px ui-monospace,monospace;color:#9BA8BE;margin-bottom:10px}
+.marker-add{display:flex;gap:8px;margin-bottom:10px}
+.marker-add input{flex:1;min-width:0}
 .marker-item{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;background:rgba(255,255,255,.05);margin-top:6px;cursor:pointer}
-.marker-time{font:700 12.5px ui-monospace,monospace;color:#7386FF}
+.marker-item .m-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.marker-time{font:700 12.5px ui-monospace,monospace;color:#7386FF;flex-shrink:0}
 </style>
 </head>
 <body>
@@ -62,6 +72,14 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
 <section id="stage">
   <video id="v" playsinline webkit-playsinline preload="metadata" poster="/cover/{{VIDEO_ID}}" src="/video/{{VIDEO_ID}}"></video>
   <div id="hud"></div>
+  <div id="errBanner">
+    <strong>⚠ 当前浏览器无法直接播放此视频格式</strong>
+    <p id="errText">部分 MKV / AVI / FLV / RMVB 或 HEVC 编码需要本地解码器。建议使用「学迹 Android App」直连播放，或下载到手机本地打开。</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+      <button id="retryBtn" class="btn" type="button">↻ 重试</button>
+      <a class="btn accent" href="{{DL_URL}}">下载到本地播放</a>
+    </div>
+  </div>
   <div id="chrome" class="chrome">
     <div class="scrim-top">
       <span class="ftitle">{{TITLE}}</span>
@@ -100,11 +118,25 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
     </div>
   </div>
   <div class="card">
+    <h2><span>🔁 A–B 片段循环</span></h2>
+    <div id="loopInfo" class="loop-info">A --:-- → B --:--</div>
+    <div class="actions" style="margin-top:0">
+      <button id="loopABtn" class="btn" type="button">设为 A 点</button>
+      <button id="loopBBtn" class="btn" type="button">设为 B 点</button>
+      <button id="loopToggleBtn" class="btn" type="button" disabled>开始循环</button>
+      <button id="loopClearBtn" class="btn" type="button">清除</button>
+    </div>
+  </div>
+  <div class="card">
     <h2>播放速度</h2>
     <div id="rates" class="rates"></div>
   </div>
-  <div id="markerCard" class="card" style="display:none">
+  <div id="markerCard" class="card">
     <h2>片段标记</h2>
+    <div class="marker-add">
+      <input id="markerInput" class="modal-input" type="text" maxlength="100" placeholder="输入标记名称（留空自动用时间）">
+      <button id="markerAddBtn" class="btn accent" type="button">＋ 标记</button>
+    </div>
     <div id="markers"></div>
   </div>
 </main>
@@ -130,6 +162,7 @@ const v = document.getElementById('v');
 const stage = document.getElementById('stage');
 const chrome = document.getElementById('chrome');
 const hud = document.getElementById('hud');
+const errBanner = document.getElementById('errBanner');
 const seek = document.getElementById('seek');
 const cur = document.getElementById('cur');
 const dur = document.getElementById('dur');
@@ -146,6 +179,9 @@ const milkTime = document.getElementById('milkTime');
 const milkNote = document.getElementById('milkNote');
 const milkCancel = document.getElementById('milkCancel');
 const milkConfirm = document.getElementById('milkConfirm');
+const loopInfo = document.getElementById('loopInfo');
+const loopToggleBtn = document.getElementById('loopToggleBtn');
+const markerInput = document.getElementById('markerInput');
 let milkInitTime = '';
 
 function toLocalDt(d = new Date()) {
@@ -163,6 +199,10 @@ let lastTap = 0;
 let lastSave = 0;
 let milkPos = 0;
 let milkBusy = false;
+let pendingSeek = null;
+let loopA = null;
+let loopB = null;
+let loopActive = false;
 
 function fmt(s) {
   s = Math.max(0, Math.floor(s || 0));
@@ -178,7 +218,7 @@ function toast(text) {
   hud.textContent = text;
   hud.classList.add('show');
   clearTimeout(hudTimer);
-  hudTimer = setTimeout(() => hud.classList.remove('show'), 950);
+  hudTimer = setTimeout(() => hud.classList.remove('show'), 1300);
 }
 
 function showChrome(keep) {
@@ -193,6 +233,16 @@ function syncPlayUi() {
   const playing = !v.paused && !v.ended;
   playBtn.textContent = v.ended ? '↻' : playing ? '❚❚' : '▶';
   miniPlay.textContent = v.ended ? '重播' : playing ? '暂停' : '播放';
+}
+
+function safeSeek(sec) {
+  const target = Math.max(0, Number(sec) || 0);
+  if (v.readyState >= 1 && isFinite(v.duration) && v.duration > 0) {
+    v.currentTime = Math.min(target, v.duration);
+    pendingSeek = null;
+  } else {
+    pendingSeek = target;
+  }
 }
 
 function togglePlay() {
@@ -237,6 +287,52 @@ function renderRates() {
   }
 }
 
+function renderLoopUi() {
+  const aTxt = loopA == null ? '--:--' : fmt(loopA);
+  const bTxt = loopB == null ? '--:--' : fmt(loopB);
+  loopInfo.textContent = (loopActive ? '🔁 循环中 · ' : '') + `A ${aTxt} → B ${bTxt}`;
+  loopToggleBtn.disabled = !(loopA != null && loopB != null && loopB > loopA);
+  loopToggleBtn.textContent = loopActive ? '⏹ 停止循环' : '🔁 开始循环';
+  loopToggleBtn.className = 'btn' + (loopActive ? ' loopon' : '');
+}
+
+document.getElementById('loopABtn').onclick = () => {
+  if (!isFinite(v.currentTime)) return;
+  loopA = Math.max(0, v.currentTime);
+  if (loopB != null && loopB <= loopA) loopB = null;
+  loopActive = false;
+  renderLoopUi();
+  toast('已设 A 点 ' + fmt(loopA));
+};
+document.getElementById('loopBBtn').onclick = () => {
+  if (!isFinite(v.currentTime)) return;
+  if (loopA == null || v.currentTime <= loopA) {
+    toast('请先在更早的位置设置 A 点');
+    return;
+  }
+  loopB = v.currentTime;
+  loopActive = false;
+  renderLoopUi();
+  toast('已设 B 点 ' + fmt(loopB));
+};
+loopToggleBtn.onclick = () => {
+  if (loopA == null || loopB == null || loopB <= loopA) return;
+  loopActive = !loopActive;
+  if (loopActive) {
+    safeSeek(loopA);
+    v.play().catch(() => {});
+    toast(`开始循环 ${fmt(loopA)} → ${fmt(loopB)}`);
+  } else {
+    toast('已停止循环');
+  }
+  renderLoopUi();
+};
+document.getElementById('loopClearBtn').onclick = () => {
+  loopA = null; loopB = null; loopActive = false;
+  renderLoopUi();
+  toast('已清除 A–B 循环');
+};
+
 function isFs() {
   return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
 }
@@ -266,17 +362,19 @@ async function callApi(op, payload = {}, keepalive = false) {
       headers: {'Content-Type': 'application/json', 'X-XueJi': 'catalog'},
       body: JSON.stringify({...payload, op, id: vid}),
     });
-    if (!r.ok) return null;
-    return await r.json();
+    const j = await r.json().catch(() => null);
+    if (!r.ok) return { _error: j?.error || (r.status === 403 ? '连接已失效，请重新配对' : `请求失败 (${r.status})`) };
+    return j;
   } catch (e) {
-    return null;
+    return { _error: '无法连接电脑端服务' };
   }
 }
 
-function saveProgress(keepalive = false) {
+function saveProgress(keepalive = false, posOverride = null) {
   if (!info || !isFinite(v.duration) || v.duration <= 0) return;
   lastSave = Date.now();
-  callApi('progress', {stamp: info.stamp, position: v.currentTime, duration: v.duration}, keepalive);
+  const pos = posOverride != null ? posOverride : v.currentTime;
+  callApi('progress', {stamp: info.stamp, position: pos, duration: v.duration}, keepalive);
 }
 
 function applyInfo(d) {
@@ -304,11 +402,9 @@ function applyInfo(d) {
   ].filter(Boolean);
   document.getElementById('meta').textContent = parts.join('  ·  ') || '已连接电脑资料库';
 
-  const card = document.getElementById('markerCard');
   const list = document.getElementById('markers');
+  list.replaceChildren();
   if (d.markers?.length) {
-    card.style.display = '';
-    list.replaceChildren();
     for (const m of d.markers) {
       const row = document.createElement('div');
       row.className = 'marker-item';
@@ -316,19 +412,46 @@ function applyInfo(d) {
       timeEl.className = 'marker-time';
       timeEl.textContent = fmt(m.time);
       const titleEl = document.createElement('span');
+      titleEl.className = 'm-title';
       titleEl.textContent = m.title || '未命名标记';
-      row.append(timeEl, titleEl);
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn danger';
+      delBtn.style.cssText = 'padding:3px 9px;font-size:12px';
+      delBtn.textContent = '删除';
+      delBtn.onclick = async e => {
+        e.stopPropagation();
+        const res = await callApi('unmark', { marker: m });
+        if (res && !res._error) { applyInfo(res); toast('已删除标记'); }
+        else toast(res?._error || '删除失败');
+      };
+      row.append(timeEl, titleEl, delBtn);
       row.onclick = () => {
-        v.currentTime = m.time;
+        safeSeek(m.time);
         v.play().catch(() => {});
         toast('跳转到 ' + fmt(m.time));
       };
       list.append(row);
     }
   } else {
-    card.style.display = 'none';
+    const emp = document.createElement('div');
+    emp.className = 'meta';
+    emp.textContent = '暂无片段标记，播放到重点时刻点击「＋ 标记」即可保存。';
+    list.append(emp);
   }
 }
+
+document.getElementById('markerAddBtn').onclick = async () => {
+  const pos = isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0;
+  const res = await callApi('marker', { position: pos, title: markerInput.value.trim() });
+  if (res && !res._error) {
+    markerInput.value = '';
+    applyInfo(res);
+    toast('已标记 ' + fmt(pos));
+  } else {
+    toast(res?._error || '添加标记失败');
+  }
+};
 
 document.getElementById('backBtn').onclick = () => {
   if (history.length > 1) history.back();
@@ -343,7 +466,13 @@ fsBtn.onclick = toggleFullscreen;
 document.getElementById('fsCardBtn').onclick = toggleFullscreen;
 document.getElementById('likeBtn').onclick = async () => {
   const d = await callApi('like');
-  if (d) applyInfo(d);
+  if (d && !d._error) applyInfo(d);
+  else toast(d?._error || '操作失败');
+};
+document.getElementById('retryBtn').onclick = () => {
+  errBanner.classList.remove('show');
+  v.load();
+  v.play().catch(() => {});
 };
 
 async function openMilkModal() {
@@ -377,13 +506,13 @@ async function submitMilk() {
   const d = await callApi('milk', payload);
   milkBusy = false;
   milkConfirm.disabled = false;
-  if (d) {
+  if (d && !d._error) {
     applyInfo(d);
     closeMilkModal();
     const y = d.milk?.year ?? 1;
     toast(`🥛 已记录一杯牛奶（${fmt(milkPos)}）· 今年第 ${y} 杯`);
   } else {
-    toast('记录失败，请检查电脑连接');
+    toast(d?._error || '记录失败，请检查电脑连接');
   }
 }
 
@@ -416,7 +545,7 @@ document.addEventListener('webkitfullscreenchange', () => {
 });
 
 stage.addEventListener('click', e => {
-  if (e.target.closest('button,input,a')) return;
+  if (e.target.closest('button,input,a,#errBanner')) return;
   const now = Date.now();
   const rect = stage.getBoundingClientRect();
   const x = (e.clientX - rect.left) / rect.width;
@@ -440,23 +569,39 @@ seek.addEventListener('input', () => {
   dragging = true;
   if (isFinite(v.duration)) cur.textContent = fmt((v.duration * seek.value) / 1000);
 });
-seek.addEventListener('change', () => {
+const finishSeekDrag = () => {
+  if (!dragging) return;
   if (isFinite(v.duration)) v.currentTime = (v.duration * seek.value) / 1000;
   dragging = false;
   showChrome();
-});
+};
+seek.addEventListener('change', finishSeekDrag);
+seek.addEventListener('pointerup', finishSeekDrag);
+seek.addEventListener('touchend', finishSeekDrag);
+seek.addEventListener('touchcancel', () => { dragging = false; });
 
 const requestedPos = Number(new URLSearchParams(location.search).get('pos') || '0');
 
 v.addEventListener('loadedmetadata', () => {
+  errBanner.classList.remove('show');
   dur.textContent = fmt(v.duration);
-  if (requestedPos > 0 && requestedPos < v.duration - 1) {
+  v.playbackRate = rate;
+  if (pendingSeek != null && pendingSeek < v.duration) {
+    v.currentTime = pendingSeek;
+    pendingSeek = null;
+  } else if (requestedPos > 0 && requestedPos < v.duration - 1) {
     v.currentTime = requestedPos;
   } else if (info?.progress?.position > 0 && info.progress.position < v.duration - 2) {
     v.currentTime = info.progress.position;
   }
 });
+v.addEventListener('error', () => {
+  errBanner.classList.add('show');
+});
 v.addEventListener('timeupdate', () => {
+  if (loopActive && loopA != null && loopB != null && v.currentTime >= loopB) {
+    v.currentTime = loopA;
+  }
   if (!dragging && isFinite(v.duration) && v.duration > 0) {
     seek.value = Math.round((v.currentTime / v.duration) * 1000);
     cur.textContent = fmt(v.currentTime);
@@ -464,18 +609,26 @@ v.addEventListener('timeupdate', () => {
   }
   if (!v.paused && Date.now() - lastSave > 15000) saveProgress(false);
 });
-v.addEventListener('play', () => { syncPlayUi(); showChrome(); });
+v.addEventListener('play', () => { v.playbackRate = rate; syncPlayUi(); showChrome(); });
 v.addEventListener('pause', () => { syncPlayUi(); showChrome(true); saveProgress(false); });
-v.addEventListener('ended', () => { syncPlayUi(); showChrome(true); });
+v.addEventListener('ended', () => { syncPlayUi(); showChrome(true); saveProgress(false, v.duration); });
 
 window.addEventListener('pagehide', () => saveProgress(true));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) saveProgress(true);
+});
+
 renderRates();
+renderLoopUi();
 callApi('open').then(d => {
-  if (d) {
+  if (d && !d._error) {
     applyInfo(d);
-    if (isFinite(v.duration) && d.progress?.position > 0 && d.progress.position < v.duration - 2) {
+    if (!(requestedPos > 0) && pendingSeek == null && isFinite(v.duration) && d.progress?.position > 0 && d.progress.position < v.duration - 2) {
       v.currentTime = d.progress.position;
     }
+  } else {
+    document.getElementById('meta').textContent = d?._error || '读取视频信息失败';
+    toast(d?._error || '读取视频信息失败');
   }
 });
 </script>

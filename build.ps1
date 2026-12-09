@@ -1,4 +1,9 @@
-param([string]$AppName = '', [switch]$SkipTests, [switch]$OneFile)
+param(
+    [string]$AppName = '',
+    [switch]$SkipTests,
+    [switch]$OneFile,
+    [switch]$Clean
+)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -17,7 +22,7 @@ if (-not $AppName) {
 
 if (-not (Test-Path -LiteralPath $venvPy)) {
     $env:PYTHONPATH = Join-Path $PSScriptRoot '.build\packages'
-    & $py -m pip install --target .build/packages pymediainfo==7.0.1 send2trash==2.2.0 pywin32==312
+    & $py -m pip install --target .build\packages -r requirements.txt
     if ($LASTEXITCODE -ne 0) { throw 'Desktop dependency installation failed' }
 }
 
@@ -42,17 +47,30 @@ if (-not $ffmpeg) {
         $ffmpeg = Get-Item -LiteralPath $ffmpegPath
     }
 }
-if (-not $ffmpeg) { throw 'Install imageio-ffmpeg first' }
-Copy-Item -LiteralPath $ffmpeg.FullName -Destination '.build\ffmpeg.exe' -Force
+if (-not $ffmpeg) { throw 'Install imageio-ffmpeg first (see BUILD_ENV.md)' }
 
-if (-not (Test-Path '.build\libmpv\libmpv-2.dll')) { throw 'Install libmpv into .build/libmpv first; see README' }
+$ffmpegBin = Join-Path $PSScriptRoot '.build\ffmpeg.exe'
+$needFfmpegCopy = $true
+if (Test-Path -LiteralPath $ffmpegBin) {
+    $existingFf = Get-Item -LiteralPath $ffmpegBin
+    if ($existingFf.Length -eq $ffmpeg.Length -and $existingFf.LastWriteTimeUtc -eq $ffmpeg.LastWriteTimeUtc) {
+        $needFfmpegCopy = $false
+    }
+}
+if ($needFfmpegCopy) {
+    Copy-Item -LiteralPath $ffmpeg.FullName -Destination $ffmpegBin -Force
+}
+
+$mpvBin = Join-Path $PSScriptRoot '.build\libmpv\libmpv-2.dll'
+if (-not (Test-Path -LiteralPath $mpvBin)) {
+    throw 'Install libmpv into .build\libmpv\libmpv-2.dll first; see BUILD_ENV.md'
+}
 
 $specDir = Join-Path $PSScriptRoot '.build\spec'
-New-Item -ItemType Directory -Force -Path $specDir | Out-Null
+$workDir = Join-Path $PSScriptRoot '.build\work'
+New-Item -ItemType Directory -Force -Path $specDir, $workDir | Out-Null
 
 $icoPath = Join-Path $PSScriptRoot 'assets\app.ico'
-$ffmpegBin = Join-Path $PSScriptRoot '.build\ffmpeg.exe'
-$mpvBin = Join-Path $PSScriptRoot '.build\libmpv\libmpv-2.dll'
 $desktopUiDir = Join-Path $PSScriptRoot 'xueji\desktop_ui'
 $mobileDir = Join-Path $PSScriptRoot 'mobile'
 $mobileLibHtml = Join-Path $mobileDir 'library.html'
@@ -60,25 +78,58 @@ $mobilePlayHtml = Join-Path $mobileDir 'player.html'
 $thirdPartyDir = Join-Path $PSScriptRoot 'third_party'
 $modeFlag = if ($OneFile) { '--onefile' } else { '--onedir' }
 
-& $py -m PyInstaller --collect-all pymediainfo --collect-all webview --collect-all pythonnet --collect-all clr_loader --collect-all qrcode `
-    --clean --noconfirm $modeFlag --windowed `
-    --name $AppName --specpath $specDir --icon $icoPath `
-    --paths $PSScriptRoot --paths $mobileDir `
-    --hidden-import share --hidden-import catalog `
-    --add-binary "$ffmpegBin;bin" `
-    --add-binary "$mpvBin;bin" `
-    --add-data "$icoPath;assets" `
-    --add-data "$desktopUiDir;xueji\desktop_ui" `
-    --add-data "$mobileLibHtml;mobile" `
-    --add-data "$mobilePlayHtml;mobile" `
-    --add-data "$thirdPartyDir;third_party" `
-    (Join-Path $PSScriptRoot 'main.py')
+$pyiArgs = @(
+    '-m', 'PyInstaller',
+    '--collect-all', 'pymediainfo',
+    '--collect-all', 'webview',
+    '--collect-all', 'pythonnet',
+    '--collect-all', 'clr_loader',
+    '--hidden-import', 'qrcode',
+    '--hidden-import', 'qrcode.image.svg',
+    '--hidden-import', 'share',
+    '--hidden-import', 'catalog',
+    '--exclude-module', 'pydoc',
+    '--exclude-module', 'pydoc_data',
+    '--exclude-module', 'doctest',
+    '--exclude-module', 'win32ui',
+    '--exclude-module', 'webview.platforms.cocoa',
+    '--exclude-module', 'webview.platforms.gtk',
+    '--exclude-module', 'webview.platforms.qt',
+    '--exclude-module', 'webview.platforms.android',
+    '--noconfirm', $modeFlag, '--windowed',
+    '--name', $AppName,
+    '--specpath', $specDir,
+    '--workpath', $workDir,
+    '--icon', $icoPath,
+    '--paths', $PSScriptRoot,
+    '--paths', $mobileDir,
+    '--add-binary', "$ffmpegBin;bin",
+    '--add-binary', "$mpvBin;bin",
+    '--add-data', "$icoPath;assets",
+    '--add-data', "$desktopUiDir;xueji\desktop_ui",
+    '--add-data', "$mobileLibHtml;mobile",
+    '--add-data', "$mobilePlayHtml;mobile",
+    '--add-data', "$thirdPartyDir;third_party"
+)
+if ($Clean) { $pyiArgs += '--clean' }
+$pyiArgs += (Join-Path $PSScriptRoot 'main.py')
+
+& $py @pyiArgs
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
-Copy-Item 'third_party\*.txt' -Destination dist -Force
 if ($OneFile) {
+    Copy-Item 'third_party\*.txt' -Destination dist -Force
     Write-Output "Built: dist\$AppName.exe"
 } else {
-    Copy-Item 'third_party\*.txt' -Destination "dist\$AppName" -Force
+    $appDist = Join-Path $PSScriptRoot "dist\$AppName"
+    $internalDir = Join-Path $appDist '_internal'
+    if (Test-Path -LiteralPath $internalDir) {
+        # Strip debug symbols and unused non-x64 WebView2 loaders to trim bundle size.
+        Get-ChildItem -LiteralPath $internalDir -Recurse -Filter '*.pdb' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        foreach ($unusedArch in @('win-x86', 'win-arm64')) {
+            Get-ChildItem -LiteralPath $internalDir -Recurse -Directory -Filter $unusedArch -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Copy-Item 'third_party\*.txt' -Destination $appDist -Force
     Write-Output "Built: dist\$AppName\$AppName.exe"
 }

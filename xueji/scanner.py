@@ -1,4 +1,5 @@
 """An explicit, cancellable scan. No database changes until it finishes."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import math
 import os
@@ -6,7 +7,11 @@ from pathlib import Path
 import stat
 import time
 import xml.etree.ElementTree as ET
-from pymediainfo import MediaInfo
+
+try:
+    from pymediainfo import MediaInfo
+except ImportError:  # pragma: no cover - optional in minimal Python environments
+    MediaInfo = None
 
 from .paths import normalize_relative
 
@@ -44,6 +49,8 @@ def _nonneg_int(value):
 
 
 def media_entry(path, relative, size, modified):
+    if MediaInfo is None:
+        return ScanEntry(relative, size, modified)
     try:
         info = MediaInfo.parse(str(path), parse_speed=0.1)
         video = next(iter(info.video_tracks), None)
@@ -70,20 +77,21 @@ def scan(root, cancelled=lambda: False, progress=lambda count: None, cached_medi
     if not root.is_dir():
         raise FileNotFoundError('资料源不可用，请接入硬盘并确认根目录。存档没有修改。')
     result = []
+    uncached = []
     folders = []
     skipped = 0
     cache = cached_media or {}
-    pending = [root]
+    pending = [(str(root), '')]
     last_report = time.monotonic()
     reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
     while pending:
         if cancelled():
             raise ScanCancelled('已取消扫描，原存档保持不变。')
-        directory = pending.pop()
+        directory, rel_prefix = pending.pop()
         try:
             scanner = os.scandir(directory)
         except (PermissionError, OSError):
-            if directory == root:
+            if not rel_prefix:
                 raise
             skipped += 1
             continue
@@ -99,17 +107,16 @@ def scan(root, cancelled=lambda: False, progress=lambda count: None, cached_medi
                 # Skip symlinks, Windows junctions and other reparse points.
                 if entry.is_symlink() or (getattr(info, 'st_file_attributes', 0) & reparse_flag):
                     continue
+                raw_rel = f'{rel_prefix}/{entry.name}' if rel_prefix else entry.name
                 if entry.is_dir(follow_symlinks=False):
-                    raw_rel = Path(entry.path).relative_to(root).as_posix()
                     try:
                         rel = normalize_relative(raw_rel)
                     except ValueError:
                         skipped += 1
                         continue
-                    pending.append(Path(entry.path))
+                    pending.append((entry.path, rel))
                     folders.append(rel)
-                elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in VIDEO_EXTENSIONS:
-                    raw_rel = Path(entry.path).relative_to(root).as_posix()
+                elif entry.is_file(follow_symlinks=False) and os.path.splitext(entry.name)[1].lower() in VIDEO_EXTENSIONS:
                     try:
                         rel = normalize_relative(raw_rel)
                     except ValueError:
@@ -118,8 +125,41 @@ def scan(root, cancelled=lambda: False, progress=lambda count: None, cached_medi
                     cached = cache.get((rel.casefold(), info.st_size, info.st_mtime))
                     if cached is not None:
                         result.append(ScanEntry(rel, info.st_size, info.st_mtime, *cached))
+                        total_seen = len(result) + len(uncached)
+                        now = time.monotonic()
+                        if total_seen % 25 == 0 or now - last_report >= 0.25:
+                            progress(total_seen)
+                            last_report = now
                     else:
-                        result.append(media_entry(entry.path, rel, info.st_size, info.st_mtime))
+                        uncached.append((entry.path, rel, info.st_size, info.st_mtime))
+    if uncached:
+        workers = min(4, max(1, (os.cpu_count() or 2) // 2), len(uncached))
+        if workers <= 1 or MediaInfo is None:
+            for path_str, rel, size, mod in uncached:
+                if cancelled():
+                    raise ScanCancelled('已取消扫描，原存档保持不变。')
+                result.append(media_entry(path_str, rel, size, mod))
+                now = time.monotonic()
+                if len(result) % 25 == 0 or now - last_report >= 0.25:
+                    progress(len(result))
+                    last_report = now
+        else:
+            def _probe(item):
+                if cancelled():
+                    return None
+                path_str, rel, size, mod = item
+                return media_entry(path_str, rel, size, mod)
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_probe, item) for item in uncached]
+                for fut in as_completed(futures):
+                    if cancelled():
+                        for f in futures:
+                            f.cancel()
+                        raise ScanCancelled('已取消扫描，原存档保持不变。')
+                    entry_obj = fut.result()
+                    if entry_obj is not None:
+                        result.append(entry_obj)
                     now = time.monotonic()
                     if len(result) % 25 == 0 or now - last_report >= 0.25:
                         progress(len(result))

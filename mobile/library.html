@@ -47,6 +47,7 @@ main{max-width:860px;margin:0 auto;padding:12px 14px calc(86px + env(safe-area-i
 .sec-head h2{margin:0;font-size:14px;font-weight:700;color:var(--text2)}
 .pill-btn{border:1px solid var(--border);background:var(--surface);color:var(--text2);border-radius:99px;padding:6px 13px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:5px}
 .pill-btn:active{background:var(--hover);transform:scale(.97)}
+.pill-btn:disabled{opacity:.45}
 .pill-btn.primary{background:var(--accent);color:#fff;border-color:transparent}
 .pill-btn.amber{background:var(--amber-soft);color:var(--amber);border-color:var(--amber-border)}
 .pill-btn.rose{background:var(--rose-soft);color:var(--rose);border-color:transparent}
@@ -66,22 +67,22 @@ main{max-width:860px;margin:0 auto;padding:12px 14px calc(86px + env(safe-area-i
 /* 2-Column Big Cover Grid */
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}
 @media(min-width:600px){.grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}}
-.vcard{background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden;box-shadow:var(--shadow);display:flex;flex-direction:column}
+.vcard{background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden;box-shadow:var(--shadow);display:flex;flex-direction:column;content-visibility:auto;contain-intrinsic-size:180px 180px}
 .vcard-cov{position:relative;aspect-ratio:16/9;background:var(--surface2);overflow:hidden;display:block}
 .vcard-cov img{width:100%;height:100%;object-fit:cover;display:block}
 .vcard-ph{width:100%;height:100%;display:grid;place-items:center;color:var(--muted);font-size:24px;background:linear-gradient(135deg,var(--surface2),var(--hover))}
-.vcard-dur{position:absolute;right:6px;bottom:6px;padding:2px 6px;border-radius:6px;background:rgba(11,15,23,.76);color:#fff;font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums}
+.vcard-dur{position:absolute;right:6px;bottom:6px;padding:2px 6px;border-radius:6px;background:rgba(11,15,23,.84);color:#fff;font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums}
 .vcard-tr{position:absolute;right:6px;top:6px;display:flex;gap:4px}
-.mini-badge{padding:2px 6px;border-radius:99px;font-size:10.5px;font-weight:700;color:#fff;background:rgba(17,24,39,.7)}
-.mini-badge.fav{background:rgba(244,63,94,.9)}
-.mini-badge.milk{background:rgba(217,119,6,.92)}
-.vcard-ftag{position:absolute;left:6px;top:6px;padding:2px 7px;border-radius:99px;background:rgba(79,99,231,.88);color:#fff;font-size:10.5px;font-weight:700}
+.mini-badge{padding:2px 6px;border-radius:99px;font-size:10.5px;font-weight:700;color:#fff;background:rgba(17,24,39,.82)}
+.mini-badge.fav{background:rgba(244,63,94,.92)}
+.mini-badge.milk{background:rgba(217,119,6,.94)}
+.vcard-ftag{position:absolute;left:6px;top:6px;padding:2px 7px;border-radius:99px;background:rgba(79,99,231,.92);color:#fff;font-size:10.5px;font-weight:700}
 .vcard-prog{position:absolute;left:0;right:0;bottom:0;height:3.5px;background:rgba(15,23,42,.42);z-index:2;pointer-events:none}
 .vcard-prog-fill{height:100%;background:var(--accent);border-radius:0 2px 2px 0}
 .vcard-prog-fill.done{background:var(--green)}
 .cw-rail{display:flex;gap:10px;overflow-x:auto;padding-bottom:4px;scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch}
 .cw-rail::-webkit-scrollbar{display:none}
-.cw-card{flex:0 0 186px;scroll-snap-align:start}
+.cw-card{flex:0 0 186px;scroll-snap-align:start;content-visibility:visible}
 .q-row{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
 .q-row .pill-btn{padding:4px 10px;font-size:12px}
 .vcard-body{padding:9px 10px 10px;display:flex;gap:4px;align-items:flex-start}
@@ -93,12 +94,13 @@ main{max-width:860px;margin:0 auto;padding:12px 14px calc(86px + env(safe-area-i
 
 /* Compact List Cards */
 .list{display:flex;flex-direction:column;gap:8px}
-.row-card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:10px 11px;display:flex;align-items:center;gap:11px;box-shadow:var(--shadow)}
+.row-card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:10px 11px;display:flex;align-items:center;gap:11px;box-shadow:var(--shadow);content-visibility:auto;contain-intrinsic-size:auto 76px}
 .row-thumb{position:relative;width:104px;height:58px;border-radius:9px;overflow:hidden;background:var(--surface2);flex-shrink:0;display:grid;place-items:center;color:var(--muted)}
 .row-thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .row-body{flex:1;min-width:0}
 .row-title{font-size:14.5px;font-weight:650;line-height:1.35;color:var(--text);overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
 .row-sub{font-size:12px;color:var(--muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.load-more{margin:14px auto 4px;display:flex;align-items:center;justify-content:center;gap:10px;color:var(--muted);font-size:12.5px}
 
 /* Milk Mobile View */
 .m-bars{display:grid;grid-template-columns:repeat(12,1fr);gap:4px;align-items:end;height:86px;padding:14px 12px 10px;background:var(--surface);border:1px solid var(--border);border-radius:14px;margin-bottom:14px;box-shadow:var(--shadow)}
@@ -155,6 +157,7 @@ main{max-width:860px;margin:0 auto;padding:12px 14px calc(86px + env(safe-area-i
   <div class="top-row">
     <button class="ibtn" id="backBtn" type="button" style="display:none" aria-label="返回">‹</button>
     <div class="top-title" id="topTitle">学迹</div>
+    <button class="ibtn" id="refreshBtn" type="button" title="同步刷新">↻</button>
     <button class="ibtn" id="layoutBtn" type="button" title="切换网格 / 列表">⊞</button>
     <button class="ibtn" id="themeBtn" type="button" title="切换浅色 / 暗夜">🌙</button>
   </div>
@@ -187,8 +190,12 @@ const E = (tag, text, cls) => {
   return n;
 };
 
+const CHUNK_SIZE = 60;
 let view = {};
 let home = null;
+let cachedList = null;
+let cachedMilk = null;
+let chunkObserver = null;
 let clipboard = null;
 let serial = 0;
 let toastTimer = null;
@@ -196,6 +203,7 @@ let gridMode = localStorage.getItem('xj_m_grid') !== '0';
 let theme = localStorage.getItem('xj_m_theme') || 'light';
 let savedSort = localStorage.getItem('xj_m_sort') || 'favorite';
 let milkState = { year: new Date().getFullYear(), month: null, tab: 'timeline', videoFilter: null };
+let modalCancelFn = null;
 
 const SORT_OPTIONS = [
   ['favorite', '喜欢优先'],
@@ -234,14 +242,33 @@ function note(text) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
+function disconnectChunkObserver() {
+  if (chunkObserver) {
+    chunkObserver.disconnect();
+    chunkObserver = null;
+  }
+}
+
 function parseHashView() {
   if (location.hash && location.hash.length > 1) {
     try {
       const p = JSON.parse(decodeURIComponent(location.hash.slice(1)));
-      if (p && typeof p === 'object') return p;
+      if (p && typeof p === 'object') {
+        const clean = { ...p };
+        delete clean.scroll;
+        return clean;
+      }
     } catch (_) {}
   }
   return {};
+}
+
+function viewFromState(st) {
+  if (!st || typeof st !== 'object') return parseHashView();
+  if (st.view && typeof st.view === 'object') return { ...st.view };
+  const clean = { ...st };
+  delete clean.scroll;
+  return clean;
 }
 
 async function api(op, params = {}) {
@@ -271,7 +298,7 @@ function parseTags(s) {
   return s.split(/[,，、;\n]+/).map(x => x.trim()).filter(Boolean);
 }
 
-/* Custom Bottom Sheet & Centered Modal (zero prompt/confirm/alert!) */
+/* Custom Bottom Sheet & Leak-Free Centered Modal */
 function openSheet(buildFn) {
   const box = $('sheetBox');
   box.replaceChildren(E('div', null, 'sheet-handle'));
@@ -281,30 +308,52 @@ function openSheet(buildFn) {
 function closeSheet() { $('sheetOverlay').classList.remove('open'); }
 $('sheetOverlay').onclick = e => { if (e.target === $('sheetOverlay')) closeSheet(); };
 
-function openModal(buildFn) {
+function openModal(buildFn, { onCancel = null } = {}) {
+  if (modalCancelFn) {
+    const prev = modalCancelFn;
+    modalCancelFn = null;
+    prev();
+  }
+  modalCancelFn = onCancel;
   const box = $('modalBox');
   box.replaceChildren();
-  buildFn(box, closeModal);
+  buildFn(box, () => closeModal(false));
   $('modalOverlay').classList.add('open');
 }
-function closeModal() { $('modalOverlay').classList.remove('open'); }
-$('modalOverlay').onclick = e => { if (e.target === $('modalOverlay')) closeModal(); };
+function closeModal(cancelled = false) {
+  const cancel = modalCancelFn;
+  modalCancelFn = null;
+  $('modalOverlay').classList.remove('open');
+  if (cancelled && cancel) cancel();
+}
+$('modalOverlay').onclick = e => { if (e.target === $('modalOverlay')) closeModal(true); };
+
+// Exposed to Android Main.java so system Back dismisses open dialogs/sheets before leaving page.
+window.handleAndroidBack = () => {
+  if ($('modalOverlay').classList.contains('open')) { closeModal(true); return true; }
+  if ($('sheetOverlay').classList.contains('open')) { closeSheet(); return true; }
+  return false;
+};
 
 function askConfirm(title, sub, okLabel = '确认', danger = false) {
   return new Promise(resolve => {
+    let settled = false;
+    const done = val => { if (!settled) { settled = true; resolve(val); } };
     openModal((box, close) => {
       box.append(E('h3', title), E('p', sub, 'sheet-sub'));
       const acts = E('div', null, 'sheet-acts');
-      const cb = E('button', '取消', 'pill-btn'); cb.onclick = () => { close(); resolve(false); };
-      const ob = E('button', okLabel, 'pill-btn ' + (danger ? 'danger' : 'primary')); ob.onclick = () => { close(); resolve(true); };
+      const cb = E('button', '取消', 'pill-btn'); cb.onclick = () => { close(); done(false); };
+      const ob = E('button', okLabel, 'pill-btn ' + (danger ? 'danger' : 'primary')); ob.onclick = () => { close(); done(true); };
       acts.append(cb, ob);
       box.append(acts);
-    });
+    }, { onCancel: () => done(false) });
   });
 }
 
 function askInput(title, sub, initial = '', placeholder = '', okLabel = '确定') {
   return new Promise(resolve => {
+    let settled = false;
+    const done = val => { if (!settled) { settled = true; resolve(val); } };
     openModal((box, close) => {
       box.append(E('h3', title));
       if (sub) box.append(E('p', sub, 'sheet-sub'));
@@ -315,15 +364,15 @@ function askInput(title, sub, initial = '', placeholder = '', okLabel = '确定'
       f.append(inp);
       box.append(f);
       const acts = E('div', null, 'sheet-acts');
-      const cb = E('button', '取消', 'pill-btn'); cb.onclick = () => { close(); resolve(null); };
+      const cb = E('button', '取消', 'pill-btn'); cb.onclick = () => { close(); done(null); };
       const ob = E('button', okLabel, 'pill-btn primary');
-      const submit = () => { close(); resolve(inp.value); };
+      const submit = () => { close(); done(inp.value); };
       ob.onclick = submit;
       inp.onkeydown = e => { if (e.key === 'Enter') submit(); };
       acts.append(cb, ob);
       box.append(acts);
       setTimeout(() => { inp.focus(); inp.select(); }, 50);
-    });
+    }, { onCancel: () => done(null) });
   });
 }
 
@@ -377,11 +426,49 @@ function openMilkConfirm(v) {
   });
 }
 
+function openEditMilkModal(it) {
+  openModal((box, close) => {
+    box.append(E('h3', '✎ 编辑牛奶记录'), E('p', it.video_name, 'sheet-sub'));
+    const tf = E('div', null, 'sheet-field');
+    tf.append(E('label', '记录日期与时间'));
+    const dtInp = document.createElement('input');
+    dtInp.type = 'datetime-local';
+    dtInp.value = (it.recorded_at || '').slice(0, 16);
+    tf.append(dtInp);
+    const nf = E('div', null, 'sheet-field');
+    nf.append(E('label', '备注'));
+    const noteInp = document.createElement('input');
+    noteInp.maxLength = 500;
+    noteInp.value = it.note || '';
+    nf.append(noteInp);
+    box.append(tf, nf);
+    const acts = E('div', null, 'sheet-acts');
+    const cb = E('button', '取消', 'pill-btn'); cb.onclick = close;
+    const ob = E('button', '保存修改', 'pill-btn primary');
+    ob.onclick = async () => {
+      ob.disabled = true;
+      try {
+        const payload = { log_id: it.id, note: noteInp.value.trim() };
+        if (dtInp.value) payload.recorded_at = dtInp.value.length === 16 ? dtInp.value + ':00' : dtInp.value;
+        await api('milk_update', payload);
+        close();
+        note('牛奶记录已更新');
+        await render();
+      } catch (err) { note(err.message); ob.disabled = false; }
+    };
+    acts.append(cb, ob);
+    box.append(acts);
+  });
+}
+
 function go(nextView, replace = false) {
-  history.replaceState({ ...view, scroll: scrollY }, '');
-  if (replace) history.replaceState(nextView, '', '#' + encodeURIComponent(JSON.stringify(nextView)));
-  else history.pushState(nextView, '', '#' + encodeURIComponent(JSON.stringify(nextView)));
-  view = nextView;
+  const cleanNext = { ...nextView };
+  delete cleanNext.scroll;
+  history.replaceState({ view: { ...view }, scroll: scrollY }, '');
+  const hash = '#' + encodeURIComponent(JSON.stringify(cleanNext));
+  if (replace) history.replaceState({ view: cleanNext, scroll: 0 }, '', hash);
+  else history.pushState({ view: cleanNext, scroll: 0 }, '', hash);
+  view = cleanNext;
   scrollTo(0, 0);
   return render();
 }
@@ -449,7 +536,7 @@ function videoSheet(v) {
     saveRow.append(sb);
     box.append(saveRow);
 
-    if (home.collections.length) {
+    if (home?.collections?.length) {
       const c = fieldEl(box, '加入专题 / 合集', '', 'select');
       for (const x of home.collections) c.add(new Option(x.name, x.id));
       const ar = E('div', null, 'sheet-acts');
@@ -469,12 +556,12 @@ function videoSheet(v) {
       box.append(cr);
     }
 
-    if (home.allow_file_ops) {
+    if (home?.allow_file_ops) {
       const list = E('div', null, 'sheet-list');
       const cp = E('button', '📋 复制视频', 'sheet-row');
-      cp.onclick = () => { clipboard = { source: v.source_id, relative: v.relative_path, cut: false }; close(); note('已复制，进入目标文件夹后点击粘贴'); render(); };
+      cp.onclick = () => { clipboard = { source: v.source_id, relative: v.relative_path, cut: false }; close(); note('已复制，进入目标文件夹后点击粘贴'); renderListFromCache(); };
       const ct = E('button', '✂ 剪切视频', 'sheet-row');
-      ct.onclick = () => { clipboard = { source: v.source_id, relative: v.relative_path, cut: true }; close(); note('已剪切，进入目标文件夹后点击粘贴'); render(); };
+      ct.onclick = () => { clipboard = { source: v.source_id, relative: v.relative_path, cut: true }; close(); note('已剪切，进入目标文件夹后点击粘贴'); renderListFromCache(); };
       const tr = E('button', '🗑 移入电脑回收站', 'sheet-row danger');
       tr.onclick = async () => {
         if (await askConfirm('移入电脑回收站', `确定将「${v.name}」移入电脑回收站？`, '移入回收站', true)) {
@@ -504,12 +591,12 @@ function folderSheet(d) {
     sb.onclick = () => mutate('folder_tags', { ...p, tags: parseTags(t.value) });
     sr.append(sb);
     box.append(sr);
-    if (home.allow_file_ops) {
+    if (home?.allow_file_ops) {
       const list = E('div', null, 'sheet-list');
       const cp = E('button', '📋 复制文件夹', 'sheet-row');
-      cp.onclick = () => { clipboard = { source: p.source, relative: p.folder, cut: false }; close(); note('已复制文件夹'); render(); };
+      cp.onclick = () => { clipboard = { source: p.source, relative: p.folder, cut: false }; close(); note('已复制文件夹'); renderListFromCache(); };
       const ct = E('button', '✂ 剪切文件夹', 'sheet-row');
-      ct.onclick = () => { clipboard = { source: p.source, relative: p.folder, cut: true }; close(); note('已剪切文件夹'); render(); };
+      ct.onclick = () => { clipboard = { source: p.source, relative: p.folder, cut: true }; close(); note('已剪切文件夹'); renderListFromCache(); };
       const del = E('button', '🗑 删除整个文件夹', 'sheet-row danger');
       del.onclick = async () => {
         if (await askConfirm('移入电脑回收站', `确定将整个「${p.folder}」移入回收站？`, '确认删除', true)) {
@@ -525,7 +612,7 @@ function folderSheet(d) {
 function sourceSheet(s) {
   openSheet(box => {
     box.append(E('h3', s ? s.name : '添加资料源'));
-    if (home.allow_file_ops) {
+    if (home?.allow_file_ops) {
       const n = fieldEl(box, '资料源名称', s?.name || '');
       const r = fieldEl(box, '电脑目录路径', s?.root || '');
       const sr = E('div', null, 'sheet-acts');
@@ -539,7 +626,7 @@ function sourceSheet(s) {
       const sc = E('button', '🔄 立即扫描更新目录', 'sheet-row');
       sc.onclick = () => mutate('source_scan', { source: s.id });
       list.append(sc);
-      if (home.allow_file_ops) {
+      if (home?.allow_file_ops) {
         const rm = E('button', '🗑 移除资料源存档', 'sheet-row danger');
         rm.onclick = async () => {
           if (await askConfirm('移除资料源存档', `移除「${s.name}」的记录？硬盘视频不会删除。`, '移除', true)) {
@@ -602,18 +689,31 @@ function duplicateSheet(scopeView = {}) {
             selBar.append(b);
           }
           resBox.append(selBar);
-          if (home.allow_file_ops) {
+          if (home?.allow_file_ops) {
             const db = E('button', '🗑 移入电脑回收站', 'pill-btn danger');
             db.style.width = '100%'; db.style.marginTop = '10px';
             db.onclick = async () => {
               const chosen = items.filter(x => x.c.checked);
               if (!chosen.length) return;
               if (!await askConfirm('移入回收站', `将选中的 ${chosen.length} 个重复视频移入电脑回收站？`, '确认删除', true)) return;
+              db.disabled = true;
+              let ok = 0;
+              let failed = 0;
               try {
-                for (const it of chosen) await api('trash', { id: it.v.id, stamp: it.v.stamp });
+                for (const it of chosen) {
+                  try {
+                    await api('trash', { id: it.v.id, stamp: it.v.stamp });
+                    ok += 1;
+                  } catch (_) {
+                    failed += 1;
+                  }
+                }
                 close();
-                note(`已删除 ${chosen.length} 个重复视频`);
-              } finally { await render(); }
+                note(failed ? `已删除 ${ok} 个，${failed} 个失败` : `已删除 ${ok} 个重复视频`);
+              } finally {
+                db.disabled = false;
+                await render();
+              }
             };
             resBox.append(db);
           }
@@ -657,8 +757,13 @@ function makeProgressStrip(item) {
   return wrap;
 }
 
+function buildQueueParam() {
+  const activeSort = view.sort || savedSort || 'favorite';
+  return encodeURIComponent(JSON.stringify({ ...view, sort: activeSort }));
+}
+
 function buildItemCard(item, isFolder) {
-  const url = isFolder ? null : (`/play/${item.id}?queue=` + encodeURIComponent(JSON.stringify(view)));
+  const url = isFolder ? null : (`/play/${item.id}?queue=` + buildQueueParam());
   const coverId = isFolder ? item.cover_ids?.[0] : (item.has_thumb ? item.id : null);
   const onOpen = isFolder ? async () => {
     await api('folder_open', { source: item.source || view.source, folder: item.relative_path }).catch(() => {});
@@ -739,15 +844,9 @@ function buildItemCard(item, isFolder) {
   return card;
 }
 
-async function renderMilkTab(seq) {
-  $('topTitle').textContent = '🥛 牛奶记录';
-  const d = await api('milk_stats', {
-    year: milkState.year === 'all' ? null : milkState.year,
-    month: milkState.month,
-    video_id: milkState.videoFilter?.id ?? null,
-    q: view.q || '',
-  });
-  if (seq !== serial) return;
+function renderMilkFromCache() {
+  const d = cachedMilk;
+  if (!d) return;
   const app = $('app');
   app.replaceChildren();
 
@@ -785,7 +884,6 @@ async function renderMilkTab(seq) {
   }
   app.append(kpi);
 
-  // 12-month mini bar chart
   const bars = E('div', null, 'm-bars');
   const maxM = Math.max(1, ...(s.monthly || [0]));
   (s.monthly || Array(12).fill(0)).forEach((cnt, idx) => {
@@ -803,9 +901,9 @@ async function renderMilkTab(seq) {
 
   const seg = E('div', null, 'seg-tabs');
   const t1 = E('button', `📅 时间线 (${d.timeline.length})`, 'seg-tab' + (milkState.tab === 'timeline' ? ' active' : ''));
-  t1.onclick = () => { milkState.tab = 'timeline'; render(); };
+  t1.onclick = () => { milkState.tab = 'timeline'; renderMilkFromCache(); };
   const t2 = E('button', `🏆 视频排行 (${d.videos.length})`, 'seg-tab' + (milkState.tab === 'videos' ? ' active' : ''));
-  t2.onclick = () => { milkState.tab = 'videos'; render(); };
+  t2.onclick = () => { milkState.tab = 'videos'; renderMilkFromCache(); };
   seg.append(t1, t2);
   app.append(seg);
 
@@ -821,10 +919,11 @@ async function renderMilkTab(seq) {
       if (!byDate.has(it.date)) byDate.set(it.date, []);
       byDate.get(it.date).push(it);
     }
+    const frag = document.createDocumentFragment();
     for (const [dateStr, items] of byDate) {
       const dh = E('div', null, 'day-head');
       dh.append(E('span', dateStr), E('span', `${items.length} 杯`, 'day-pill'));
-      app.append(dh);
+      frag.append(dh);
       const list = E('div', null, 'list');
       for (const it of items) {
         const card = E('div', null, 'row-card');
@@ -835,17 +934,22 @@ async function renderMilkTab(seq) {
         const sub = E('div', null, 'row-sub');
         sub.append(E('span', `▶ ${fmtTime(it.position)}`, 'pos-tag'), document.createTextNode(`${it.time.slice(0, 5)}${it.note ? ' · ' + it.note : ''}`));
         body.append(sub);
+        const editB = E('button', '✎', 'more-btn');
+        editB.title = '编辑';
+        editB.onclick = () => openEditMilkModal(it);
         const del = E('button', '✕', 'more-btn');
+        del.title = '删除';
         del.onclick = async () => {
           if (await askConfirm('删除记录', `删除 ${it.recorded_at.replace('T', ' ')} 的牛奶记录？`, '删除', true)) {
             await mutate('milk_delete', { log_id: it.id });
           }
         };
-        card.append(body, del);
+        card.append(body, editB, del);
         list.append(card);
       }
-      app.append(list);
+      frag.append(list);
     }
+    app.append(frag);
   } else {
     if (!d.videos.length) {
       const emp = E('div', null, 'empty');
@@ -854,6 +958,7 @@ async function renderMilkTab(seq) {
       return;
     }
     const list = E('div', null, 'list');
+    const frag = document.createDocumentFragment();
     d.videos.forEach((r, idx) => {
       const card = E('div', null, 'row-card');
       const url = r.video_exists && r.video_id ? `/play/${r.video_id}` : null;
@@ -871,10 +976,24 @@ async function renderMilkTab(seq) {
       subN.style.cssText = 'font-size:11px;color:var(--muted)';
       stat.append(topN, subN);
       card.append(rank, body, stat);
-      list.append(card);
+      frag.append(card);
     });
+    list.append(frag);
     app.append(list);
   }
+}
+
+async function renderMilkTab(seq) {
+  $('topTitle').textContent = '🥛 牛奶记录';
+  const d = await api('milk_stats', {
+    year: milkState.year === 'all' ? null : milkState.year,
+    month: milkState.month,
+    video_id: milkState.videoFilter?.id ?? null,
+    q: view.q || '',
+  });
+  if (seq !== serial) return;
+  cachedMilk = d;
+  renderMilkFromCache();
 }
 
 async function renderMoreTab(seq) {
@@ -908,7 +1027,10 @@ async function renderMoreTab(seq) {
     box.append(list);
   });
   const thB = E('button', theme === 'dark' ? '☀️ 切换为浅色主题' : '🌙 切换为暗夜影院主题', 'sheet-row');
-  thB.onclick = () => { applyTheme(theme === 'dark' ? 'light' : 'dark'); render(); };
+  thB.onclick = () => {
+    applyTheme(theme === 'dark' ? 'light' : 'dark');
+    thB.textContent = theme === 'dark' ? '☀️ 切换为浅色主题' : '🌙 切换为暗夜影院主题';
+  };
   sec1.append(dupB, bakB, thB);
   app.append(sec1);
 
@@ -919,147 +1041,16 @@ async function renderMoreTab(seq) {
   app.append(info);
 }
 
-async function render() {
-  const seq = ++serial;
-  syncChrome();
-  const tab = activeTabName();
-  if (tab === 'milk') return renderMilkTab(seq);
-  if (tab === 'more') return renderMoreTab(seq);
-
-  const library = Boolean(view.source || view.favorite || view.collection || view.recursive || view.q || view.tag || view.state || view.continue_watching);
-  let list = null;
-  const activeSort = view.sort || savedSort || 'favorite';
-  if (library) {
-    list = await api('list', { ...view, sort: activeSort, include_home: true });
-    if (seq !== serial) return;
-    home = list.home;
-  } else {
-    home = await api('home');
-    if (seq !== serial) return;
-  }
-
+function renderListFromCache() {
+  if (!cachedList) return;
+  disconnectChunkObserver();
+  const list = cachedList;
   const app = $('app');
   app.replaceChildren();
-  const source = home.sources.find(x => x.id === view.source);
-  const col = home.collections.find(x => x.id === view.collection);
-  const heading = view.q ? `搜索：${view.q}`
-    : view.continue_watching ? '⏱ 继续观看'
-    : view.folder?.split('/').pop() || view.tag || col?.name || (view.favorite ? '♥ 我喜欢的' : source?.name) || '学迹';
-  $('topTitle').textContent = heading;
+  const activeSort = view.sort || savedSort || 'favorite';
 
-  if (!library) {
-    // Home Dashboard
-    const kpi = E('div', null, 'kpi-row');
-    const c1 = E('div', null, 'kpi');
-    c1.append(E('div', '全部视频', 'k-lbl'), E('div', String(home.counts.total || 0), 'k-val accent'));
-    c1.onclick = () => go({ recursive: true });
-    const c2 = E('div', null, 'kpi');
-    c2.append(E('div', '我喜欢的', 'k-lbl'), E('div', String(home.counts.favorites || 0), 'k-val rose'));
-    c2.onclick = () => go({ favorite: true, recursive: true });
-    const c3 = E('div', null, 'kpi');
-    c3.append(E('div', '本年牛奶', 'k-lbl'), E('div', `${home.counts.milk_year || 0} 杯`, 'k-val amber'));
-    c3.onclick = () => go({ tab: 'milk' });
-    kpi.append(c1, c2, c3);
-    app.append(kpi);
-
-    // Continue Watching Horizontal Rail
-    if (home.continue_videos?.length) {
-      const shCw = E('div', null, 'sec-head');
-      shCw.append(E('h2', '⏱ 继续观看'));
-      const allCw = E('button', `全部 (${home.counts.continue_watching || home.continue_videos.length})`, 'pill-btn');
-      allCw.onclick = () => go({ continue_watching: true, recursive: true });
-      shCw.append(allCw);
-      app.append(shCw);
-
-      const rail = E('div', null, 'cw-rail');
-      for (const v of home.continue_videos) {
-        const card = E('div', null, 'vcard cw-card');
-        const url = `/play/${v.id}?queue=` + encodeURIComponent(JSON.stringify({ continue_watching: true, recursive: true }));
-        const cov = E('a', null, 'vcard-cov');
-        cov.href = url;
-        if (v.has_thumb) {
-          const img = document.createElement('img');
-          img.loading = 'lazy'; img.src = '/cover/' + v.id;
-          img.onerror = () => img.replaceWith(E('div', '▶', 'vcard-ph'));
-          cov.append(img);
-        } else cov.append(E('div', '▶', 'vcard-ph'));
-        if (v.duration) cov.append(E('span', fmtTime(v.duration), 'vcard-dur'));
-        const ps = makeProgressStrip(v);
-        if (ps) cov.append(ps);
-
-        const body = E('div', null, 'vcard-body');
-        const meta = E('a', null, 'vcard-meta');
-        meta.href = url;
-        meta.append(E('div', v.name, 'vcard-title'));
-        meta.append(E('div', `已看 ${fmtTime(v.play_position)} / ${fmtTime(v.play_duration)}`, 'vcard-sub'));
-        body.append(meta);
-        card.append(cov, body);
-        rail.append(card);
-      }
-      app.append(rail);
-    }
-
-    const sh1 = E('div', null, 'sec-head');
-    sh1.append(E('h2', '💿 资料源'));
-    if (home.allow_file_ops) {
-      const ab = E('button', '＋ 添加', 'pill-btn'); ab.onclick = () => sourceSheet();
-      sh1.append(ab);
-    }
-    app.append(sh1);
-    const slist = E('div', null, 'list');
-    for (const s of home.sources) {
-      const card = E('div', null, 'row-card');
-      const body = E('div', null, 'row-body');
-      body.append(E('div', s.name, 'row-title'), E('div', `${s.count} 个视频`, 'row-sub'));
-      body.onclick = () => go({ source: s.id });
-      const mb = E('button', '⋯', 'more-btn'); mb.onclick = () => sourceSheet(s);
-      card.append(E('div', '💿'), body, mb);
-      slist.append(card);
-    }
-    app.append(slist);
-
-    const sh2 = E('div', null, 'sec-head');
-    sh2.append(E('h2', '📚 专题 / 合集'));
-    const nc = E('button', '＋ 新建', 'pill-btn');
-    nc.onclick = async () => {
-      const name = await askInput('新建专题', '输入专题或课程合集名称', '', '专题名称', '创建');
-      if (name && name.trim()) await mutate('collection_new', { name: name.trim() });
-    };
-    sh2.append(nc);
-    app.append(sh2);
-    const clist = E('div', null, 'list');
-    for (const c of home.collections) {
-      const card = E('div', null, 'row-card');
-      const body = E('div', null, 'row-body');
-      body.append(E('div', c.name, 'row-title'), E('div', `${c.count} 个视频`, 'row-sub'));
-      body.onclick = () => go({ collection: c.id, recursive: true });
-      const mb = E('button', '⋯', 'more-btn');
-      mb.onclick = () => openSheet(box => {
-        box.append(E('h3', c.name));
-        const f = fieldEl(box, '专题名称', c.name);
-        const acts = E('div', null, 'sheet-acts');
-        const sb = E('button', '保存名称', 'pill-btn primary');
-        sb.onclick = () => mutate('collection_rename', { collection: c.id, name: f.value });
-        const db = E('button', '删除专题', 'pill-btn danger');
-        db.onclick = async () => {
-          if (await askConfirm('删除专题', `确定删除「${c.name}」？`, '删除', true)) {
-            await mutate('collection_delete', { collection: c.id });
-          }
-        };
-        acts.append(sb, db);
-        box.append(acts);
-      });
-      card.append(E('div', '📚'), body, mb);
-      clist.append(card);
-    }
-    if (!home.collections.length) clist.append(E('div', '还没有专题，点击右上角新建', 'sheet-sub'));
-    app.append(clist);
-    return;
-  }
-
-  // Active Filter Chips
   const chips = [];
-  if (view.q) chips.push(['搜索：' + view.q, () => { const n = { ...view }; delete n.q; return go(n); }]);
+  if (view.q) chips.push(['搜索：' + view.q, () => clearSearchView()]);
   if (view.state) chips.push(['状态：' + view.state, () => { const n = { ...view }; delete n.state; return go(n); }]);
   if (view.tag) chips.push(['#' + view.tag, () => { const n = { ...view }; delete n.tag; return go(n); }]);
   if (chips.length) {
@@ -1070,7 +1061,6 @@ async function render() {
     app.append(cb);
   }
 
-  // Context Tools Bar
   const tools = E('div', null, 'bar');
   const fBtn = E('button', '筛选标签 / 状态', 'pill-btn');
   fBtn.onclick = () => openSheet((box, close) => {
@@ -1118,21 +1108,31 @@ async function render() {
   if (view.source) {
     const dBtn = E('button', '✨ 查重', 'pill-btn'); dBtn.onclick = () => duplicateSheet(view);
     tools.append(dBtn);
-    if (clipboard && home.allow_file_ops) {
+    if (clipboard && home?.allow_file_ops) {
       const pBtn = E('button', `📋 粘贴 (${clipboard.cut ? '移动' : '复制'})`, 'pill-btn primary');
       pBtn.onclick = async () => {
         if (!await askConfirm('粘贴文件', `将「${clipboard.relative}」${clipboard.cut ? '移动' : '复制'}到当前文件夹？`, '确定')) return;
-        await api('paste', { ...clipboard, destination: view.source, destFolder: view.folder || '' });
-        clipboard = null;
-        note('粘贴完成');
-        await render();
+        pBtn.disabled = true;
+        try {
+          await api('paste', { ...clipboard, destination: view.source, destFolder: view.folder || '' });
+          clipboard = null;
+          note('粘贴完成');
+          await render();
+        } catch (err) {
+          note(err.message);
+          pBtn.disabled = false;
+        }
       };
       tools.append(pBtn);
     }
   }
   app.append(tools);
 
-  if (!list.folders.length && !list.videos.length) {
+  const combined = [
+    ...list.folders.map(d => ({ isFolder: true, item: d })),
+    ...list.videos.map(v => ({ isFolder: false, item: v })),
+  ];
+  if (!combined.length) {
     const emp = E('div', null, 'empty');
     emp.append(E('div', '🎞️', 'e-ico'), E('div', '没有匹配的视频或文件夹'));
     app.append(emp);
@@ -1140,15 +1140,224 @@ async function render() {
   }
 
   const wrap = E('div', null, gridMode ? 'grid' : 'list');
-  for (const d of list.folders) wrap.append(buildItemCard(d, true));
-  for (const v of list.videos) wrap.append(buildItemCard(v, false));
   app.append(wrap);
+
+  const sentinel = E('div', null, 'load-more');
+  sentinel.style.display = 'none';
+  const moreText = E('span', '');
+  const moreBtn = E('button', '加载更多', 'pill-btn');
+  moreBtn.type = 'button';
+  sentinel.append(moreText, moreBtn);
+  app.append(sentinel);
+
+  let rendered = 0;
+  const appendChunk = () => {
+    if (rendered >= combined.length) return;
+    const end = Math.min(combined.length, rendered + CHUNK_SIZE);
+    const frag = document.createDocumentFragment();
+    for (let i = rendered; i < end; i++) {
+      frag.append(buildItemCard(combined[i].item, combined[i].isFolder));
+    }
+    wrap.append(frag);
+    rendered = end;
+    if (rendered < combined.length) {
+      sentinel.style.display = 'flex';
+      moreText.textContent = `已加载 ${rendered} / ${combined.length}`;
+    } else {
+      sentinel.style.display = 'none';
+      disconnectChunkObserver();
+    }
+  };
+  moreBtn.onclick = appendChunk;
+  appendChunk();
+
+  if (rendered < combined.length && typeof IntersectionObserver !== 'undefined') {
+    chunkObserver = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) appendChunk();
+    }, { rootMargin: '320px 0px' });
+    chunkObserver.observe(sentinel);
+  }
+}
+
+function renderError(err) {
+  const app = $('app');
+  app.replaceChildren();
+  const box = E('div', null, 'empty');
+  box.append(
+    E('div', '📡', 'e-ico'),
+    E('div', err?.message || '连接电脑失败'),
+  );
+  const retry = E('button', '↻ 重新加载', 'pill-btn primary');
+  retry.style.marginTop = '14px';
+  retry.onclick = () => render();
+  box.append(retry);
+  app.append(box);
+  note(err?.message || '连接电脑失败');
+}
+
+async function render() {
+  disconnectChunkObserver();
+  const seq = ++serial;
+  syncChrome();
+  const tab = activeTabName();
+  try {
+    if (tab === 'milk') return await renderMilkTab(seq);
+    if (tab === 'more') return await renderMoreTab(seq);
+
+    const library = Boolean(view.source || view.favorite || view.collection || view.recursive || view.q || view.tag || view.state || view.continue_watching);
+    const activeSort = view.sort || savedSort || 'favorite';
+    if (library) {
+      const list = await api('list', { ...view, sort: activeSort, include_meta: true });
+      if (seq !== serial) return;
+      if (list.meta) home = { ...(home || {}), ...list.meta };
+      cachedList = list;
+    } else {
+      home = await api('home');
+      if (seq !== serial) return;
+      cachedList = null;
+    }
+
+    const app = $('app');
+    app.replaceChildren();
+    const source = (home?.sources || []).find(x => x.id === view.source);
+    const col = (home?.collections || []).find(x => x.id === view.collection);
+    const heading = view.q ? `搜索：${view.q}`
+      : view.continue_watching ? '⏱ 继续观看'
+      : view.folder?.split('/').pop() || view.tag || col?.name || (view.favorite ? '♥ 我喜欢的' : source?.name) || '学迹';
+    $('topTitle').textContent = heading;
+
+    if (!library) {
+      const kpi = E('div', null, 'kpi-row');
+      const c1 = E('div', null, 'kpi');
+      c1.append(E('div', '全部视频', 'k-lbl'), E('div', String(home.counts.total || 0), 'k-val accent'));
+      c1.onclick = () => go({ recursive: true });
+      const c2 = E('div', null, 'kpi');
+      c2.append(E('div', '我喜欢的', 'k-lbl'), E('div', String(home.counts.favorites || 0), 'k-val rose'));
+      c2.onclick = () => go({ favorite: true, recursive: true });
+      const c3 = E('div', null, 'kpi');
+      c3.append(E('div', '本年牛奶', 'k-lbl'), E('div', `${home.counts.milk_year || 0} 杯`, 'k-val amber'));
+      c3.onclick = () => go({ tab: 'milk' });
+      kpi.append(c1, c2, c3);
+      app.append(kpi);
+
+      if (home.continue_videos?.length) {
+        const shCw = E('div', null, 'sec-head');
+        shCw.append(E('h2', '⏱ 继续观看'));
+        const allCw = E('button', `全部 (${home.counts.continue_watching || home.continue_videos.length})`, 'pill-btn');
+        allCw.onclick = () => go({ continue_watching: true, recursive: true });
+        shCw.append(allCw);
+        app.append(shCw);
+
+        const rail = E('div', null, 'cw-rail');
+        for (const v of home.continue_videos) {
+          const card = E('div', null, 'vcard cw-card');
+          const url = `/play/${v.id}?queue=` + encodeURIComponent(JSON.stringify({ continue_watching: true, recursive: true }));
+          const cov = E('a', null, 'vcard-cov');
+          cov.href = url;
+          if (v.has_thumb) {
+            const img = document.createElement('img');
+            img.loading = 'lazy'; img.src = '/cover/' + v.id;
+            img.onerror = () => img.replaceWith(E('div', '▶', 'vcard-ph'));
+            cov.append(img);
+          } else cov.append(E('div', '▶', 'vcard-ph'));
+          if (v.duration) cov.append(E('span', fmtTime(v.duration), 'vcard-dur'));
+          const ps = makeProgressStrip(v);
+          if (ps) cov.append(ps);
+
+          const body = E('div', null, 'vcard-body');
+          const meta = E('a', null, 'vcard-meta');
+          meta.href = url;
+          meta.append(E('div', v.name, 'vcard-title'));
+          meta.append(E('div', `已看 ${fmtTime(v.play_position)} / ${fmtTime(v.play_duration)}`, 'vcard-sub'));
+          body.append(meta);
+          card.append(cov, body);
+          rail.append(card);
+        }
+        app.append(rail);
+      }
+
+      const sh1 = E('div', null, 'sec-head');
+      sh1.append(E('h2', '💿 资料源'));
+      if (home.allow_file_ops) {
+        const ab = E('button', '＋ 添加', 'pill-btn'); ab.onclick = () => sourceSheet();
+        sh1.append(ab);
+      }
+      app.append(sh1);
+      const slist = E('div', null, 'list');
+      for (const s of home.sources) {
+        const card = E('div', null, 'row-card');
+        const body = E('div', null, 'row-body');
+        body.append(E('div', s.name, 'row-title'), E('div', `${s.count} 个视频`, 'row-sub'));
+        body.onclick = () => go({ source: s.id });
+        const mb = E('button', '⋯', 'more-btn'); mb.onclick = () => sourceSheet(s);
+        card.append(E('div', '💿'), body, mb);
+        slist.append(card);
+      }
+      app.append(slist);
+
+      const sh2 = E('div', null, 'sec-head');
+      sh2.append(E('h2', '📚 专题 / 合集'));
+      const nc = E('button', '＋ 新建', 'pill-btn');
+      nc.onclick = async () => {
+        const name = await askInput('新建专题', '输入专题或课程合集名称', '', '专题名称', '创建');
+        if (name && name.trim()) await mutate('collection_new', { name: name.trim() });
+      };
+      sh2.append(nc);
+      app.append(sh2);
+      const clist = E('div', null, 'list');
+      for (const c of home.collections) {
+        const card = E('div', null, 'row-card');
+        const body = E('div', null, 'row-body');
+        body.append(E('div', c.name, 'row-title'), E('div', `${c.count} 个视频`, 'row-sub'));
+        body.onclick = () => go({ collection: c.id, recursive: true });
+        const mb = E('button', '⋯', 'more-btn');
+        mb.onclick = () => openSheet(box => {
+          box.append(E('h3', c.name));
+          const f = fieldEl(box, '专题名称', c.name);
+          const acts = E('div', null, 'sheet-acts');
+          const sb = E('button', '保存名称', 'pill-btn primary');
+          sb.onclick = () => mutate('collection_rename', { collection: c.id, name: f.value });
+          const db = E('button', '删除专题', 'pill-btn danger');
+          db.onclick = async () => {
+            if (await askConfirm('删除专题', `确定删除「${c.name}」？`, '删除', true)) {
+              await mutate('collection_delete', { collection: c.id });
+            }
+          };
+          acts.append(sb, db);
+          box.append(acts);
+        });
+        card.append(E('div', '📚'), body, mb);
+        clist.append(card);
+      }
+      if (!home.collections.length) clist.append(E('div', '还没有专题，点击右上角新建', 'sheet-sub'));
+      app.append(clist);
+      return;
+    }
+
+    renderListFromCache();
+  } catch (err) {
+    if (seq !== serial) return;
+    renderError(err);
+  }
+}
+
+function clearSearchView() {
+  $('searchInput').value = '';
+  $('searchClear').classList.remove('show');
+  const next = { ...view };
+  delete next.q;
+  if (next._fromHome) {
+    delete next._fromHome;
+    delete next.recursive;
+  }
+  return go(next, true);
 }
 
 /* Events */
 $('backBtn').onclick = () => history.back();
+$('refreshBtn').onclick = () => { window.refreshLibrary(); note('已刷新'); };
 $('themeBtn').onclick = () => applyTheme(theme === 'dark' ? 'light' : 'dark');
-$('layoutBtn').onclick = () => { applyLayout(!gridMode); render(); };
+$('layoutBtn').onclick = () => { applyLayout(!gridMode); renderListFromCache(); };
 
 for (const btn of document.querySelectorAll('.btab')) {
   btn.onclick = () => {
@@ -1166,32 +1375,38 @@ $('searchInput').addEventListener('input', () => {
   $('searchClear').classList.toggle('show', Boolean(val));
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
+    if (!val) {
+      clearSearchView();
+      return;
+    }
     const next = { ...view };
-    if (val) { next.q = val; if (!next.tab) next.recursive = true; }
-    else delete next.q;
+    const wasHome = !next.tab && !next.source && !next.favorite && !next.collection && !next.recursive && !next.tag && !next.state && !next.continue_watching;
+    next.q = val;
+    if (wasHome) {
+      next.recursive = true;
+      next._fromHome = true;
+    } else if (!next.tab) {
+      next.recursive = true;
+    }
     go(next, true);
   }, 260);
 });
-$('searchClear').onclick = () => {
-  $('searchInput').value = '';
-  $('searchClear').classList.remove('show');
-  const next = { ...view };
-  delete next.q;
-  go(next, true);
-};
+$('searchClear').onclick = () => clearSearchView();
 
 window.onpopstate = e => {
-  view = e.state || parseHashView();
-  render().then(() => scrollTo(0, view.scroll || 0)).catch(err => note(err.message));
+  const st = e.state;
+  view = viewFromState(st);
+  const y = (st && typeof st.scroll === 'number') ? st.scroll : 0;
+  render().then(() => scrollTo(0, y));
 };
 window.refreshLibrary = () => {
   const y = scrollY;
-  return render().then(() => scrollTo(0, y)).catch(err => note(err.message));
+  return render().then(() => scrollTo(0, y));
 };
 
 applyTheme(theme);
 applyLayout(gridMode);
-view = history.state || parseHashView();
+view = viewFromState(history.state);
 refreshLibrary();
 </script>
 </body>

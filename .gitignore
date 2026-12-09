@@ -19,3 +19,11 @@ dist/
 *.log
 *.log.old
 /video-versions.html
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.vscode/
+.idea/

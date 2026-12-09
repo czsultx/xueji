@@ -7,7 +7,6 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -27,11 +26,11 @@ final class LibraryApi {
         void accept(Object value) throws Exception;
     }
 
-    private final ExecutorService queue = Executors.newSingleThreadExecutor();
+    private final ExecutorService queue = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final URL endpoint;
     private final String cookie;
-    private volatile boolean closed;
+    private volatile boolean uiClosed;
 
     LibraryApi(String video, String cookie) throws IOException {
         this.endpoint = new URL(new URL(video), "/library");
@@ -53,10 +52,11 @@ final class LibraryApi {
     private static String readAll(InputStream stream) throws IOException {
         if (stream == null) return "";
         StringBuilder buf = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                buf.append(line);
+        char[] chunk = new char[4096];
+        try (InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
+            int n;
+            while ((n = reader.read(chunk)) >= 0) {
+                buf.append(chunk, 0, n);
             }
         }
         return buf.toString();
@@ -85,34 +85,44 @@ final class LibraryApi {
         return (msg != null && !msg.isEmpty()) ? msg : e.getClass().getSimpleName();
     }
 
+    private String postJson(JSONObject data, int connectMs, int readMs) throws IOException {
+        HttpURLConnection c = null;
+        try {
+            byte[] payload = data.toString().getBytes(StandardCharsets.UTF_8);
+            c = (HttpURLConnection) endpoint.openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(connectMs);
+            c.setReadTimeout(readMs);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setFixedLengthStreamingMode(payload.length);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setRequestProperty("X-XueJi", "catalog");
+            c.setRequestProperty("Cookie", cookie);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(payload);
+            }
+            int code = c.getResponseCode();
+            if (code != 200) {
+                throw new IOException(extractError(c, code));
+            }
+            return readAll(c.getInputStream());
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     void send(JSONObject data, Result done, Consumer<String> error) {
-        if (closed) return;
+        if (uiClosed) return;
         try {
             queue.execute(() -> {
-                if (closed) return;
-                HttpURLConnection c = null;
+                if (uiClosed) return;
                 try {
-                    c = (HttpURLConnection) endpoint.openConnection();
-                    c.setInstanceFollowRedirects(false);
-                    c.setConnectTimeout(5000);
-                    c.setReadTimeout(12000);
-                    c.setRequestMethod("POST");
-                    c.setDoOutput(true);
-                    c.setRequestProperty("Content-Type", "application/json");
-                    c.setRequestProperty("X-XueJi", "catalog");
-                    c.setRequestProperty("Cookie", cookie);
-                    try (OutputStream out = c.getOutputStream()) {
-                        out.write(data.toString().getBytes(StandardCharsets.UTF_8));
-                    }
-                    int code = c.getResponseCode();
-                    if (code != 200) {
-                        throw new IOException(extractError(c, code));
-                    }
-                    String body = readAll(c.getInputStream());
+                    String body = postJson(data, 5000, 12000);
                     Object value = new JSONTokener(body).nextValue();
-                    if (done != null && !closed) {
+                    if (done != null && !uiClosed) {
                         ui.post(() -> {
-                            if (closed) return;
+                            if (uiClosed) return;
                             try {
                                 done.accept(value);
                             } catch (Exception e) {
@@ -121,14 +131,25 @@ final class LibraryApi {
                         });
                     }
                 } catch (Exception e) {
-                    if (!closed && error != null) {
+                    if (!uiClosed && error != null) {
                         String msg = friendlyException(e);
                         ui.post(() -> {
-                            if (!closed) error.accept(msg);
+                            if (!uiClosed) error.accept(msg);
                         });
                     }
-                } finally {
-                    if (c != null) c.disconnect();
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    /** Send a best-effort state save (such as exit progress) that can finish even after close() starts shutting down. */
+    void sendFireAndForget(JSONObject data) {
+        try {
+            queue.execute(() -> {
+                try {
+                    postJson(data, 3000, 4000);
+                } catch (Exception ignored) {
                 }
             });
         } catch (RejectedExecutionException ignored) {
@@ -136,7 +157,7 @@ final class LibraryApi {
     }
 
     void close() {
-        closed = true;
-        queue.shutdownNow();
+        uiClosed = true;
+        queue.shutdown();
     }
 }

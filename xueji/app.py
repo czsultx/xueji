@@ -74,22 +74,12 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
         return self.store.path.parent / 'ui-prefs.json'
 
     def load_prefs(self):
-        try:
-            with self._prefs_path().open('r', encoding='utf-8') as stream:
-                data = json.load(stream)
-                return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        from .prefs import load_prefs
+        return load_prefs(self.store.path)
 
     def save_prefs(self):
-        path = self._prefs_path()
-        try:
-            if self.store.is_source_location(path):
-                return
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(self.prefs, ensure_ascii=False, indent=2), encoding='utf-8')
-        except OSError:
-            pass
+        from .prefs import save_prefs
+        save_prefs(self.store, self.prefs)
 
     def open_mobile_link(self):
         roots = []
@@ -421,9 +411,6 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
         sid = self.scope.get('source_id')
         source_names = self.store.source_names()
         hierarchical = sid is not None and 'tag' not in self.scope and not self.search_var.get().strip() and self.filter_state.get() not in STATES
-        rows = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), recursive=not hierarchical, **self.scope)
-        folders = self.store.child_folders(sid, self.scope.get('folder', '')) if hierarchical else []
-        self.folder_rows = {f'folder:{sid}:{folder["relative_path"]}': folder for folder in folders}
         if self.scope.get('favorite'):
             matches = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), **self.scope)
             matched_nodes = favorite_nodes(matches)
@@ -439,6 +426,10 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
             rows = [v for v in matches if sid is not None and v['relative_path'].rpartition('/')[0].casefold() == folder_path]
             folders = list(self.folder_rows.values())
             hierarchical = True
+        else:
+            rows = self.store.videos(query=self.search_var.get(), state=self.filter_state.get(), recursive=not hierarchical, **self.scope)
+            folders = self.store.child_folders(sid, self.scope.get('folder', '')) if hierarchical else []
+            self.folder_rows = {f'folder:{sid}:{folder["relative_path"]}': folder for folder in folders}
         tag = self.scope.get('tag')
         if (self.current_nav == 'favorites' or tag) and self.filter_state.get() not in STATES:
             parents = {}

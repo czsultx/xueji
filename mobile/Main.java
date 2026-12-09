@@ -3,8 +3,10 @@ package cn.xueji.mobile;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -12,6 +14,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -24,6 +27,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -49,9 +53,10 @@ import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class Main extends Activity {
     private static final int BG = 0xFFF6F7FB;
@@ -63,10 +68,12 @@ public class Main extends Activity {
 
     private static final int DARK_BG = 0xFF0B0F17;
     private static final int DARK_SURFACE = 0xFF131A28;
+    private static final int DARK_ROW = 0xFF192235;
     private static final int DARK_BORDER = 0xFF222D44;
     private static final int DARK_ACCENT = 0xFF7386FF;
     private static final int DARK_ACCENT_SOFT = 0xFF1E2842;
     private static final int DARK_ACCENT_STROKE = 0xFF2D3B5E;
+    private static final int DARK_INK = 0xFFF1F5F9;
     private static final int DARK_MUTED = 0xFFA6B2C7;
 
     private static final int DISCOVERY_PORT = 41888;
@@ -82,10 +89,13 @@ public class Main extends Activity {
     private TextView connectedHostLabel;
     private TextView connectedSwitchBtn;
     private View connectedDivider;
+    private LinearLayout connectedErrorBar;
+    private boolean mainFrameError;
     private boolean darkMode;
 
-    private final AtomicBoolean discoveryCancelled = new AtomicBoolean(false);
+    private final AtomicInteger discoverySeq = new AtomicInteger(0);
     private volatile DatagramSocket activeDiscoverySocket;
+    private volatile WifiManager.MulticastLock activeMulticastLock;
 
     private int dp(int n) {
         return UiUtils.dp(this, n);
@@ -114,7 +124,7 @@ public class Main extends Activity {
             darkMode = "dark".equals(getPreferences(0).getString("ui_theme", "light"));
             screen = new LinearLayout(this);
             screen.setOrientation(LinearLayout.VERTICAL);
-            screen.setBackgroundColor(BG);
+            screen.setBackgroundColor(darkMode ? DARK_BG : BG);
             screen.setOnApplyWindowInsetsListener((v, insets) -> {
                 try {
                     if (Build.VERSION.SDK_INT >= 30) {
@@ -129,7 +139,7 @@ public class Main extends Activity {
                 return insets;
             });
             setContentView(screen);
-            screen.post(() -> applyStatusBarTheme(false));
+            screen.post(() -> applyStatusBarTheme(darkMode));
             openFromIntent(getIntent());
         } catch (Throwable t) {
             showCrash(t);
@@ -140,7 +150,20 @@ public class Main extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        openFromIntent(intent);
+        if (intent != null && intent.getData() != null) {
+            openFromIntent(intent);
+        }
+    }
+
+    private String appVersionName() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info != null && info.versionName != null && !info.versionName.isEmpty()) {
+                return info.versionName;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "2.0.0";
     }
 
     private void openFromIntent(Intent intent) {
@@ -216,10 +239,14 @@ public class Main extends Activity {
         b.setGravity(Gravity.CENTER);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextColor(primary ? Color.WHITE : INK);
+        int fill = primary ? (darkMode ? DARK_ACCENT : ACCENT) : (darkMode ? DARK_ROW : Color.WHITE);
+        int stroke = primary ? 0 : (darkMode ? DARK_BORDER : BORDER);
+        int text = primary ? Color.WHITE : (darkMode ? DARK_INK : INK);
+        int ripple = primary ? 0x33FFFFFF : (darkMode ? 0x337386FF : 0x1F4F63E7);
+        b.setTextColor(text);
         b.setPadding(dp(16), dp(13), dp(16), dp(13));
-        GradientDrawable bg = roundRect(primary ? ACCENT : Color.WHITE, 14, primary ? 0 : BORDER);
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(primary ? 0x33FFFFFF : 0x1F4F63E7), bg, null));
+        GradientDrawable bg = roundRect(fill, 14, stroke);
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple), bg, null));
         b.setOnClickListener(v -> action.run());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(12);
@@ -270,8 +297,17 @@ public class Main extends Activity {
                 .apply();
     }
 
+    private void releaseMulticastLock(WifiManager.MulticastLock lock) {
+        if (lock != null) {
+            try {
+                if (lock.isHeld()) lock.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void stopLanDiscovery() {
-        discoveryCancelled.set(true);
+        discoverySeq.incrementAndGet();
         DatagramSocket s = activeDiscoverySocket;
         activeDiscoverySocket = null;
         if (s != null) {
@@ -280,18 +316,34 @@ public class Main extends Activity {
             } catch (Throwable ignored) {
             }
         }
+        WifiManager.MulticastLock lock = activeMulticastLock;
+        activeMulticastLock = null;
+        releaseMulticastLock(lock);
     }
 
     private void startLanDiscovery(LinearLayout resultsBox, TextView statusText, EditText addrInput) {
         stopLanDiscovery();
-        discoveryCancelled.set(false);
+        final int seq = discoverySeq.incrementAndGet();
         resultsBox.removeAllViews();
         statusText.setText("正在扫描同一 Wi-Fi 下的学迹电脑…");
 
         new Thread(() -> {
             Map<String, String> found = new LinkedHashMap<>();
             DatagramSocket sock = null;
+            WifiManager.MulticastLock mlock = null;
             try {
+                try {
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        mlock = wm.createMulticastLock("xueji-lan-discovery");
+                        mlock.setReferenceCounted(false);
+                        mlock.acquire();
+                        activeMulticastLock = mlock;
+                    }
+                } catch (Throwable ignored) {
+                }
+
+                if (discoverySeq.get() != seq) return;
                 sock = new DatagramSocket();
                 sock.setBroadcast(true);
                 sock.setSoTimeout(300);
@@ -317,6 +369,7 @@ public class Main extends Activity {
                 long secondSendAt = startMs + 650;
                 boolean sentSecond = false;
                 for (InetAddress target : targets) {
+                    if (discoverySeq.get() != seq) break;
                     try {
                         sock.send(new DatagramPacket(probe, probe.length, target, DISCOVERY_PORT));
                     } catch (Throwable ignored) {
@@ -324,10 +377,11 @@ public class Main extends Activity {
                 }
 
                 byte[] buf = new byte[1024];
-                while (!discoveryCancelled.get() && System.currentTimeMillis() - startMs < 2000) {
+                while (discoverySeq.get() == seq && System.currentTimeMillis() - startMs < 2000) {
                     if (!sentSecond && System.currentTimeMillis() >= secondSendAt) {
                         sentSecond = true;
                         for (InetAddress target : targets) {
+                            if (discoverySeq.get() != seq) break;
                             try {
                                 sock.send(new DatagramPacket(probe, probe.length, target, DISCOVERY_PORT));
                             } catch (Throwable ignored) {
@@ -351,7 +405,7 @@ public class Main extends Activity {
                             found.put(normalized, name);
                             final Map<String, String> snapshot = new LinkedHashMap<>(found);
                             runOnUiThread(() -> {
-                                if (!discoveryCancelled.get()) {
+                                if (discoverySeq.get() == seq && !isDestroyed()) {
                                     renderDiscoveredDevices(resultsBox, statusText, addrInput, snapshot, false);
                                 }
                             });
@@ -368,10 +422,12 @@ public class Main extends Activity {
                     }
                 }
                 if (activeDiscoverySocket == sock) activeDiscoverySocket = null;
+                if (activeMulticastLock == mlock) activeMulticastLock = null;
+                releaseMulticastLock(mlock);
             }
             final Map<String, String> finalFound = new LinkedHashMap<>(found);
             runOnUiThread(() -> {
-                if (!discoveryCancelled.get()) {
+                if (discoverySeq.get() == seq && !isDestroyed()) {
                     renderDiscoveredDevices(resultsBox, statusText, addrInput, finalFound, true);
                 }
             });
@@ -386,6 +442,13 @@ public class Main extends Activity {
             return;
         }
         statusText.setText(finished ? ("发现 " + devices.size() + " 台电脑，点击即可直接连接") : ("已发现 " + devices.size() + " 台电脑…"));
+        int rowBg = darkMode ? DARK_ROW : 0xFFF8FAFC;
+        int rowStroke = darkMode ? DARK_BORDER : BORDER;
+        int ink = darkMode ? DARK_INK : INK;
+        int muted = darkMode ? DARK_MUTED : MUTED;
+        int accent = darkMode ? DARK_ACCENT : ACCENT;
+        int accentSoft = darkMode ? DARK_ACCENT_SOFT : ACCENT_SOFT;
+        int ripple = darkMode ? 0x337386FF : 0x224F63E7;
         for (Map.Entry<String, String> entry : devices.entrySet()) {
             final String address = entry.getKey();
             final String name = entry.getValue();
@@ -394,18 +457,18 @@ public class Main extends Activity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(12), dp(10), dp(10), dp(10));
             row.setBackground(new RippleDrawable(
-                    ColorStateList.valueOf(0x224F63E7), roundRect(0xFFF8FAFC, 12, BORDER), null));
+                    ColorStateList.valueOf(ripple), roundRect(rowBg, 12, rowStroke), null));
 
             LinearLayout info = new LinearLayout(this);
             info.setOrientation(LinearLayout.VERTICAL);
             TextView t1 = new TextView(this);
             t1.setText("💻 " + name);
-            t1.setTextColor(INK);
+            t1.setTextColor(ink);
             t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             t1.setTypeface(Typeface.DEFAULT_BOLD);
             TextView t2 = new TextView(this);
             t2.setText(address);
-            t2.setTextColor(MUTED);
+            t2.setTextColor(muted);
             t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             info.addView(t1);
             info.addView(t2);
@@ -413,11 +476,11 @@ public class Main extends Activity {
 
             TextView goPill = new TextView(this);
             goPill.setText("连接");
-            goPill.setTextColor(ACCENT);
+            goPill.setTextColor(accent);
             goPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             goPill.setTypeface(Typeface.DEFAULT_BOLD);
             goPill.setPadding(dp(12), dp(5), dp(12), dp(5));
-            goPill.setBackground(roundRect(ACCENT_SOFT, 10, 0));
+            goPill.setBackground(roundRect(accentSoft, 10, 0));
             row.addView(goPill);
 
             row.setOnClickListener(v -> {
@@ -433,10 +496,15 @@ public class Main extends Activity {
     private void renderHistoryList(LinearLayout historyBox, EditText addrInput) {
         historyBox.removeAllViews();
         List<String> history = loadHostHistory();
+        int rowBg = darkMode ? DARK_ROW : 0xFFF8FAFC;
+        int rowStroke = darkMode ? DARK_BORDER : BORDER;
+        int ink = darkMode ? DARK_INK : INK;
+        int muted = darkMode ? DARK_MUTED : MUTED;
+        int ripple = darkMode ? 0x337386FF : 0x224F63E7;
         if (history.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText("暂无历史连接记录");
-            empty.setTextColor(MUTED);
+            empty.setTextColor(muted);
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
             historyBox.addView(empty);
             return;
@@ -447,11 +515,11 @@ public class Main extends Activity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(12), dp(9), dp(8), dp(9));
             row.setBackground(new RippleDrawable(
-                    ColorStateList.valueOf(0x224F63E7), roundRect(0xFFF8FAFC, 12, BORDER), null));
+                    ColorStateList.valueOf(ripple), roundRect(rowBg, 12, rowStroke), null));
 
             TextView tv = new TextView(this);
             tv.setText("🕒  " + item);
-            tv.setTextColor(INK);
+            tv.setTextColor(ink);
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             tv.setSingleLine();
             tv.setEllipsize(TextUtils.TruncateAt.END);
@@ -459,7 +527,7 @@ public class Main extends Activity {
 
             TextView del = new TextView(this);
             del.setText("✕");
-            del.setTextColor(MUTED);
+            del.setTextColor(muted);
             del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
             del.setPadding(dp(10), dp(4), dp(8), dp(4));
             del.setOnClickListener(v -> {
@@ -484,6 +552,7 @@ public class Main extends Activity {
         connectedHostLabel = null;
         connectedSwitchBtn = null;
         connectedDivider = null;
+        connectedErrorBar = null;
         if (web != null) {
             ViewGroup parent = (ViewGroup) web.getParent();
             if (parent != null) parent.removeView(web);
@@ -497,8 +566,19 @@ public class Main extends Activity {
         stopLanDiscovery();
         destroyWebView();
         screen.removeAllViews();
-        screen.setBackgroundColor(BG);
-        applyStatusBarTheme(false);
+        int bg = darkMode ? DARK_BG : BG;
+        int cardBg = darkMode ? DARK_SURFACE : Color.WHITE;
+        int cardStroke = darkMode ? DARK_BORDER : 0xFFE5EAF2;
+        int inputBg = darkMode ? DARK_ROW : 0xFFF8FAFC;
+        int inputStroke = darkMode ? DARK_BORDER : BORDER;
+        int ink = darkMode ? DARK_INK : INK;
+        int muted = darkMode ? DARK_MUTED : MUTED;
+        int accent = darkMode ? DARK_ACCENT : ACCENT;
+        int accentSoft = darkMode ? DARK_ACCENT_SOFT : ACCENT_SOFT;
+        int ripple = darkMode ? 0x337386FF : 0x224F63E7;
+
+        screen.setBackgroundColor(bg);
+        applyStatusBarTheme(darkMode);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -513,21 +593,21 @@ public class Main extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(20), dp(22), dp(20), dp(20));
-        card.setBackground(roundRect(Color.WHITE, 20, 0xFFE5EAF2));
+        card.setBackground(roundRect(cardBg, 20, cardStroke));
         form.addView(card, new LinearLayout.LayoutParams(-1, -2));
 
         TextView badge = new TextView(this);
-        badge.setText("学迹 2.0 · 局域网伴侣");
-        badge.setTextColor(ACCENT);
+        badge.setText("学迹 " + appVersionName() + " · 局域网伴侣");
+        badge.setTextColor(accent);
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
         badge.setPadding(dp(11), dp(4), dp(11), dp(4));
-        badge.setBackground(roundRect(ACCENT_SOFT, 12, 0));
+        badge.setBackground(roundRect(accentSoft, 12, 0));
         card.addView(badge, new LinearLayout.LayoutParams(-2, -2));
 
         TextView title = new TextView(this);
         title.setText("连接学迹视频库");
-        title.setTextColor(INK);
+        title.setTextColor(ink);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
@@ -538,7 +618,7 @@ public class Main extends Activity {
         help.setText(pin != null && pin.matches("[0-9]{8}")
                 ? "已识别扫码地址与配对码，点击下方按钮立即连接。"
                 : "在电脑端「📱 手机连接」开启共享后，可直接点下方自动发现的电脑，或输入局域网地址。");
-        help.setTextColor(MUTED);
+        help.setTextColor(muted);
         help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         help.setLineSpacing(dp(3), 1f);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
@@ -548,11 +628,11 @@ public class Main extends Activity {
         EditText addr = new EditText(this);
         addr.setSingleLine();
         addr.setHint("192.168.1.10:8080");
-        addr.setHintTextColor(0xFF93A39E);
-        addr.setTextColor(INK);
+        addr.setHintTextColor(darkMode ? 0xFF6B7B99 : 0xFF93A39E);
+        addr.setTextColor(ink);
         addr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         addr.setPadding(dp(14), dp(12), dp(14), dp(12));
-        addr.setBackground(roundRect(0xFFF8FAFC, 12, BORDER));
+        addr.setBackground(roundRect(inputBg, 12, inputStroke));
         String initialAddr = suggested == null ? getPreferences(0).getString("address", "") : suggested;
         addr.setText(initialAddr);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
@@ -577,7 +657,7 @@ public class Main extends Activity {
         LinearLayout discCard = new LinearLayout(this);
         discCard.setOrientation(LinearLayout.VERTICAL);
         discCard.setPadding(dp(18), dp(16), dp(18), dp(16));
-        discCard.setBackground(roundRect(Color.WHITE, 18, 0xFFE5EAF2));
+        discCard.setBackground(roundRect(cardBg, 18, cardStroke));
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
         dlp.topMargin = dp(14);
         form.addView(discCard, dlp);
@@ -587,24 +667,24 @@ public class Main extends Activity {
         discHead.setGravity(Gravity.CENTER_VERTICAL);
         TextView discTitle = new TextView(this);
         discTitle.setText("📡 局域网自动发现");
-        discTitle.setTextColor(INK);
+        discTitle.setTextColor(ink);
         discTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         discTitle.setTypeface(Typeface.DEFAULT_BOLD);
         discHead.addView(discTitle, new LinearLayout.LayoutParams(0, -2, 1f));
 
         TextView rescanBtn = new TextView(this);
         rescanBtn.setText("↻ 重新扫描");
-        rescanBtn.setTextColor(ACCENT);
+        rescanBtn.setTextColor(accent);
         rescanBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         rescanBtn.setTypeface(Typeface.DEFAULT_BOLD);
         rescanBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
         rescanBtn.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(0x224F63E7), roundRect(ACCENT_SOFT, 10, 0), null));
+                ColorStateList.valueOf(ripple), roundRect(accentSoft, 10, 0), null));
         discHead.addView(rescanBtn);
         discCard.addView(discHead, new LinearLayout.LayoutParams(-1, -2));
 
         TextView discStatus = new TextView(this);
-        discStatus.setTextColor(MUTED);
+        discStatus.setTextColor(muted);
         discStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         LinearLayout.LayoutParams dslp = new LinearLayout.LayoutParams(-1, -2);
         dslp.topMargin = dp(6);
@@ -621,14 +701,14 @@ public class Main extends Activity {
         LinearLayout histCard = new LinearLayout(this);
         histCard.setOrientation(LinearLayout.VERTICAL);
         histCard.setPadding(dp(18), dp(16), dp(18), dp(16));
-        histCard.setBackground(roundRect(Color.WHITE, 18, 0xFFE5EAF2));
+        histCard.setBackground(roundRect(cardBg, 18, cardStroke));
         LinearLayout.LayoutParams hclp = new LinearLayout.LayoutParams(-1, -2);
         hclp.topMargin = dp(14);
         form.addView(histCard, hclp);
 
         TextView histTitle = new TextView(this);
         histTitle.setText("🕒 最近连接过的电脑");
-        histTitle.setTextColor(INK);
+        histTitle.setTextColor(ink);
         histTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         histTitle.setTypeface(Typeface.DEFAULT_BOLD);
         histCard.addView(histTitle);
@@ -642,7 +722,7 @@ public class Main extends Activity {
     }
 
     /** Parse and normalize a strict decimal LAN IPv4:port (rejecting octal leading zeros like 010.x). */
-    private static String normalizeLanAddress(String raw) {
+    static String normalizeLanAddress(String raw) {
         if (raw == null || !raw.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}:[0-9]{1,5}")) return null;
         String[] halves = raw.split(":");
         String[] parts = halves[0].split("\\.");
@@ -682,7 +762,7 @@ public class Main extends Activity {
         connectedHeader.setPadding(dp(14), dp(8), dp(12), dp(8));
 
         connectedHostLabel = new TextView(this);
-        connectedHostLabel.setText("●  已连接  " + normalized);
+        connectedHostLabel.setText("◌  连接中  " + normalized);
         connectedHostLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         connectedHostLabel.setSingleLine();
         connectedHostLabel.setEllipsize(TextUtils.TruncateAt.END);
@@ -700,6 +780,36 @@ public class Main extends Activity {
         connectedDivider = new View(this);
         screen.addView(connectedDivider, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
 
+        connectedErrorBar = new LinearLayout(this);
+        connectedErrorBar.setOrientation(LinearLayout.HORIZONTAL);
+        connectedErrorBar.setGravity(Gravity.CENTER_VERTICAL);
+        connectedErrorBar.setPadding(dp(14), dp(10), dp(12), dp(10));
+        connectedErrorBar.setBackgroundColor(0xFF991B1B);
+        connectedErrorBar.setVisibility(View.GONE);
+        TextView errText = new TextView(this);
+        errText.setText("无法连接电脑，请检查共享与 Wi-Fi");
+        errText.setTextColor(Color.WHITE);
+        errText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        connectedErrorBar.addView(errText, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView retryBtn = new TextView(this);
+        retryBtn.setText("↻ 重试");
+        retryBtn.setTextColor(Color.WHITE);
+        retryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        retryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        retryBtn.setPadding(dp(12), dp(5), dp(12), dp(5));
+        retryBtn.setBackground(roundRect(0x33FFFFFF, 10, 0x55FFFFFF));
+        retryBtn.setOnClickListener(v -> {
+            if (web != null) {
+                mainFrameError = false;
+                connectedErrorBar.setVisibility(View.GONE);
+                if (connectedHostLabel != null) connectedHostLabel.setText("◌  重连中  " + normalized);
+                web.reload();
+            }
+        });
+        connectedErrorBar.addView(retryBtn);
+        screen.addView(connectedErrorBar, new LinearLayout.LayoutParams(-1, -2));
+        mainFrameError = false;
+
         web = new WebView(this);
         screen.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         web.getSettings().setAllowFileAccess(false);
@@ -713,13 +823,33 @@ public class Main extends Activity {
 
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                mainFrameError = false;
+                if (connectedErrorBar != null) connectedErrorBar.setVisibility(View.GONE);
+                if (connectedHostLabel != null) connectedHostLabel.setText("◌  连接中  " + normalized);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (!mainFrameError && connectedHostLabel != null) {
+                    connectedHostLabel.setText("●  已连接  " + normalized);
+                }
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest req) {
                 Uri uri = req.getUrl();
                 if (!origin.equals(uri.getScheme() + "://" + uri.getAuthority())) return true;
                 if (req.isForMainFrame() && uri.getPath() != null && uri.getPath().matches("/play/[0-9]+")) {
+                    String cookie = CookieManager.getInstance().getCookie(origin);
+                    if (cookie == null || cookie.isEmpty()) {
+                        toast("配对状态已失效，请重新配对后再播放");
+                        w.loadUrl(origin + "/");
+                        return true;
+                    }
                     Intent player = new Intent(Main.this, Player.class);
                     player.putExtra("url", origin + uri.getPath().replace("/play/", "/video/"));
-                    player.putExtra("cookie", CookieManager.getInstance().getCookie(origin));
+                    player.putExtra("cookie", cookie);
                     player.putExtra("queue", uri.getQueryParameter("queue"));
                     String posParam = uri.getQueryParameter("pos");
                     if (posParam != null && !posParam.isEmpty()) {
@@ -740,7 +870,12 @@ public class Main extends Activity {
 
             @Override
             public void onReceivedError(WebView w, WebResourceRequest req, WebResourceError error) {
-                if (req.isForMainFrame()) toast("无法连接，请检查电脑共享、Wi-Fi 和防火墙。");
+                if (req.isForMainFrame()) {
+                    mainFrameError = true;
+                    if (connectedHostLabel != null) connectedHostLabel.setText("✕  连接失败  " + normalized);
+                    if (connectedErrorBar != null) connectedErrorBar.setVisibility(View.VISIBLE);
+                    toast("无法连接，请检查电脑共享、Wi-Fi 和防火墙。");
+                }
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -754,7 +889,7 @@ public class Main extends Activity {
                 callback = cb;
                 ((ViewGroup) getWindow().getDecorView()).addView(view, new ViewGroup.LayoutParams(-1, -1));
                 view.setBackgroundColor(Color.BLACK);
-                UiUtils.applyImmersiveSystemBars(Main.this, true);
+                UiUtils.applyImmersiveSystemBars(Main.this, true, darkMode);
                 setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
             }
 
@@ -770,7 +905,7 @@ public class Main extends Activity {
         }
     }
 
-    private static String safeDownloadName(String raw) {
+    static String safeDownloadName(String raw) {
         String name = (raw == null || raw.isEmpty()) ? "视频.mp4" : raw.replaceAll("[^\\p{L}\\p{N} ._()-]", "_");
         int dot = name.lastIndexOf('.');
         String ext = (dot > 0 && name.length() - dot <= 8) ? name.substring(dot) : ".mp4";
@@ -791,6 +926,12 @@ public class Main extends Activity {
         try {
             DownloadManager.Request request = new DownloadManager.Request(video);
             request.addRequestHeader("Cookie", cookie);
+            int dot = fileName.lastIndexOf('.');
+            String ext = (dot > 0 && dot + 1 < fileName.length())
+                    ? fileName.substring(dot + 1).toLowerCase(Locale.ROOT)
+                    : "mp4";
+            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            request.setMimeType(mime != null && !mime.isEmpty() ? mime : "video/*");
             request.setTitle(rawName == null || rawName.isEmpty() ? fileName : rawName);
             request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -807,7 +948,8 @@ public class Main extends Activity {
             ((ViewGroup) full.getParent()).removeView(full);
         }
         full = null;
-        UiUtils.applyImmersiveSystemBars(this, false);
+        UiUtils.applyImmersiveSystemBars(this, false, darkMode);
+        applyStatusBarTheme(darkMode);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         if (callback != null) {
             callback.onCustomViewHidden();
@@ -851,9 +993,21 @@ public class Main extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (full != null) exitFull();
-        else if (web != null && web.canGoBack()) web.goBack();
-        else if (web != null) connectForm(null, null);
-        else super.onBackPressed();
+        if (full != null) {
+            exitFull();
+            return;
+        }
+        if (web != null) {
+            final WebView activeWeb = web;
+            activeWeb.evaluateJavascript(
+                    "(function(){return window.handleAndroidBack?window.handleAndroidBack():false;})()",
+                    res -> {
+                        if ("true".equals(res) || web != activeWeb || isDestroyed()) return;
+                        if (activeWeb.canGoBack()) activeWeb.goBack();
+                        else connectForm(null, null);
+                    });
+            return;
+        }
+        super.onBackPressed();
     }
 }

@@ -23,14 +23,14 @@ class LoopBar(ttk.Frame):
         self.b = None
         self.active = False
         self.label = tk.StringVar()
-        ttk.Button(self, text='设为 A [', width=8, style='Player.TButton',
+        ttk.Button(self, text='设为 A [', width=8, style='Player.TButton', takefocus=False,
                    command=lambda: self.set_point('a')).pack(side='left')
-        ttk.Button(self, text='设为 B ]', width=8, style='Player.TButton',
+        ttk.Button(self, text='设为 B ]', width=8, style='Player.TButton', takefocus=False,
                    command=lambda: self.set_point('b')).pack(side='left', padx=5)
-        self.toggle_button = ttk.Button(self, text='开始循环', width=9, style='Player.TButton',
+        self.toggle_button = ttk.Button(self, text='开始循环', width=9, style='Player.TButton', takefocus=False,
                                         command=self.toggle)
         self.toggle_button.pack(side='left')
-        ttk.Button(self, text='清除', width=5, style='Player.TButton',
+        ttk.Button(self, text='清除', width=5, style='Player.TButton', takefocus=False,
                    command=self.clear).pack(side='left', padx=5)
         ttk.Label(self, textvariable=self.label, style='Player.DockMuted.TLabel').pack(side='right')
         self.refresh()
@@ -69,6 +69,9 @@ class LoopBar(ttk.Frame):
         value = self.player.position
         if not math.isfinite(value) or value < 0:
             return
+        dur = getattr(self.player, 'duration', 0) or 0
+        if point == 'b' and dur > 0.5 and value > dur - 0.15:
+            value = max(0.0, dur - 0.15)
         if point == 'b' and (self.a is None or value <= self.a):
             self.player.status.set('先设置 A 点，再在更晚的位置设置 B 点')
             return

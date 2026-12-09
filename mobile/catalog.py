@@ -1,22 +1,26 @@
 """Paired phone catalog operations, reusing the desktop catalog implementation."""
 import base64
 from datetime import datetime
-import json
 from pathlib import Path
 import secrets
 
-from xueji.duplicates import Candidate, candidates
+from xueji.catalog_service import (
+    build_milk_stats_payload,
+    coerce_recorded_at,
+    enrich_videos,
+    scan_duplicates_payload,
+    sort_videos,
+)
+from xueji.duplicates import Candidate
 from xueji.file_ops import transfer_paths
 from xueji.formatting import timestamp_text
 from xueji.paths import has_reparse_component, normalize_relative
+from xueji.prefs import load_prefs, record_recent_played
 from xueji.recycle import remove_candidate
 from xueji.scanner import scan
 from xueji.store import Store
 
-HOST_WRITE_OPS = frozenset({
-    'source_add', 'source_edit', 'source_delete',
-    'paste', 'trash', 'trash_folder', 'restore',
-})
+_MAX_AUTO_MOBILE_BACKUPS = 10
 
 
 def location(store, sid, rel):
@@ -36,60 +40,19 @@ def fingerprint(video):
     return [video['source_id'], video['relative_path'], video['size'], video['modified']]
 
 
-def _coerce_recorded_at(raw):
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s:
-        return None
-    s = s.replace(' ', 'T')
-    if len(s) == 16 and s[10] == 'T':
-        s += ':00'
-    return s
-
-
 def _read_recent_played(store):
-    path = store.path.parent / 'ui-prefs.json'
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        recent = data.get('recent_played', [])
-        return [int(x) for x in recent if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
-    except (OSError, ValueError, TypeError):
-        return []
+    recent = load_prefs(store.path).get('recent_played', [])
+    return [
+        int(x) for x in recent
+        if (isinstance(x, int) and not isinstance(x, bool)) or (isinstance(x, str) and x.isdigit())
+    ]
 
 
-def _record_recent_played(store, vid):
-    path = store.path.parent / 'ui-prefs.json'
-    if store.is_source_location(path):
-        return
-    try:
-        current = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(current, dict):
-            current = {}
-    except (OSError, ValueError):
-        current = {}
-    recent = [int(x) for x in current.get('recent_played', []) if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
-    vid = int(vid)
-    recent = [vid] + [x for x in recent if x != vid][:99]
-    current['recent_played'] = recent
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
-    except OSError:
-        pass
-
-
-def _milk_counts_map(store):
-    year_str = str(datetime.now().year)
+def _meta_payload(store, allow_file_ops):
     return {
-        vid: (yc, tc)
-        for vid, yc, tc in store.db.execute(
-            '''SELECT video_id,
-                      COALESCE(SUM(CASE WHEN substr(recorded_at,1,4)=? THEN 1 ELSE 0 END), 0),
-                      COUNT(*)
-               FROM milk_logs WHERE video_id IS NOT NULL GROUP BY video_id''',
-            (year_str,),
-        )
+        'sources': store.sources(),
+        'collections': store.collections(),
+        'allow_file_ops': bool(allow_file_ops),
     }
 
 
@@ -102,26 +65,8 @@ def _home_payload(store, allow_file_ops):
     recent_pos = {vid: idx for idx, vid in enumerate(recent)}
     c_ids.sort(key=lambda vid: (0, recent_pos[vid]) if vid in recent_pos else (1, c_pos[vid]))
     top_ids = c_ids[:8]
-    continue_videos = []
-    if top_ids:
-        pb_map = store.playback_map(top_ids)
-        thumb_ids = store.thumbnailed_video_ids(top_ids)
-        milk_map = _milk_counts_map(store)
-        for vid in top_ids:
-            try:
-                v = store.video(vid)
-            except ValueError:
-                continue
-            v.pop('root', None)
-            pb = pb_map.get(vid) or {}
-            v['has_thumb'] = vid in thumb_ids
-            v['play_position'] = pb.get('position', 0.0)
-            v['play_duration'] = pb.get('duration', 0.0)
-            v['play_ratio'] = pb.get('ratio', 0.0)
-            yc, tc = milk_map.get(vid, (0, 0))
-            v['milk_year'] = yc
-            v['milk_total'] = tc
-            continue_videos.append(v)
+    continue_videos = store.videos_by_ids(top_ids, include_missing=False) if top_ids else []
+    enrich_videos(store, continue_videos)
     return {
         'sources': store.sources(),
         'collections': store.collections(),
@@ -135,6 +80,28 @@ def _home_payload(store, allow_file_ops):
 def _require_file_ops(allow_file_ops):
     if not allow_file_ops:
         raise PermissionError('当前为安全共享模式，请在电脑端勾选“允许手机端管理文件与资料源”后再试。')
+
+
+def _prune_auto_backups(directory):
+    files = sorted(directory.glob('*.xueji'), key=lambda p: p.name, reverse=True)
+    for stale in files[_MAX_AUTO_MOBILE_BACKUPS:]:
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _sort_mobile_rows(rows, sort_by, *, collection=None, continue_only=False):
+    if collection or continue_only:
+        return rows
+    key = str(sort_by or 'favorite')
+    if key == 'name':
+        rows.sort(key=lambda r: r['name'].casefold())
+        return rows
+    if key in ('milk', 'opens', 'modified', 'duration', 'size'):
+        return sort_videos(rows, key, False)
+    rows.sort(key=lambda r: (-r.get('favorite', 0), r['name'].casefold()))
+    return rows
 
 
 def catalog(s, p, *, allow_file_ops=False):
@@ -153,60 +120,48 @@ def catalog(s, p, *, allow_file_ops=False):
         if collection is not None:
             collection = int(collection)
         continue_only = bool(p.get('continue_watching'))
-        rows = s.videos(
-            query=p.get('q', ''),
-            source_id=sid or None,
-            folder=folder,
-            favorite=bool(p.get('favorite', False)),
-            collection_id=collection,
-            tag=p.get('tag'),
-            state=p.get('state'),
-            recursive=bool(p.get('recursive') or collection or p.get('favorite') or continue_only),
-        )
-        rows = [v for v in rows if not v['missing']]
         if continue_only:
             c_ids = s.continue_watching_ids()
+            rows = s.videos(
+                query=p.get('q', ''),
+                source_id=sid or None,
+                folder=folder,
+                favorite=bool(p.get('favorite', False)),
+                tag=p.get('tag'),
+                state=p.get('state'),
+                recursive=True,
+                video_ids=c_ids,
+                include_missing=False,
+            )
             c_rank = {v_id: i for i, v_id in enumerate(c_ids)}
             recent = _read_recent_played(s)
             r_rank = {v_id: i for i, v_id in enumerate(recent)}
-            rows = [v for v in rows if v['id'] in c_rank]
             rows.sort(key=lambda v: (0, r_rank[v['id']]) if v['id'] in r_rank else (1, c_rank[v['id']]))
+        else:
+            rows = s.videos(
+                query=p.get('q', ''),
+                source_id=sid or None,
+                folder=folder,
+                favorite=bool(p.get('favorite', False)),
+                collection_id=collection,
+                tag=p.get('tag'),
+                state=p.get('state'),
+                recursive=bool(p.get('recursive') or collection or p.get('favorite')),
+                include_missing=False,
+            )
+
+        sort_by = str(p.get('sort') or 'favorite')
         if op == 'queue':
-            if not collection and not continue_only:
-                rows.sort(key=lambda v: -v['favorite'])
+            if sort_by == 'milk' and rows:
+                milk_map = s.milk_counts_map([v['id'] for v in rows])
+                for r in rows:
+                    yc, tc = milk_map.get(r['id'], (0, 0))
+                    r['milk_year'], r['milk_total'] = yc, tc
+            _sort_mobile_rows(rows, sort_by, collection=collection, continue_only=continue_only)
             return [{'id': v['id'], 'name': v['name']} for v in rows]
 
-        vid_ids = [v['id'] for v in rows]
-        thumb_ids = s.thumbnailed_video_ids(vid_ids)
-        pb_map = s.playback_map(vid_ids)
-        milk_map = _milk_counts_map(s)
-        for row in rows:
-            row.pop('root', None)
-            row['has_thumb'] = row['id'] in thumb_ids
-            yc, tc = milk_map.get(row['id'], (0, 0))
-            row['milk_year'] = yc
-            row['milk_total'] = tc
-            pb = pb_map.get(row['id']) or {}
-            row['play_position'] = pb.get('position', 0.0)
-            row['play_duration'] = pb.get('duration', 0.0)
-            row['play_ratio'] = pb.get('ratio', 0.0)
-
-        if not collection and not continue_only:
-            sort_by = str(p.get('sort') or 'favorite')
-            if sort_by == 'milk':
-                rows.sort(key=lambda r: (r['milk_year'], r['milk_total'], r['favorite']), reverse=True)
-            elif sort_by == 'opens':
-                rows.sort(key=lambda r: (r.get('opens', 0), r['favorite']), reverse=True)
-            elif sort_by == 'modified':
-                rows.sort(key=lambda r: r.get('modified', 0), reverse=True)
-            elif sort_by == 'duration':
-                rows.sort(key=lambda r: r.get('duration') or 0, reverse=True)
-            elif sort_by == 'size':
-                rows.sort(key=lambda r: r.get('size', 0), reverse=True)
-            elif sort_by == 'name':
-                rows.sort(key=lambda r: r['name'].casefold())
-            else:
-                rows.sort(key=lambda v: -v['favorite'])
+        enrich_videos(s, rows)
+        _sort_mobile_rows(rows, sort_by, collection=collection, continue_only=continue_only)
 
         dirs = []
         if sid and not p.get('recursive'):
@@ -217,71 +172,67 @@ def catalog(s, p, *, allow_file_ops=False):
             dirs.sort(key=lambda d: (-d.get('pinned', 0), -d.get('favorite', 0)))
         elif p.get('favorite') or p.get('tag'):
             meta = s.folder_metadata()
-            covers = s.navigation_covers()
             folder_prefix = (normalize_relative(folder).casefold() + '/') if folder else ''
             wanted_tag = p.get('tag', '').casefold() if p.get('tag') else ''
-            for source in s.sources():
-                source_id = source['id']
+            matched_keys = []
+            for (source_id, path_cf), m in meta.items():
                 if sid and source_id != sid:
                     continue
-                for path in s.folders(source_id):
-                    m = meta.get((source_id, path.casefold()), {})
-                    if p.get('favorite') and not m.get('favorite'):
+                if p.get('favorite') and not m.get('favorite'):
+                    continue
+                if wanted_tag and wanted_tag not in (t.casefold() for t in m.get('tags', ())):
+                    continue
+                if folder_prefix and not path_cf.startswith(folder_prefix):
+                    continue
+                matched_keys.append((source_id, path_cf, m))
+            if matched_keys:
+                covers = s.navigation_covers()
+                canon_map = {}
+                for source_id in {k[0] for k in matched_keys}:
+                    for path in s.folders(source_id):
+                        canon_map[(source_id, path.casefold())] = path
+                for source_id, path_cf, m in matched_keys:
+                    canon = canon_map.get((source_id, path_cf))
+                    if not canon:
                         continue
-                    if wanted_tag and wanted_tag not in [t.casefold() for t in m.get('tags', [])]:
-                        continue
-                    if folder_prefix and not path.casefold().startswith(folder_prefix):
-                        continue
-                    cover_id = covers.get((source_id, path.casefold()))
+                    cover_id = covers.get((source_id, path_cf))
                     dirs.append({
                         'source': source_id,
-                        'name': path.rsplit('/', 1)[-1],
-                        'relative_path': path,
+                        'name': canon.rsplit('/', 1)[-1],
+                        'relative_path': canon,
                         'cover_ids': [cover_id] if cover_id is not None else [],
                         **m,
                     })
-            dirs.sort(key=lambda d: (-d.get('pinned', 0), -d.get('favorite', 0), d['name'].casefold()))
+                dirs.sort(key=lambda d: (-d.get('pinned', 0), -d.get('favorite', 0), d['name'].casefold()))
 
         payload = {'videos': rows, 'folders': dirs, 'tags': s.tags(sid or None)}
         if p.get('include_home'):
             payload['home'] = _home_payload(s, allow_file_ops)
+        elif p.get('include_meta'):
+            payload['meta'] = _meta_payload(s, allow_file_ops)
         return payload
 
     if op == 'duplicates':
-        raw_prec = p.get('precision', 'seconds')
-        precision = 'milliseconds' if raw_prec in ('ms', 'milliseconds') else 'seconds'
-        same_res = bool(p.get('same_resolution', False))
-        scan_all = bool(p.get('all'))
-        groups = candidates(
-            s.db,
-            precision,
-            source_id=None if scan_all else (sid or None),
-            folder='' if scan_all else folder,
-            same_resolution=same_res,
+        data = scan_duplicates_payload(
+            s,
+            precision=p.get('precision', 'seconds'),
+            same_resolution=bool(p.get('same_resolution', False)),
+            scan_all=bool(p.get('all')),
+            source_id=sid or None,
+            folder=folder,
         )
-        if scan_all and sid:
-            groups = [g for g in groups if g[0][0] == sid]
-        source_roots = {src['id']: Path(src['root']) for src in s.sources()}
-        result = []
-        for (group_sid, _, _), rows in groups:
-            root = source_roots.get(group_sid)
-            group_items = []
-            for r in rows:
-                try:
-                    rel = r.path.relative_to(root).as_posix() if root else r.path.name
-                except ValueError:
-                    rel = s.video(r.video_id)['relative_path']
-                group_items.append({
-                    'id': r.video_id,
-                    'name': r.path.name,
-                    'width': r.width,
-                    'height': r.height,
-                    'size': r.size,
-                    'ms': r.ms,
-                    'stamp': [group_sid, rel, r.size, r.modified],
-                })
-            result.append(group_items)
-        return result
+        return [
+            [{
+                'id': item['id'],
+                'name': item['name'],
+                'width': item['width'],
+                'height': item['height'],
+                'size': item['size'],
+                'ms': item['ms'],
+                'stamp': item['stamp'],
+            } for item in grp]
+            for grp in data['groups']
+        ]
 
     if op.startswith('source_'):
         if op == 'source_scan':
@@ -294,6 +245,11 @@ def catalog(s, p, *, allow_file_ops=False):
             path = Path(p['root'])
             if not path.is_absolute() or len(path.drive) != 2 or not path.is_dir():
                 raise ValueError('请输入电脑上的有效本地磁盘目录')
+            try:
+                if s.path.resolve().is_relative_to(path.resolve()):
+                    raise ValueError('资料源目录不能包含学迹数据库所在位置')
+            except OSError:
+                pass
             if op == 'source_add':
                 s.add_source(p['name'], str(path))
             else:
@@ -318,6 +274,7 @@ def catalog(s, p, *, allow_file_ops=False):
         elif op == 'backup':
             name = datetime.now().strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(2) + '.xueji'
             s.backup(directory / name)
+            _prune_auto_backups(directory)
         else:
             name = p['name']
             if Path(name).name != name or not name.endswith('.xueji'):
@@ -396,12 +353,21 @@ def catalog(s, p, *, allow_file_ops=False):
         month = None if raw_month in (None, '') else int(raw_month)
         filter_vid = int(p['video_id']) if p.get('video_id') not in (None, '') else None
         q = str(p.get('q') or '')
-        return {
-            'years': s.milk_years(),
-            'summary': s.milk_summary(year=year),
-            'timeline': s.milk_timeline(year=year, month=month, video_id=filter_vid, query=q),
-            'videos': s.milk_video_stats(year=year, month=month, query=q),
-        }
+        return build_milk_stats_payload(
+            s,
+            year=year,
+            month=month,
+            video_id=filter_vid,
+            query=q,
+            include_daily=False,
+            include_counts=False,
+        )
+
+    if op == 'milk_update':
+        rec = coerce_recorded_at(p.get('recorded_at')) if 'recorded_at' in p else None
+        note_val = str(p.get('note') or '') if 'note' in p else None
+        s.update_milk_log(int(p['log_id']), note=note_val, recorded_at=rec)
+        return {'ok': True}
 
     if op == 'milk_delete':
         if not s.delete_milk_log(int(p.get('log_id') or 0)):
@@ -419,7 +385,7 @@ def catalog(s, p, *, allow_file_ops=False):
     elif op == 'milk':
         pos = float(p.get('position') or 0.0)
         note = str(p.get('note') or '')
-        rec_at = _coerce_recorded_at(p.get('recorded_at'))
+        rec_at = coerce_recorded_at(p.get('recorded_at'))
         milk_entry = s.add_milk_log(vid, position=pos, note=note, recorded_at=rec_at)
     elif op == 'count':
         s.set_like_count(int(p['value']), vid=vid)
@@ -429,12 +395,12 @@ def catalog(s, p, *, allow_file_ops=False):
         s.set_video_tags(vid, p['tags'])
     elif op == 'open':
         s.record_video_open(vid)
-        _record_recent_played(s, vid)
+        record_recent_played(s, vid)
     elif op == 'progress':
         if p.get('stamp') != stamp:
             raise ValueError('资料已变化')
         s.save_playback(v, float(p['position']), float(p['duration']))
-        _record_recent_played(s, vid)
+        record_recent_played(s, vid)
         return {}
     elif op == 'cover':
         s.set_thumbnail(v, base64.b64decode(p['png'], validate=True))

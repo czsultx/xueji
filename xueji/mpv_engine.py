@@ -1,11 +1,15 @@
 """Small libmpv bridge: async commands and nonblocking event polling."""
 import ctypes as c
+import json
 import math
 from pathlib import Path
 import sys
 import threading
 
+MPV_FORMAT_NONE = 0
+MPV_FORMAT_STRING = 1
 MPV_FORMAT_FLAG = 3
+MPV_FORMAT_INT64 = 4
 MPV_FORMAT_DOUBLE = 5
 
 MPV_EVENT_NONE = 0
@@ -64,6 +68,8 @@ def _load_library(path):
             'mpv_command_async': ([c.c_void_p, c.c_uint64, c.POINTER(c.c_char_p)], c.c_int),
             'mpv_observe_property': ([c.c_void_p, c.c_uint64, c.c_char_p, c.c_int], c.c_int),
             'mpv_wait_event': ([c.c_void_p, c.c_double], c.POINTER(Event)),
+            'mpv_get_property_string': ([c.c_void_p, c.c_char_p], c.c_void_p),
+            'mpv_free': ([c.c_void_p], None),
             'mpv_terminate_destroy': ([c.c_void_p], None),
             'mpv_error_string': ([c.c_int], c.c_char_p),
         }
@@ -127,6 +133,27 @@ class MPV:
         args = (c.c_char_p * 4)(b'screenshot-to-file', str(path).encode('utf-8'), b'video', None)
         self.check(self.lib.mpv_command(self.handle, args))
 
+    def get_property_string(self, name):
+        if not self.handle:
+            return None
+        ptr = self.lib.mpv_get_property_string(self.handle, str(name).encode('utf-8'))
+        if not ptr:
+            return None
+        try:
+            return c.string_at(ptr).decode('utf-8', 'replace')
+        finally:
+            self.lib.mpv_free(ptr)
+
+    def track_list(self):
+        raw = self.get_property_string('track-list')
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except ValueError:
+            return []
+
     def load(self, path, start=0):
         self.clear_loop()
         self.values.clear()
@@ -149,7 +176,7 @@ class MPV:
         events = []
         if not self.handle:
             return events
-        for _ in range(100):
+        for _ in range(1000):
             event = self.lib.mpv_wait_event(self.handle, 0).contents
             if event.id == MPV_EVENT_NONE:
                 break
@@ -161,9 +188,13 @@ class MPV:
             elif event.id == MPV_EVENT_PROPERTY_CHANGE and event.data:
                 if self._loads_pending == 0:
                     prop = c.cast(event.data, c.POINTER(Property)).contents
-                    if prop.data and prop.format in (MPV_FORMAT_FLAG, MPV_FORMAT_DOUBLE):
+                    prop_name = prop.name.decode() if prop.name else ''
+                    if prop.format == MPV_FORMAT_NONE or not prop.data:
+                        if prop_name:
+                            self.values.pop(prop_name, None)
+                    elif prop.format in (MPV_FORMAT_FLAG, MPV_FORMAT_DOUBLE):
                         ctype = c.c_int if prop.format == MPV_FORMAT_FLAG else c.c_double
-                        self.values[prop.name.decode()] = c.cast(prop.data, c.POINTER(ctype)).contents.value
+                        self.values[prop_name] = c.cast(prop.data, c.POINTER(ctype)).contents.value
             elif event.id == MPV_EVENT_FILE_LOADED:
                 if self._loads_pending == 0:
                     events.append(('loaded', None))

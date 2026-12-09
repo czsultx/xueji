@@ -73,10 +73,19 @@ class BackupMixin:
             uri = source.as_uri() + '?mode=ro'
             try:
                 incoming = sqlite3.connect(uri, uri=True)
+                incoming.execute('PRAGMA trusted_schema=OFF')
+                quick = incoming.execute('PRAGMA quick_check').fetchone()[0]
             except sqlite3.Error:
+                if incoming is not None:
+                    try:
+                        incoming.close()
+                    except sqlite3.Error:
+                        pass
+                    incoming = None
                 incoming = sqlite3.connect(uri + '&immutable=1', uri=True)
-            incoming.execute('PRAGMA trusted_schema=OFF')
-            if incoming.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                incoming.execute('PRAGMA trusted_schema=OFF')
+                quick = incoming.execute('PRAGMA quick_check').fetchone()[0]
+            if quick != 'ok':
                 raise ValueError('备份数据库损坏。')
             version = incoming.execute('PRAGMA user_version').fetchone()[0]
             if version not in VERSION_TABLES:

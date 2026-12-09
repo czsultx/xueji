@@ -87,6 +87,8 @@ DROP INDEX IF EXISTS idx_video_source;
 CREATE INDEX IF NOT EXISTS idx_tag ON tags(tag);
 CREATE INDEX IF NOT EXISTS idx_collection_items_video ON collection_items(video_id);
 CREATE INDEX IF NOT EXISTS idx_videos_name ON videos(name COLLATE NOCASE, id);
+CREATE INDEX IF NOT EXISTS idx_videos_state ON videos(state, name COLLATE NOCASE, id);
+CREATE INDEX IF NOT EXISTS idx_thumbnails_meta ON thumbnails(video_id, size, modified, relative_path);
 CREATE INDEX IF NOT EXISTS idx_milk_recorded ON milk_logs(recorded_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_milk_video ON milk_logs(video_id, recorded_at DESC);
 PRAGMA user_version=11;
@@ -138,6 +140,27 @@ def normalize_recorded_at(value=None):
     return value
 
 
+def _folder_bounds(folder_norm):
+    """Half-open [start, end) bounds for paths under folder_norm under ASCII COLLATE NOCASE."""
+    return folder_norm + '/', folder_norm + '0'
+
+
+def _year_bounds(year):
+    y = int(year)
+    return f'{y:04d}-01-01T00:00:00', f'{y + 1:04d}-01-01T00:00:00'
+
+
+def _month_bounds(year, month):
+    y, m = int(year), int(month)
+    ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+    return f'{y:04d}-{m:02d}-01T00:00:00', f'{ny:04d}-{nm:02d}-01T00:00:00'
+
+
+def _day_bounds(day_str):
+    d = str(day_str)[:10]
+    return f'{d}T00:00:00', f'{d}T23:59:59'
+
+
 def _strip_prefix_parts(path, prefix_cf):
     """Unicode-safe prefix stripping by path components (immune to casefold length changes)."""
     parts = path.split('/')
@@ -152,25 +175,34 @@ def _strip_prefix_parts(path, prefix_cf):
 
 
 class Store(BackupMixin, VideoConfigs):
-    def __init__(self, path, *, initialize_schema=True):
+    def __init__(self, path, *, initialize_schema=True, check_same_thread=True):
         self.path = Path(path).absolute()
         if self.path.suffix.lower() not in ('.sqlite3', '.xueji'):
             raise ValueError('资料库只能使用 .sqlite3 或 .xueji 文件，不能写入视频文件。')
         existed = self.path.exists()
-        if existed:
+        if existed and initialize_schema:
             with self.path.open('rb') as existing:
                 if existing.read(16) != b'SQLite format 3\x00':
                     raise ValueError('该位置已存在非资料库文件，已拒绝覆盖。请更换数据目录。')
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path)
+        if initialize_schema or not existed:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, check_same_thread=check_same_thread)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA busy_timeout=5000')
-        try:
-            self.db.execute('PRAGMA journal_mode=WAL')
-            self.db.execute('PRAGMA synchronous=NORMAL')
-        except sqlite3.OperationalError:
-            pass
+        self.db.execute('PRAGMA temp_store=MEMORY')
+        self.db.execute('PRAGMA cache_size=-16384')
+        if initialize_schema or not existed:
+            try:
+                self.db.execute('PRAGMA journal_mode=WAL')
+                self.db.execute('PRAGMA synchronous=NORMAL')
+            except sqlite3.OperationalError:
+                pass
+        else:
+            try:
+                self.db.execute('PRAGMA synchronous=NORMAL')
+            except sqlite3.OperationalError:
+                pass
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version and version not in VERSION_TABLES:
             self.db.close()
@@ -187,6 +219,10 @@ class Store(BackupMixin, VideoConfigs):
 
     def close(self, *, checkpoint=True):
         if checkpoint:
+            try:
+                self.db.execute('PRAGMA optimize')
+            except sqlite3.Error:
+                pass
             try:
                 self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             except sqlite3.Error:
@@ -227,8 +263,7 @@ class Store(BackupMixin, VideoConfigs):
     def delete_folder_tree(self, source_id, relative_path):
         """Remove a folder and all archived descendants/metadata under source_id in one transaction."""
         rel = normalize_relative(relative_path)
-        prefix = rel + '/'
-        plen = len(prefix)
+        p_start, p_end = _folder_bounds(rel)
         with self.db:
             for table, col in (
                 ('videos', 'relative_path'),
@@ -239,8 +274,9 @@ class Store(BackupMixin, VideoConfigs):
                 ('folder_like_bonus', 'path'),
             ):
                 self.db.execute(
-                    f'DELETE FROM {table} WHERE source_id=? AND ({col}=? COLLATE NOCASE OR substr({col},1,?)=? COLLATE NOCASE)',
-                    (source_id, rel, plen, prefix),
+                    f'DELETE FROM {table} WHERE source_id=? AND '
+                    f'({col}=? COLLATE NOCASE OR ({col}>=? COLLATE NOCASE AND {col}<? COLLATE NOCASE))',
+                    (source_id, rel, p_start, p_end),
                 )
 
     def apply_scan(self, source_id, entries):
@@ -279,12 +315,39 @@ class Store(BackupMixin, VideoConfigs):
             if vanished_vids:
                 self.db.executemany('UPDATE videos SET missing=1 WHERE id=?', vanished_vids)
 
+            existing_media = {
+                vid: (msize, mmod, mdur, mw, mh)
+                for vid, msize, mmod, mdur, mw, mh in self.db.execute(
+                    '''SELECT m.video_id, m.size, m.modified, m.duration, m.width, m.height
+                       FROM media_info m JOIN videos v ON v.id=m.video_id WHERE v.source_id=?''',
+                    (source_id,),
+                )
+            }
             to_upsert = []
-            for row in validated:
+            to_rename_update = []
+            media_dirty = []
+            for row, m_entry in zip(validated, normalized_entries):
                 _, rel, name, size, mod = row
                 prev = existing_videos.get(rel.casefold())
-                if prev is None or prev[2] != name or prev[3] != size or prev[4] != mod or prev[5] != 0:
+                if prev is None:
                     to_upsert.append(row)
+                    media_dirty.append(m_entry)
+                else:
+                    vid, prev_rel, prev_name, prev_size, prev_mod, prev_missing = prev
+                    if prev_rel != rel:
+                        # Update by id to prevent Unicode casefold vs SQLite ASCII NOCASE duplicate rows.
+                        to_rename_update.append((rel, name, size, mod, vid))
+                    elif prev_name != name or prev_size != size or prev_mod != mod or prev_missing != 0:
+                        to_upsert.append(row)
+                    em = existing_media.get(vid)
+                    _, _, _, dur, w, h = m_entry
+                    if em != (size, mod, dur, w, h):
+                        media_dirty.append(m_entry)
+            if to_rename_update:
+                self.db.executemany(
+                    'UPDATE videos SET relative_path=?,name=?,size=?,modified=?,missing=0 WHERE id=?',
+                    to_rename_update,
+                )
             if to_upsert:
                 self.db.executemany('''INSERT INTO videos(source_id,relative_path,name,size,modified)
                     VALUES (?,?,?,?,?) ON CONFLICT(source_id,relative_path) DO UPDATE SET
@@ -306,7 +369,8 @@ class Store(BackupMixin, VideoConfigs):
                 self.db.executemany('''INSERT INTO directories(source_id,relative_path) VALUES (?,?)
                     ON CONFLICT(source_id,relative_path) DO UPDATE SET missing=0''', dirs_to_upsert)
 
-            self._cache_normalized_media_info(source_id, normalized_entries)
+            if media_dirty:
+                self._cache_normalized_media_info(source_id, media_dirty)
             self.db.execute('UPDATE sources SET last_scan=? WHERE id=?',
                             (datetime.now().isoformat(timespec='seconds'), source_id))
             total, missing = self.db.execute(
@@ -361,39 +425,68 @@ class Store(BackupMixin, VideoConfigs):
             count += 1
         return count
 
-    def videos(self, query='', source_id=None, folder=None, collection_id=None, tag=None, state=None, favorite=False, recursive=True):
+    def videos(self, query='', source_id=None, folder=None, collection_id=None, tag=None, state=None,
+               favorite=False, recursive=True, *, video_ids=None, include_missing=True, limit=None, offset=0):
+        if video_ids is not None:
+            id_list = list(dict.fromkeys(int(x) for x in video_ids))
+            if not id_list:
+                return []
+            if len(id_list) > 500:
+                merged = []
+                for start in range(0, len(id_list), 500):
+                    merged.extend(self.videos(
+                        query=query, source_id=source_id, folder=folder, collection_id=collection_id,
+                        tag=tag, state=state, favorite=favorite, recursive=recursive,
+                        video_ids=id_list[start:start + 500], include_missing=include_missing,
+                    ))
+                if collection_id is None:
+                    merged.sort(key=lambda r: (r['name'].casefold(), r['id']))
+                if offset:
+                    merged = merged[int(offset):]
+                if limit is not None:
+                    merged = merged[:int(limit)]
+                return merged
+        else:
+            id_list = None
+
         cover_column = 't.video_id AS cover_id,' if favorite else ''
+        fav_join = 'JOIN favorites fav ON fav.video_id=v.id' if favorite else 'LEFT JOIN favorites fav ON fav.video_id=v.id'
         sql = f'''SELECT v.*,m.duration,m.width,m.height,COALESCE(vo.opens,0) AS opens,{cover_column}s.name AS source_name,s.root,
                  CASE WHEN fav.video_id IS NOT NULL THEN 1+COALESCE(vlb.extra,0) ELSE 0 END AS favorite,
                  (SELECT json_group_array(tag) FROM tags WHERE video_id=v.id) AS tags_json
                  FROM videos v
                  JOIN sources s ON s.id=v.source_id
                  LEFT JOIN video_opens vo ON vo.video_id=v.id
-                 LEFT JOIN favorites fav ON fav.video_id=v.id
+                 {fav_join}
                  LEFT JOIN video_like_bonus vlb ON vlb.video_id=fav.video_id''' + self._media_join
         if favorite:
             sql += self._thumbnail_join
         where, args = [], []
-        if favorite:
-            where.append('fav.video_id IS NOT NULL')
+        if id_list is not None:
+            marks = ','.join('?' for _ in id_list)
+            where.append(f'v.id IN ({marks})')
+            args.extend(id_list)
+        if not include_missing:
+            where.append('v.missing=0')
         if collection_id is not None:
             sql += ' JOIN collection_items ci ON ci.video_id=v.id'
             where.append('ci.collection_id=?')
             args.append(collection_id)
+        if tag:
+            sql += ' JOIN tags tf ON tf.video_id=v.id'
+            where.append('tf.tag=? COLLATE NOCASE')
+            args.append(tag)
         if source_id is not None:
             where.append('v.source_id=?')
             args.append(source_id)
         folder_norm = normalize_relative(folder) if folder else ''
         if folder_norm:
-            prefix = folder_norm + '/'
-            where.append('substr(v.relative_path,1,?)=? COLLATE NOCASE')
-            args.extend([len(prefix), prefix])
+            p_start, p_end = _folder_bounds(folder_norm)
+            where.append('v.relative_path>=? COLLATE NOCASE AND v.relative_path<? COLLATE NOCASE')
+            args.extend([p_start, p_end])
         if not recursive:
             where.append("instr(substr(v.relative_path,?),'/')=0")
             args.append(len(folder_norm) + 2 if folder_norm else 1)
-        if tag:
-            where.append('EXISTS (SELECT 1 FROM tags t WHERE t.video_id=v.id AND t.tag=? COLLATE NOCASE)')
-            args.append(tag)
         if state in STATES:
             where.append('v.state=?')
             args.append(state)
@@ -406,12 +499,23 @@ class Store(BackupMixin, VideoConfigs):
         if where:
             sql += ' WHERE ' + ' AND '.join(where)
         sql += ' ORDER BY ' + ('ci.position,v.id' if collection_id is not None else 'v.name COLLATE NOCASE,v.id')
+        if limit is not None:
+            sql += ' LIMIT ? OFFSET ?'
+            args.extend([max(0, int(limit)), max(0, int(offset))])
         rows = []
         for row in self.db.execute(sql, args):
             item = dict(row)
             item['tags'] = json.loads(item.pop('tags_json'))
             rows.append(item)
         return rows
+
+    def videos_by_ids(self, video_ids, *, include_missing=True):
+        """Batch fetch videos by ID preserving the caller's requested ID order."""
+        ids = [int(x) for x in dict.fromkeys(video_ids)]
+        if not ids:
+            return []
+        by_id = {r['id']: r for r in self.videos(video_ids=ids, include_missing=include_missing)}
+        return [by_id[vid] for vid in ids if vid in by_id]
 
     def video(self, video_id):
         row = self.db.execute(
@@ -437,15 +541,35 @@ class Store(BackupMixin, VideoConfigs):
             raise ValueError('学习状态无效。')
         tags = clean_tags(tags)
         with self.db:
-            self.db.execute('UPDATE videos SET notes=?,state=? WHERE id=?', (notes, state, video_id))
+            updated = self.db.execute('UPDATE videos SET notes=?,state=? WHERE id=?', (notes, state, video_id)).rowcount
+            if not updated:
+                raise ValueError('视频存档不存在。')
             self.db.execute('DELETE FROM tags WHERE video_id=?', (video_id,))
             self.db.executemany('INSERT INTO tags(video_id,tag) VALUES (?,?)', [(video_id, t) for t in tags])
 
     def set_video_tags(self, video_id, tags):
+        self.set_videos_tags([video_id], tags)
+
+    def set_videos_tags(self, video_ids, tags):
+        ids = list(dict.fromkeys(int(x) for x in video_ids))
+        if not ids:
+            return
         tags = clean_tags(tags)
         with self.db:
-            self.db.execute('DELETE FROM tags WHERE video_id=?', (video_id,))
-            self.db.executemany('INSERT INTO tags(video_id,tag) VALUES (?,?)', [(video_id, t) for t in tags])
+            for vid in ids:
+                if self.db.execute('SELECT 1 FROM videos WHERE id=?', (vid,)).fetchone() is None:
+                    raise ValueError('视频存档不存在。')
+            self.db.executemany('DELETE FROM tags WHERE video_id=?', [(vid,) for vid in ids])
+            if tags:
+                self.db.executemany('INSERT INTO tags(video_id,tag) VALUES (?,?)', [(vid, t) for vid in ids for t in tags])
+
+    def video_collection_ids(self, video_id):
+        return [
+            r[0] for r in self.db.execute(
+                'SELECT collection_id FROM collection_items WHERE video_id=? ORDER BY collection_id',
+                (int(video_id),),
+            )
+        ]
 
     def playback(self, video_id):
         row = self.db.execute('''SELECT p.* FROM playback p JOIN videos v ON v.id=p.video_id
@@ -482,8 +606,8 @@ class Store(BackupMixin, VideoConfigs):
 
     def continue_watching_ids(self):
         rows = self.db.execute(f'''SELECT v.id
-            FROM videos v
-            JOIN playback p ON p.video_id=v.id
+            FROM playback p
+            CROSS JOIN videos v ON v.id=p.video_id
             LEFT JOIN video_opens vo ON vo.video_id=v.id
             WHERE {self._in_progress_cond}
             ORDER BY COALESCE(vo.opens, 0) DESC, (p.position / p.duration) DESC, v.id DESC''')
@@ -610,8 +734,9 @@ class Store(BackupMixin, VideoConfigs):
                     where.append('''NOT EXISTS(SELECT 1 FROM thumbnails t WHERE t.video_id=v.id
                         AND t.size=v.size AND t.modified=v.modified AND t.relative_path=v.relative_path COLLATE NOCASE)''')
                 jobs.extend(dict(row) for row in self.db.execute(
-                    '''SELECT v.id,v.name,v.relative_path,v.size,v.modified,s.root
-                       FROM videos v JOIN sources s ON s.id=v.source_id WHERE ''' + ' AND '.join(where) + ' ORDER BY v.id',
+                    '''SELECT v.id,v.name,v.relative_path,v.size,v.modified,s.root,COALESCE(m.duration,0) AS duration
+                       FROM videos v JOIN sources s ON s.id=v.source_id''' + self._media_join
+                    + ' WHERE ' + ' AND '.join(where) + ' ORDER BY v.id',
                     args,
                 ))
             return sorted(jobs, key=lambda j: j['id'])
@@ -623,8 +748,9 @@ class Store(BackupMixin, VideoConfigs):
             where.append('''NOT EXISTS(SELECT 1 FROM thumbnails t WHERE t.video_id=v.id
                 AND t.size=v.size AND t.modified=v.modified AND t.relative_path=v.relative_path COLLATE NOCASE)''')
         return [dict(row) for row in self.db.execute(
-            '''SELECT v.id,v.name,v.relative_path,v.size,v.modified,s.root
-               FROM videos v JOIN sources s ON s.id=v.source_id WHERE ''' + ' AND '.join(where) + ' ORDER BY v.id',
+            '''SELECT v.id,v.name,v.relative_path,v.size,v.modified,s.root,COALESCE(m.duration,0) AS duration
+               FROM videos v JOIN sources s ON s.id=v.source_id''' + self._media_join
+            + ' WHERE ' + ' AND '.join(where) + ' ORDER BY v.id',
             args,
         )]
 
@@ -674,7 +800,12 @@ class Store(BackupMixin, VideoConfigs):
 
     def folder_metadata(self):
         meta = {}
-        for sid, path, favorite, pinned in self.db.execute('SELECT f.source_id,f.path,f.favorite+COALESCE(b.extra,0),f.pinned FROM folder_marks f LEFT JOIN folder_like_bonus b USING(source_id,path)'):
+        for sid, path, favorite, pinned in self.db.execute(
+            '''SELECT f.source_id, f.path,
+                      CASE WHEN f.favorite THEN 1 + COALESCE(b.extra, 0) ELSE 0 END,
+                      f.pinned
+               FROM folder_marks f LEFT JOIN folder_like_bonus b USING(source_id, path)'''
+        ):
             meta[sid, path.casefold()] = dict(favorite=favorite, pinned=pinned)
         for sid, path, tag in self.db.execute('SELECT * FROM folder_tags ORDER BY tag'):
             meta.setdefault((sid, path.casefold()), {}).setdefault('tags', []).append(tag)
@@ -713,6 +844,24 @@ class Store(BackupMixin, VideoConfigs):
                 self.db.executemany('INSERT OR IGNORE INTO folder_tags VALUES (?,?,?)',
                                     [(sid, path, tag) for tag in tags])
 
+    def all_folders_by_source(self):
+        """Return {source_id: [sorted folder paths]} across all sources in 2 queries total."""
+        by_source = {}
+
+        def include(sid, path):
+            buckets = by_source.setdefault(sid, {})
+            parent = ''
+            for part in path.split('/'):
+                candidate = parent + '/' + part if parent else part
+                parent = buckets.setdefault(candidate.casefold(), candidate)
+
+        for sid, rel in self.db.execute('SELECT source_id, relative_path FROM directories ORDER BY source_id, relative_path'):
+            include(sid, rel)
+        for sid, rel in self.db.execute('SELECT source_id, relative_path FROM videos'):
+            if '/' in rel:
+                include(sid, rel.rsplit('/', 1)[0])
+        return {sid: sorted(b.values(), key=str.casefold) for sid, b in by_source.items()}
+
     def folders(self, source_id):
         folders = {}
 
@@ -749,30 +898,52 @@ class Store(BackupMixin, VideoConfigs):
         return covers
 
     def child_folders(self, source_id, folder=''):
-        prefix_cf = [p.casefold() for p in normalize_relative(folder).split('/')] if folder else []
+        folder_norm = normalize_relative(folder) if folder else ''
+        prefix_cf = [p.casefold() for p in folder_norm.split('/')] if folder_norm else []
         children = {}
-        for path in self.folders(source_id):
+
+        if folder_norm:
+            p_start, p_end = _folder_bounds(folder_norm)
+            dir_rows = self.db.execute(
+                '''SELECT relative_path FROM directories
+                   WHERE source_id=? AND relative_path>=? COLLATE NOCASE AND relative_path<? COLLATE NOCASE
+                   ORDER BY relative_path''',
+                (source_id, p_start, p_end),
+            )
+        else:
+            dir_rows = self.db.execute(
+                'SELECT relative_path FROM directories WHERE source_id=? ORDER BY relative_path',
+                (source_id,),
+            )
+
+        for (path,) in dir_rows:
             rest = _strip_prefix_parts(path, prefix_cf)
-            if rest and len(rest) == 1:
-                children[rest[0].casefold()] = {'name': rest[0], 'relative_path': path, 'video_count': 0, 'cover_ids': []}
-        if not children:
-            return []
+            if rest:
+                child_name = rest[0]
+                key = child_name.casefold()
+                if key not in children:
+                    child_rel = f'{folder_norm}/{child_name}' if folder_norm else child_name
+                    children[key] = {'name': child_name, 'relative_path': child_rel, 'video_count': 0, 'cover_ids': []}
+
         sql = 'SELECT v.relative_path,t.video_id FROM videos v' + self._thumbnail_join + ' WHERE v.source_id=?'
         args = [source_id]
-        if folder:
-            prefix = normalize_relative(folder) + '/'
-            sql += ' AND substr(v.relative_path,1,?)=? COLLATE NOCASE'
-            args.extend([len(prefix), prefix])
+        if folder_norm:
+            p_start, p_end = _folder_bounds(folder_norm)
+            sql += ' AND v.relative_path>=? COLLATE NOCASE AND v.relative_path<? COLLATE NOCASE'
+            args.extend([p_start, p_end])
         sql += ' ORDER BY v.relative_path'
         for path, cover_id in self.db.execute(sql, args):
             rest = _strip_prefix_parts(path, prefix_cf)
             if rest and len(rest) >= 2:
-                key = rest[0].casefold()
+                child_name = rest[0]
+                key = child_name.casefold()
                 child = children.get(key)
-                if child is not None:
-                    child['video_count'] += 1
-                    if cover_id is not None and len(child['cover_ids']) < 4:
-                        child['cover_ids'].append(cover_id)
+                if child is None:
+                    child_rel = f'{folder_norm}/{child_name}' if folder_norm else child_name
+                    child = children[key] = {'name': child_name, 'relative_path': child_rel, 'video_count': 0, 'cover_ids': []}
+                child['video_count'] += 1
+                if cover_id is not None and len(child['cover_ids']) < 4:
+                    child['cover_ids'].append(cover_id)
         return sorted(children.values(), key=lambda item: item['name'].casefold())
 
     def collections(self):
@@ -836,14 +1007,15 @@ class Store(BackupMixin, VideoConfigs):
             )
 
     def counts(self):
-        year_str = str(datetime.now().year)
-        return dict(self.db.execute(f"""SELECT COUNT(*) AS total,COALESCE(SUM(state='已学'),0) AS learned,
-            COALESCE(SUM(state='在学'),0) AS learning,
+        y_start, y_end = _year_bounds(datetime.now().year)
+        return dict(self.db.execute(f"""SELECT COUNT(*) AS total,
+            (SELECT COUNT(*) FROM videos WHERE state='已学') AS learned,
+            (SELECT COUNT(*) FROM videos WHERE state='在学') AS learning,
             (SELECT COUNT(*) FROM favorites) AS favorites,
             (SELECT COUNT(*) FROM milk_logs) AS milk_total,
-            (SELECT COUNT(*) FROM milk_logs WHERE substr(recorded_at,1,4)=?) AS milk_year,
-            (SELECT COUNT(*) FROM playback p JOIN videos v ON v.id=p.video_id WHERE {self._in_progress_cond}) AS continue_watching
-            FROM videos""", (year_str,)).fetchone())
+            (SELECT COUNT(*) FROM milk_logs WHERE recorded_at>=? AND recorded_at<?) AS milk_year,
+            (SELECT COUNT(*) FROM playback p CROSS JOIN videos v ON v.id=p.video_id WHERE {self._in_progress_cond}) AS continue_watching
+            FROM videos""", (y_start, y_end)).fetchone())
 
     def add_milk_log(self, video_id, *, position=0.0, note='', recorded_at=None):
         video = self.video(video_id)
@@ -897,8 +1069,54 @@ class Store(BackupMixin, VideoConfigs):
             return self.db.execute('DELETE FROM milk_logs WHERE id=?', (int(log_id),)).rowcount > 0
 
     def milk_signature(self):
-        row = self.db.execute('SELECT COUNT(*), COALESCE(MAX(id), 0) FROM milk_logs').fetchone()
-        return (row[0], row[1])
+        row = self.db.execute(
+            '''SELECT COUNT(*), COALESCE(MAX(id), 0),
+                      COALESCE(SUM(length(note)), 0), COALESCE(MAX(recorded_at), '')
+               FROM milk_logs'''
+        ).fetchone()
+        return (row[0], row[1], row[2], row[3])
+
+    def milk_counts_map(self, video_ids=None, year=None):
+        """Return {video_id: (year_count, total_count)} scoped to video_ids when provided."""
+        y_start, y_end = _year_bounds(datetime.now().year if year is None else int(year))
+        if video_ids is not None:
+            ids = list(dict.fromkeys(int(x) for x in video_ids))
+            if not ids:
+                return {}
+            found = {}
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ','.join('?' for _ in chunk)
+                rows = self.db.execute(
+                    f'''SELECT video_id,
+                               COALESCE(SUM(CASE WHEN recorded_at>=? AND recorded_at<? THEN 1 ELSE 0 END), 0),
+                               COUNT(*)
+                        FROM milk_logs WHERE video_id IN ({marks}) GROUP BY video_id''',
+                    [y_start, y_end, *chunk],
+                )
+                for vid, yc, tc in rows:
+                    found[vid] = (yc, tc)
+            return found
+        rows = self.db.execute(
+            '''SELECT video_id,
+                      COALESCE(SUM(CASE WHEN recorded_at>=? AND recorded_at<? THEN 1 ELSE 0 END), 0),
+                      COUNT(*)
+               FROM milk_logs WHERE video_id IS NOT NULL GROUP BY video_id''',
+            (y_start, y_end),
+        )
+        return {vid: (yc, tc) for vid, yc, tc in rows}
+
+    def milk_daily_map(self, year=None):
+        if year is not None:
+            y_start, y_end = _year_bounds(year)
+            rows = self.db.execute(
+                '''SELECT substr(recorded_at,1,10), COUNT(*) FROM milk_logs
+                   WHERE recorded_at>=? AND recorded_at<? GROUP BY 1''',
+                (y_start, y_end),
+            )
+        else:
+            rows = self.db.execute('SELECT substr(recorded_at,1,10), COUNT(*) FROM milk_logs GROUP BY 1')
+        return {day: cnt for day, cnt in rows if day}
 
     def milk_years(self):
         rows = self.db.execute(
@@ -908,16 +1126,16 @@ class Store(BackupMixin, VideoConfigs):
 
     def video_milk_counts(self, video_id, year=None):
         now = datetime.now()
-        year_str = str(now.year if year is None else int(year))
-        today_str = now.strftime('%Y-%m-%d')
+        y_start, y_end = _year_bounds(now.year if year is None else int(year))
+        d_start, d_end = _day_bounds(now.strftime('%Y-%m-%d'))
         row = self.db.execute(
             '''SELECT
                    COUNT(*) AS total,
-                   COALESCE(SUM(CASE WHEN substr(recorded_at,1,4)=? THEN 1 ELSE 0 END), 0) AS year_count,
-                   COALESCE(SUM(CASE WHEN substr(recorded_at,1,10)=? THEN 1 ELSE 0 END), 0) AS today_count,
+                   COALESCE(SUM(CASE WHEN recorded_at>=? AND recorded_at<? THEN 1 ELSE 0 END), 0) AS year_count,
+                   COALESCE(SUM(CASE WHEN recorded_at>=? AND recorded_at<=? THEN 1 ELSE 0 END), 0) AS today_count,
                    MAX(recorded_at) AS last_recorded_at
                FROM milk_logs WHERE video_id=?''',
-            (year_str, today_str, int(video_id)),
+            (y_start, y_end, d_start, d_end, int(video_id)),
         ).fetchone()
         return {
             'year': row['year_count'],
@@ -926,21 +1144,25 @@ class Store(BackupMixin, VideoConfigs):
             'last_recorded_at': row['last_recorded_at'],
         }
 
-    def milk_summary(self, year=None):
+    def milk_summary(self, year=None, *, include_top=True):
         now = datetime.now()
-        year_str = None if year is None else f'{int(year):04d}'
-        today_str = now.strftime('%Y-%m-%d')
-        month_str = now.strftime('%Y-%m')
-        where = '' if year_str is None else ' WHERE substr(recorded_at,1,4)=?'
-        args = () if year_str is None else (year_str,)
+        d_start, d_end = _day_bounds(now.strftime('%Y-%m-%d'))
+        m_start, m_end = _month_bounds(now.year, now.month)
+        if year is None:
+            where, args = '', ()
+        else:
+            where = ' WHERE recorded_at>=? AND recorded_at<?'
+            args = _year_bounds(year)
         row = self.db.execute(
             f'''SELECT
                     COUNT(*) AS total,
                     COUNT(DISTINCT substr(recorded_at,1,10)) AS days,
                     COUNT(DISTINCT CASE WHEN video_id IS NOT NULL THEN 'id:' || video_id
-                        ELSE 'snap:' || source_name || char(0) || relative_path || char(0) || video_name END) AS videos
+                        ELSE 'snap:' || source_name || char(0) || relative_path || char(0) || video_name END) AS videos,
+                    COALESCE(SUM(CASE WHEN recorded_at>=? AND recorded_at<=? THEN 1 ELSE 0 END), 0) AS today_cnt,
+                    COALESCE(SUM(CASE WHEN recorded_at>=? AND recorded_at<? THEN 1 ELSE 0 END), 0) AS this_month_cnt
                 FROM milk_logs{where}''',
-            args,
+            (d_start, d_end, m_start, m_end, *args),
         ).fetchone()
         monthly = [0] * 12
         for m_str, cnt in self.db.execute(
@@ -951,18 +1173,16 @@ class Store(BackupMixin, VideoConfigs):
                 idx = int(m_str) - 1
                 if 0 <= idx < 12:
                     monthly[idx] = cnt
-        if year_str is None or int(year_str) == now.year:
-            today_count = self.db.execute(
-                'SELECT COUNT(*) FROM milk_logs WHERE substr(recorded_at,1,10)=?', (today_str,)
-            ).fetchone()[0]
-            this_month_count = self.db.execute(
-                'SELECT COUNT(*) FROM milk_logs WHERE substr(recorded_at,1,7)=?', (month_str,)
-            ).fetchone()[0]
+        if year is None or int(year) == now.year:
+            today_count = row['today_cnt']
+            this_month_count = row['this_month_cnt']
         else:
             today_count = 0
             this_month_count = 0
-        stats = self.milk_video_stats(year=year)
-        top_video = stats[0] if stats else None
+        top_video = None
+        if include_top:
+            stats = self.milk_video_stats(year=year)
+            top_video = stats[0] if stats else None
         return {
             'year': None if year is None else int(year),
             'total': row['total'],
@@ -976,15 +1196,22 @@ class Store(BackupMixin, VideoConfigs):
 
     def milk_timeline(self, year=None, *, month=None, date=None, video_id=None, snapshot_key=None, query=''):
         where, args = [], []
-        if year is not None:
-            where.append('substr(m.recorded_at,1,4)=?')
-            args.append(f'{int(year):04d}')
-        if month is not None:
-            where.append('substr(m.recorded_at,6,2)=?')
-            args.append(f'{int(month):02d}')
         if date:
-            where.append('substr(m.recorded_at,1,10)=?')
-            args.append(str(date))
+            d_start, d_end = _day_bounds(date)
+            where.append('m.recorded_at>=? AND m.recorded_at<=?')
+            args.extend([d_start, d_end])
+        elif year is not None and month is not None:
+            m_start, m_end = _month_bounds(year, month)
+            where.append('m.recorded_at>=? AND m.recorded_at<?')
+            args.extend([m_start, m_end])
+        else:
+            if year is not None:
+                y_start, y_end = _year_bounds(year)
+                where.append('m.recorded_at>=? AND m.recorded_at<?')
+                args.extend([y_start, y_end])
+            if month is not None:
+                where.append('substr(m.recorded_at,6,2)=?')
+                args.append(f'{int(month):02d}')
         if video_id is not None:
             where.append('m.video_id=?')
             args.append(int(video_id))

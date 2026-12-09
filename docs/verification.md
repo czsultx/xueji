@@ -86,3 +86,10 @@
 - 独立审查发现编辑名称时左右键触发播放跳转，已过滤编辑控件并加入回归测试，复核通过。
 - `docs/preview-markers.png` 截图检查确认片段页所有操作按钮可见。
 - 打包后 `dist/XueJi-1.10.exe` 隔离自检 24 项通过，退出码 0。JSON 为应用维护的独立副本，备份恢复后按需从资料库同步，当前不支持手动修改导入。
+
+## 2.0.0 现代桌面端、全链路性能/安全加固与 Android 伴侣优化
+
+- **自动化测试（111 项 Python 单测 + 44 项 Android JVM 断言）**：在原 89 项基础上新增 22 项 Python 单元测试（覆盖 `DesktopServer` 一次性 `boot_nonce` / `HttpOnly` Cookie / `Host` / `Origin` / `Sec-Fetch-Site` / `Content-Type` 安全校验、`copy_paths` 路径穿越拦截、`favorite_tree` 收藏分层、`DesktopBridge`、`backup.py` 注入/外键/只读 WAL 回退/回滚/v6–v9 恢复、`file_ops.py` 跨盘移动与剪贴板局部失败清理、`player_worker.py` 200 条 LRU 与子进程崩溃自动拉起、`mpv_engine.py` 事件状态机与音轨/字幕列表、以及 `mobile/share.py` `HEAD`/Gzip/`If-Range`/416/多块流式下载/并发 `StorePool` 压测）与 44 项纯 JVM Android 断言（覆盖 LAN 地址校验、下载文件名清洗、时间/倍速格式化与 `LibraryFile.RangeClient` 503 重试、LRU 缓存、256 KiB 前向跳过、中断续读与 401 不重试）。
+- **双轨隔离自检（30 项检查）**：`main.py --smoke-test` 在完整保留经典 Tk 回归的基础上，新增 MediaInfo 实测时长/分辨率校验、`DesktopServer` 认证链路、2.0 API（`bootstrap`/`list`/`milk_add`/`milk_stats`/`video_picker`）、嵌入式共享与 `--player-worker` 子进程握手/退出校验。
+- **Android 源码编译验证**：使用 OpenJDK 17（`--release 11`）针对 Android API 35 与 LibVLC 3.7.8 全量编译 `mobile/*.java` 通过，0 编译错误。
+- **全量架构与性能加固**：抽取 `prefs.py`（跨进程原子写）、`win32_ui.py`（DWM 深色标题栏 + Windows Job Object）、`catalog_service.py`（共享查询/排序/查重/牛奶统计 + 跨线程安全 `StorePool` 与 `PRAGMA data_version` 封面缓存）；SQLite 增加覆盖索引与可走索引的范围查询；PC/移动端 Web 前端修复事件与 Promise 泄漏、引入大列表分块渲染与 `content-visibility`；Android 端修复 `onPause` 进度丢失与 `SeekableChanged` 竞态，并补齐 A–B 循环、笔记/状态编辑、牛奶补录、画中画（PiP）与耳机拔出暂停。
