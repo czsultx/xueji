@@ -82,3 +82,5 @@ powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1
 | `tools/`、`tests/`、`docs/` | 合成基准测试、独立查重报表、图标生成、自动化测试套件与验证记录 |
 
 第三方组件授权与声明位于 `third_party/`（`FFmpeg`、`imageio-ffmpeg`、`mpv/libmpv`、`LibVLC`、`MediaInfo`）。源码仓库不包含任何原视频、个人资料库、备份或签名密钥。
+
+联系邮箱：1064453780@qq.com
