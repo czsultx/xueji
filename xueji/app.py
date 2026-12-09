@@ -81,6 +81,40 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
         from .prefs import save_prefs
         save_prefs(self.store, self.prefs)
 
+    def _get_subtitle_service(self):
+        if getattr(self, '_subtitle_service', None) is None:
+            from .subtitles import SubtitleService
+
+            def _deliver(ev):
+                try:
+                    self.root.after(0, lambda p=ev: self.player.on_subtitle_event(p) if self.player and self.player.winfo_exists() else None)
+                except tk.TclError:
+                    pass
+
+            self._subtitle_service = SubtitleService(self.store.path, on_live_event=_deliver)
+        return self._subtitle_service
+
+    def subtitle_start(self, video_id, position, mode, source_lang):
+        try:
+            self._get_subtitle_service().start_live(
+                video_id, position=position, display_mode=mode, source_lang=source_lang, owner='classic'
+            )
+        except Exception as exc:
+            if self.player and self.player.winfo_exists():
+                self.player.on_subtitle_event({'video_id': video_id, 'status': 'error', 'message': str(exc)})
+
+    def subtitle_seek(self, video_id, position):
+        if getattr(self, '_subtitle_service', None) is not None:
+            self._subtitle_service.seek_live(video_id, position)
+
+    def subtitle_heartbeat(self, video_id, position):
+        if getattr(self, '_subtitle_service', None) is not None:
+            self._subtitle_service.heartbeat_live(video_id, position)
+
+    def subtitle_stop(self):
+        if getattr(self, '_subtitle_service', None) is not None:
+            self._subtitle_service.stop_live()
+
     def open_mobile_link(self):
         roots = []
         if getattr(sys, 'frozen', False):
@@ -757,5 +791,8 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
             self.cancel_scan()
         self.milk_view.stop_polling()
         self.close_player()
+        if getattr(self, '_subtitle_service', None) is not None:
+            self._subtitle_service.shutdown()
+            self._subtitle_service = None
         self.store.close()
         self.root.destroy()

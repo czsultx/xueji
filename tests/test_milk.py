@@ -156,6 +156,7 @@ class MilkStoreTests(unittest.TestCase):
         v10_path = self.base / 'v10.xueji'
         self.store.backup(v10_path)
         with sqlite3.connect(v10_path) as conn:
+            conn.execute('DROP TABLE IF EXISTS subtitles')
             conn.execute('DROP TABLE milk_logs')
             conn.execute('PRAGMA user_version=10')
         conn.close()

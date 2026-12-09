@@ -195,6 +195,7 @@ if importlib.util.find_spec('xueji'):
             self.load()
             vid = self.store.videos()[0]['id']
             self.store.edit_video(vid, ['旧标签'], '旧笔记', '在学')
+            self.store.db.execute('DROP TABLE IF EXISTS subtitles')
             self.store.db.execute('DROP TABLE IF EXISTS milk_logs')
             self.store.db.execute('DROP TABLE IF EXISTS video_like_bonus')
             self.store.db.execute('DROP TABLE IF EXISTS folder_like_bonus')
@@ -214,7 +215,8 @@ if importlib.util.find_spec('xueji'):
             self.store.backup(legacy)
             self.store.close()
             self.store = Store(self.base / 'data' / 'library.sqlite3')
-            self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 11)
+            from xueji.store import SCHEMA_VERSION
+            self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(self.store.video(vid)['notes'], '旧笔记')
             self.store.set_favorite([vid], True)
             self.store.restore(legacy)

@@ -1,0 +1,8 @@
+faster-whisper (SYSTRAN/faster-whisper)
+License: MIT License
+Source: https://github.com/SYSTRAN/faster-whisper
+
+XueJi optionally imports faster-whisper (and CTranslate2) at runtime only when
+the user explicitly installs it and enables Offline AI Subtitles in Settings.
+No faster-whisper code or model weights are bundled in this repository or in
+the default packaged XueJi.exe distribution.

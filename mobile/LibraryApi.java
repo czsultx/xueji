@@ -28,12 +28,14 @@ final class LibraryApi {
 
     private final ExecutorService queue = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final URL baseUrl;
     private final URL endpoint;
     private final String cookie;
     private volatile boolean uiClosed;
 
     LibraryApi(String video, String cookie) throws IOException {
-        this.endpoint = new URL(new URL(video), "/library");
+        this.baseUrl = new URL(video);
+        this.endpoint = new URL(this.baseUrl, "/library");
         this.cookie = cookie;
     }
 
@@ -150,6 +152,52 @@ final class LibraryApi {
                 try {
                     postJson(data, 3000, 4000);
                 } catch (Exception ignored) {
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    /** Perform an authenticated GET returning JSON (used for incremental subtitle polling). */
+    void getJson(String relativePath, Result done, Consumer<String> error) {
+        if (uiClosed) return;
+        try {
+            queue.execute(() -> {
+                if (uiClosed) return;
+                HttpURLConnection c = null;
+                try {
+                    URL target = new URL(baseUrl, relativePath);
+                    c = (HttpURLConnection) target.openConnection();
+                    c.setInstanceFollowRedirects(false);
+                    c.setConnectTimeout(4000);
+                    c.setReadTimeout(8000);
+                    c.setRequestMethod("GET");
+                    c.setRequestProperty("Cookie", cookie);
+                    int code = c.getResponseCode();
+                    if (code != 200) {
+                        throw new IOException(extractError(c, code));
+                    }
+                    String body = readAll(c.getInputStream());
+                    Object value = new JSONTokener(body).nextValue();
+                    if (done != null && !uiClosed) {
+                        ui.post(() -> {
+                            if (uiClosed) return;
+                            try {
+                                done.accept(value);
+                            } catch (Exception e) {
+                                if (error != null) error.accept(friendlyException(e));
+                            }
+                        });
+                    }
+                } catch (Exception e) {
+                    if (!uiClosed && error != null) {
+                        String msg = friendlyException(e);
+                        ui.post(() -> {
+                            if (!uiClosed) error.accept(msg);
+                        });
+                    }
+                } finally {
+                    if (c != null) c.disconnect();
                 }
             });
         } catch (RejectedExecutionException ignored) {

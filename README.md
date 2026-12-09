@@ -14,6 +14,9 @@
 - **📱 内置局域网共享 + Android 伴侣端**：
   - PC 主界面左下角「📱 手机连接」一键开启局域网 HTTP 共享（优先 `8080` 端口 + 8 位配对码 + 二维码 + UDP `41888` 局域网自动发现），无需另开辅助程序。
   - Android 原生 APK（`mobile/XueJi-Android.apk`）支持自动发现电脑、深色模式同步、LibVLC HTTP Range 断点续传与缓存、A–B 片段循环、片段标记、笔记/学习状态编辑、牛奶补录、画中画（PiP）与耳机拔出自动暂停。
+- **✨ 离线 AI 实时字幕与双语翻译（可选，默认关闭）**：
+  - 三级独立开关（全局总开关默认关闭 → 单视频播放按需开关 → 手机端独立授权开关），关闭状态下 **0 显存占用、0 后台常驻进程、0 启动开销**；支持空闲自动卸载显存。
+  - 原视频全程只读：通过 `ffmpeg.exe` 内存管道按滚动窗口提取音频，结合可选 `faster-whisper`（支持 NVIDIA CUDA 与无独显 CPU INT8）及 `llama.cpp`（GGUF）/ 本机 OpenAI 兼容服务生成双语字幕，压缩缓存至本机 SQLite（Schema v12），支持 PC `libmpv` 实时双语 ASS 叠加、后台全片预生成、局域网 Web 与 Android 原生双语叠加，以及 `.srt` / `.vtt` 安全导出。
 
 ---
 
@@ -74,11 +77,12 @@ powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1
 |---|---|
 | `main.py` | 主入口（默认 WebView2 桌面端，支持 `--classic`、`--player-worker`、`--smoke-test`） |
 | `xueji/web_desktop.py`、`xueji/desktop_ui/` | 2.0 桌面端本机认证 HTTP 后端、Worker/共享管理与 WebView2 前端 |
-| `xueji/store.py`、`xueji/backup.py`、`xueji/catalog_service.py` | SQLite WAL 资料库（Schema v11）、安全备份恢复与共享查询/缓存池 |
+| `xueji/store.py`、`xueji/backup.py`、`xueji/catalog_service.py` | SQLite WAL 资料库（Schema v12，含压缩字幕缓存表）、安全备份恢复与共享查询/缓存池 |
+| `xueji/subtitles.py`、`xueji/subtitle_backends.py`、`xueji/subtitle_codec.py` | 可选离线 AI 实时字幕调度器、ASR/翻译后端适配器与 zlib 字幕编解码/SRT/VTT/ASS 导出 |
 | `xueji/player.py`、`xueji/player_worker.py`、`xueji/mpv_engine.py` | 独立进程 libmpv 播放器、A–B 循环与片段标记 |
 | `xueji/scanner.py`、`xueji/thumbnails.py`、`xueji/file_ops.py`、`xueji/duplicates.py` | 显式目录扫描、MediaInfo 并发解析、FFmpeg 缩略图、安全文件移动与查重 |
 | `mobile/share.py`、`mobile/catalog.py`、`mobile/*.html` | 局域网 HTTP 共享服务、UDP 41888 自动发现与移动端 Web UI |
 | `mobile/*.java`、`mobile/build-apk.ps1` | Android 原生客户端（WebView + LibVLC 播放器）与离线 APK 构建脚本 |
 | `tools/`、`tests/`、`docs/` | 合成基准测试、独立查重报表、图标生成、自动化测试套件与验证记录 |
 
-第三方组件授权与声明位于 `third_party/`（`FFmpeg`、`imageio-ffmpeg`、`mpv/libmpv`、`LibVLC`、`MediaInfo`）。源码仓库不包含任何原视频、个人资料库、备份或签名密钥。
+第三方组件授权与声明位于 `third_party/`（`FFmpeg`、`imageio-ffmpeg`、`mpv/libmpv`、`LibVLC`、`MediaInfo`、`faster-whisper`、`llama.cpp`）。源码仓库不包含任何原视频、个人资料库、模型权重、备份或签名密钥。

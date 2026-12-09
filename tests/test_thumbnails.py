@@ -40,6 +40,7 @@ class ThumbnailTests(unittest.TestCase):
             store.set_favorite([vid], True)
             store.close()
             with sqlite3.connect(path) as db:
+                db.execute('DROP TABLE IF EXISTS subtitles')
                 db.execute('DROP TABLE IF EXISTS milk_logs')
                 db.execute('DROP TABLE IF EXISTS video_like_bonus')
                 db.execute('DROP TABLE IF EXISTS folder_like_bonus')

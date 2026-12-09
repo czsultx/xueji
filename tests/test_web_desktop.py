@@ -473,6 +473,109 @@ class WebDesktopTests(unittest.TestCase):
             self.assertTrue(rst.get('ok'))
             qmock.assert_called_once()
 
+    def test_subtitle_api_endpoints_and_bridge_export(self):
+        import subprocess
+        import sys
+        import time
+        from xueji.subtitle_backends import MockAsrBackend, MockTranslator
+        from xueji.thumbnails import find_ffmpeg
+        from xueji.web_desktop import DesktopBridge
+
+        # Replace clip1 with a real 3s MP4 with audio so FFmpeg PCM pipe succeeds
+        subprocess.run(
+            [
+                str(find_ffmpeg()), '-hide_banner', '-loglevel', 'error', '-y',
+                '-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=5',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000',
+                '-t', '3', '-c:v', 'mpeg4', '-c:a', 'aac', '-shortest', str(self.clip1),
+            ],
+            check=True,
+            capture_output=True,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        st1 = self.clip1.stat()
+        store = Store(self.db_path)
+        try:
+            store.apply_scan(self.sid, [
+                ScanEntry('Unit1/intro.mp4', st1.st_size, st1.st_mtime, 3.0, 160, 90),
+                ScanEntry('Unit1/intro_hd.mp4', self.clip2.stat().st_size, self.clip2.stat().st_mtime, 180.0, 1920, 1080),
+            ])
+        finally:
+            store.close()
+
+        asr = MockAsrBackend(delay_sec=0.01)
+        tr = MockTranslator(delay_sec=0.01)
+        self.controller.subtitles._asr_factory = lambda _cfg: asr
+        self.controller.subtitles._translator_factory = lambda _cfg: tr
+
+        # Default disabled
+        st, sub_st = self.api('subtitle_status')
+        self.assertEqual(st, 200)
+        self.assertFalse(sub_st['config']['enabled'])
+        self.assertFalse(sub_st['config']['allow_mobile'])
+
+        st, hw = self.api('subtitle_hardware')
+        self.assertEqual(st, 200)
+        self.assertIn(hw['recommended_device'], ('cuda', 'cpu'))
+
+        # Save config & run pregen
+        st, saved = self.api('subtitle_save_config', {'config': {'enabled': True, 'allow_mobile': True}})
+        self.assertEqual(st, 200)
+        self.assertTrue(saved['config']['enabled'])
+        self.assertTrue(saved['config']['allow_mobile'])
+
+        st, pg0 = self.api('subtitle_pregen_start', {'ids': [self.vid1]})
+        self.assertEqual(st, 200)
+        deadline = time.monotonic() + 10.0
+        pg = pg0
+        while time.monotonic() < deadline:
+            st, pg = self.api('subtitle_pregen_status')
+            self.assertEqual(st, 200)
+            if not pg['running']:
+                break
+            time.sleep(0.05)
+        self.assertFalse(pg['running'])
+        self.assertEqual(pg['done'], 1)
+        self.assertEqual(pg['errors'], [])
+
+        # Detail drawer reports subtitle_cache
+        st, detail = self.api('video_detail', {'id': self.vid1})
+        self.assertEqual(st, 200)
+        self.assertTrue(detail['subtitle_cache']['complete'])
+
+        # Text export (SRT + VTT)
+        st, exp_srt = self.api('subtitle_export_text', {'id': self.vid1, 'fmt': 'srt', 'mode': 'bilingual'})
+        self.assertEqual(st, 200)
+        self.assertIn('[译]', exp_srt['text'])
+        st, exp_vtt = self.api('subtitle_export_text', {'id': self.vid1, 'fmt': 'vtt', 'mode': 'original'})
+        self.assertEqual(st, 200)
+        self.assertTrue(exp_vtt['text'].startswith('WEBVTT'))
+
+        # DesktopBridge.export_subtitle blocks writing into source directory, succeeds outside
+        fake_webview = SimpleNamespace(FileDialog=SimpleNamespace(OPEN=1, SAVE=2, FOLDER=3))
+        bridge = DesktopBridge(self.controller)
+        with patch.dict(sys.modules, {'webview': fake_webview}):
+            inside_srt = self.src / 'Unit1' / 'intro.srt'
+            bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: str(inside_srt))
+            bad_res = bridge.export_subtitle(self.vid1, 'srt', 'bilingual')
+            self.assertIn('error', bad_res)
+            self.assertFalse(inside_srt.exists())
+
+            outside_srt = self.base / 'intro_export.srt'
+            bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: str(outside_srt))
+            ok_res = bridge.export_subtitle(self.vid1, 'srt', 'bilingual')
+            self.assertTrue(ok_res.get('ok'))
+            self.assertTrue(outside_srt.is_file())
+            self.assertIn('[译]', outside_srt.read_text(encoding='utf-8-sig'))
+
+        # Unload & clear cache
+        st, _ = self.api('subtitle_unload')
+        self.assertEqual(st, 200)
+        self.assertFalse(asr.is_loaded)
+        st, cleared = self.api('subtitle_clear_cache', {'video_id': self.vid1})
+        self.assertEqual(st, 200)
+        self.assertEqual(cleared['deleted'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

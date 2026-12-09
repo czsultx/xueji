@@ -11,6 +11,9 @@ MPV_FORMAT_STRING = 1
 MPV_FORMAT_FLAG = 3
 MPV_FORMAT_INT64 = 4
 MPV_FORMAT_DOUBLE = 5
+MPV_FORMAT_NODE = 6
+MPV_FORMAT_NODE_ARRAY = 7
+MPV_FORMAT_NODE_MAP = 8
 
 MPV_EVENT_NONE = 0
 MPV_EVENT_COMMAND_REPLY = 5
@@ -35,6 +38,32 @@ class Property(c.Structure):
 
 class EndFile(c.Structure):
     _fields_ = [('reason', c.c_int), ('error', c.c_int)]
+
+
+class NodeList(c.Structure):
+    pass
+
+
+class NodeUnion(c.Union):
+    _fields_ = [
+        ('string', c.c_char_p),
+        ('flag', c.c_int),
+        ('int64', c.c_int64),
+        ('double_', c.c_double),
+        ('list', c.POINTER(NodeList)),
+        ('ba', c.c_void_p),
+    ]
+
+
+class Node(c.Structure):
+    _fields_ = [('u', NodeUnion), ('format', c.c_int)]
+
+
+NodeList._fields_ = [
+    ('num', c.c_int),
+    ('values', c.POINTER(Node)),
+    ('keys', c.POINTER(c.c_char_p)),
+]
 
 
 def library_path():
@@ -66,6 +95,7 @@ def _load_library(path):
             'mpv_set_option_string': ([c.c_void_p, c.c_char_p, c.c_char_p], c.c_int),
             'mpv_command': ([c.c_void_p, c.POINTER(c.c_char_p)], c.c_int),
             'mpv_command_async': ([c.c_void_p, c.c_uint64, c.POINTER(c.c_char_p)], c.c_int),
+            'mpv_command_node': ([c.c_void_p, c.POINTER(Node), c.c_void_p], c.c_int),
             'mpv_observe_property': ([c.c_void_p, c.c_uint64, c.c_char_p, c.c_int], c.c_int),
             'mpv_wait_event': ([c.c_void_p, c.c_double], c.POINTER(Event)),
             'mpv_get_property_string': ([c.c_void_p, c.c_char_p], c.c_void_p),
@@ -171,6 +201,61 @@ class MPV:
     def clear_loop(self):
         self.command('set', 'ab-loop-b', 'no')
         self.command('set', 'ab-loop-a', 'no')
+
+    def _command_map(self, mapping):
+        if not self.handle or not hasattr(self.lib, 'mpv_command_node'):
+            return
+        n = len(mapping)
+        keys = (c.c_char_p * n)()
+        vals = (Node * n)()
+        keepalive = []
+        for i, (k, v) in enumerate(mapping.items()):
+            kb = str(k).encode('utf-8')
+            keepalive.append(kb)
+            keys[i] = kb
+            if isinstance(v, bool):
+                vals[i].format = MPV_FORMAT_FLAG
+                vals[i].u.flag = 1 if v else 0
+            elif isinstance(v, int):
+                vals[i].format = MPV_FORMAT_INT64
+                vals[i].u.int64 = v
+            elif isinstance(v, float):
+                vals[i].format = MPV_FORMAT_DOUBLE
+                vals[i].u.double_ = v
+            else:
+                vb = str(v).encode('utf-8')
+                keepalive.append(vb)
+                vals[i].format = MPV_FORMAT_STRING
+                vals[i].u.string = vb
+        nlist = NodeList(n, vals, keys)
+        root = Node()
+        root.format = MPV_FORMAT_NODE_MAP
+        root.u.list = c.pointer(nlist)
+        self.check(self.lib.mpv_command_node(self.handle, c.byref(root), None))
+
+    def set_osd_overlay(self, overlay_id, data, *, res_x=1280, res_y=720, z=0):
+        """Render an ASS events overlay directly onto the video frame without touching disk."""
+        if not self.handle:
+            return
+        self._command_map({
+            'name': 'osd-overlay',
+            'id': int(overlay_id),
+            'format': 'ass-events',
+            'data': str(data or ''),
+            'res_x': int(res_x),
+            'res_y': int(res_y),
+            'z': int(z),
+        })
+
+    def remove_osd_overlay(self, overlay_id):
+        if not self.handle:
+            return
+        self._command_map({
+            'name': 'osd-overlay',
+            'id': int(overlay_id),
+            'format': 'none',
+            'data': '',
+        })
 
     def poll(self):
         events = []

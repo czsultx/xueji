@@ -57,7 +57,7 @@
       sizeById: new Map(),
       delBtn: null,
     },
-    tasks: { scan: false, thumbs: false },
+    tasks: { scan: false, thumbs: false, pregen: false },
     reqSeq: { catalog: 0, detail: 0, milk: 0, dup: 0 },
     aborts: { catalog: null, detail: null, milk: null, dup: null },
   };
@@ -1526,7 +1526,11 @@
     items.push(
       { label: multi ? `🏷 批量追加标签${suffix}…` : '🏷 编辑标签…', fn: () => openTagPickerModal(targetIds, [], multi ? [] : (v.tags || []), !multi) },
       { label: `🖼 重新生成封面${suffix}`, fn: () => startThumbs({ video_ids: targetIds, force: true }) },
+      { label: `✨ 预生成 AI 字幕${suffix}`, fn: () => startSubPregen(targetIds) },
     );
+    if (!multi) {
+      items.push({ label: '📝 导出双语 .srt 字幕…', fn: () => exportVideoSubtitle(v.id) });
+    }
     if (state.nav.kind === 'collection') {
       items.push('sep');
       if (!multi) {
@@ -1649,9 +1653,29 @@
 
       const tlBtn = el('button', 'btn sm subtle', mk.total > 0 ? `📅 查看本视频牛奶时间线 (${mk.total} 条)` : '📅 查看本视频牛奶时间线');
       tlBtn.type = 'button';
-      tlBtn.style.cssText = 'width:100%;margin-bottom:14px';
+      tlBtn.style.cssText = 'width:100%;margin-bottom:10px';
       tlBtn.onclick = () => openVideoMilkTimeline(v);
       body.append(tlBtn);
+
+      // AI Subtitle Cache & Actions
+      const sc = v.subtitle_cache || { cached: false, complete: false, cue_count: 0 };
+      const subWrap = el('div', 'd-field');
+      const subPillText = sc.cached
+        ? `✨ AI 字幕缓存：${sc.complete ? '完整' : '部分'} · ${sc.cue_count} 句${sc.detected_lang ? ' · ' + sc.detected_lang : ''}`
+        : '✨ AI 字幕：暂无缓存（播放时可实时生成）';
+      subWrap.append(el('div', 'sub-pill' + (sc.cached ? ' ok' : ''), subPillText));
+      const subRow = el('div', 'd-btn-row');
+      const preBtn = el('button', 'btn sm subtle', sc.complete ? '✨ 重算字幕' : '✨ 预生成字幕');
+      preBtn.type = 'button';
+      preBtn.style.flex = '1';
+      preBtn.onclick = () => startSubPregen([v.id], sc.complete);
+      const expBtn = el('button', 'btn sm subtle', '📝 导出 .srt');
+      expBtn.type = 'button';
+      expBtn.disabled = !sc.cached;
+      expBtn.onclick = () => exportVideoSubtitle(v.id);
+      subRow.append(preBtn, expBtn);
+      subWrap.append(subRow);
+      body.append(subWrap);
 
       // Tags
       const tagF = el('div', 'd-field');
@@ -2596,14 +2620,264 @@
     } catch (err) { toast(err.message, true); }
   }
 
-  const taskTimers = { scan: null, thumbs: null };
-  const taskTexts = { scan: '', thumbs: '' };
+  async function startSubPregen(ids, force = false) {
+    try {
+      await api('subtitle_pregen_start', { ids, force });
+      watchTask('pregen');
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function exportVideoSubtitle(vid) {
+    try {
+      if (window.pywebview?.api?.export_subtitle) {
+        const res = await window.pywebview.api.export_subtitle(vid, 'srt', 'bilingual');
+        if (res?.error) toast(res.error, true);
+        else if (res?.ok) toast('字幕已导出到：' + res.path);
+        return;
+      }
+      const res = await api('subtitle_export_text', { id: vid, fmt: 'srt', mode: 'bilingual' });
+      const blob = new Blob(['\ufeff' + (res.text || '')], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `subtitle-${vid}.srt`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function openSubtitleSettingsModal() {
+    let st, hw;
+    try {
+      [st, hw] = await Promise.all([api('subtitle_status'), api('subtitle_hardware')]);
+    } catch (err) {
+      toast('读取字幕设置失败：' + err.message, true);
+      return;
+    }
+    const cfg = st.config;
+    openModal((card, close) => {
+      card.style.maxWidth = '620px';
+      card.append(el('h3', '', '✨ 离线 AI 实时字幕与双语翻译设置'));
+      card.append(el('p', 'modal-sub', '默认关闭（0 显存 / 0 后台进程）。原视频 100% 只读，字幕压缩缓存于本机数据库，PC 与手机局域网共享复用。'));
+
+      const hwCard = el('div', 'sub-hw-card');
+      const gpuLine = hw.gpu_name
+        ? `🎮 显卡：${hw.gpu_name} (${Math.round(hw.gpu_vram_mb / 1024 * 10) / 10} GB)` + (hw.cuda_ready ? ' · CUDA 就绪' : ' · 需安装 CUDA 版 ctranslate2')
+        : `💻 硬件：纯 CPU 模式（${hw.cpu_count} 核，建议 small / base INT8）`;
+      const depLine = `引擎：faster-whisper ${hw.faster_whisper_installed ? '已安装' : '未安装'} · llama-server ${hw.llama_server_path ? '已就绪' : '未检测到'}`;
+      const memLine = `显存状态：ASR ${st.asr_loaded ? '已加载 (' + st.asr_label + ')' : '未加载'} · 翻译 ${st.translator_loaded ? '已加载 (' + st.translator_label + ')' : '未加载'}`;
+      const cacheKb = Math.round((st.cache_stats?.bytes || 0) / 1024);
+      const cacheLine = `本机缓存：${st.cache_stats?.videos || 0} 个视频（完整 ${st.cache_stats?.complete_entries || 0} 条 · 约 ${cacheKb} KB）`;
+      hwCard.append(
+        el('div', '', gpuLine),
+        el('div', '', depLine),
+        el('div', '', memLine),
+        el('div', '', cacheLine),
+      );
+      card.append(hwCard);
+
+      const mkSwitch = (title, desc, checked) => {
+        const lbl = el('label', 'switch-row');
+        const info = el('div');
+        info.append(el('div', '', title), el('div', 'modal-sub', desc));
+        info.lastChild.style.margin = '2px 0 0';
+        const inp = document.createElement('input');
+        inp.type = 'checkbox';
+        inp.checked = Boolean(checked);
+        lbl.append(info, inp);
+        return { lbl, inp };
+      };
+
+      const swEnable = mkSwitch('启用离线 AI 实时字幕与翻译（总开关）', '关闭后立即释放模型与显存，软件启动零额外开销。', cfg.enabled);
+      const swMobile = mkSwitch('允许手机局域网播放时触发电脑实时字幕', '手机播放外语视频时借用电脑算力实时识别翻译并增量推送。', cfg.allow_mobile);
+      card.append(swEnable.lbl, swMobile.lbl);
+
+      const mkSelect = (label, opts, value) => {
+        const f = el('div', 'd-field');
+        f.append(el('div', 'd-label', label));
+        const s = el('select', 'd-input');
+        for (const [v, t] of opts) {
+          const o = document.createElement('option');
+          o.value = v; o.textContent = t;
+          if (String(v) === String(value)) o.selected = true;
+          s.append(o);
+        }
+        f.append(s);
+        return { f, s };
+      };
+
+      const g1 = el('div', 'sub-form-grid');
+      const selMode = mkSelect('默认显示模式', [['bilingual', '双语（中 + 原文）'], ['translated', '仅中文'], ['original', '仅原文'], ['off', '关闭']], cfg.display_mode);
+      const selLang = mkSelect('默认源语种', [['auto', '自动检测'], ['en', '英语 (en)'], ['ja', '日语 (ja)'], ['ko', '韩语 (ko)'], ['zh', '中文 (zh)']], cfg.source_lang);
+      const selDev = mkSelect('推理设备', [['auto', '自动（有 CUDA 优先显卡）'], ['cuda', 'NVIDIA CUDA 显卡'], ['cpu', '仅 CPU']], cfg.device);
+      const idleF = el('div', 'd-field');
+      idleF.append(el('div', 'd-label', '空闲自动释放显存（秒，0=不自动）'));
+      const idleInp = el('input', 'd-input');
+      idleInp.type = 'number'; idleInp.min = '0'; idleInp.max = '3600';
+      idleInp.value = String(cfg.idle_unload_sec ?? 180);
+      idleF.append(idleInp);
+      g1.append(selMode.f, selLang.f, selDev.f, idleF);
+      card.append(g1);
+
+      const dirF = el('div', 'd-field');
+      dirF.style.marginTop = '10px';
+      const dirLbl = el('div', 'd-label');
+      dirLbl.append(el('span', '', '离线模型存放目录（留空则使用默认 AppData 目录）'));
+      const dirPick = el('button', 'mini-add', '📂 浏览');
+      dirPick.type = 'button';
+      const dirInp = el('input', 'd-input');
+      dirInp.value = cfg.model_dir || '';
+      dirInp.placeholder = hw.model_dir;
+      dirPick.onclick = async () => {
+        const picked = await window.pywebview?.api?.pick_folder?.('选择 AI 模型存放目录');
+        if (picked) dirInp.value = picked;
+      };
+      dirLbl.append(dirPick);
+      dirF.append(dirLbl, dirInp);
+      card.append(dirF);
+
+      const g2 = el('div', 'sub-form-grid');
+      const selAsrBackend = mkSelect('语音识别引擎', [['faster_whisper', 'faster-whisper (CUDA/CPU)'], ['mock', 'Mock 模拟（仅测试）']], cfg.asr.backend);
+      const selAsrModel = mkSelect('语音识别模型', [
+        ['auto', '自动（4070S 用 large-v3-turbo / CPU 用 small）'],
+        ['large-v3-turbo', 'large-v3-turbo（高精推荐）'],
+        ['medium', 'medium'],
+        ['small', 'small（CPU 友好）'],
+        ['base', 'base（极速轻量）'],
+        ['tiny', 'tiny'],
+      ], cfg.asr.model);
+      const selTrBackend = mkSelect('离线翻译引擎', [
+        ['llama_local', '内置 llama.cpp + 本地 GGUF（推荐）'],
+        ['openai_compat', '本机 Ollama / LM Studio 接口'],
+        ['none', '关闭翻译（仅显示原文）'],
+        ['mock', 'Mock 模拟（仅测试）'],
+      ], cfg.translator.backend);
+      const fontF = el('div', 'd-field');
+      fontF.append(el('div', 'd-label', '字幕字号 (14–64)'));
+      const fontInp = el('input', 'd-input');
+      fontInp.type = 'number'; fontInp.min = '14'; fontInp.max = '64';
+      fontInp.value = String(cfg.style?.font_size ?? 28);
+      fontF.append(fontInp);
+      g2.append(selAsrBackend.f, selAsrModel.f, selTrBackend.f, fontF);
+      card.append(g2);
+
+      // GGUF path / OpenAI compat endpoint
+      const ggufF = el('div', 'd-field');
+      ggufF.style.marginTop = '10px';
+      const ggufLbl = el('div', 'd-label');
+      ggufLbl.append(el('span', '', 'GGUF 翻译模型文件（llama_local 时生效，留空自动扫描模型目录）'));
+      const ggufPick = el('button', 'mini-add', '📂 选择 .gguf');
+      ggufPick.type = 'button';
+      const ggufInp = el('input', 'd-input');
+      ggufInp.value = cfg.translator.model_path || '';
+      ggufInp.placeholder = (hw.local_gguf_models && hw.local_gguf_models[0]) || '如 D:\\models\\Qwen2.5-7B-Instruct-Q4_K_M.gguf';
+      ggufPick.onclick = async () => {
+        const picked = await window.pywebview?.api?.pick_model_file?.();
+        if (picked) ggufInp.value = picked;
+      };
+      ggufLbl.append(ggufPick);
+      ggufF.append(ggufLbl, ggufInp);
+      card.append(ggufF);
+
+      const epGrid = el('div', 'sub-form-grid');
+      const epF = el('div', 'd-field');
+      epF.append(el('div', 'd-label', 'Ollama / OpenAI 兼容地址'));
+      const epInp = el('input', 'd-input');
+      epInp.value = cfg.translator.endpoint || 'http://127.0.0.1:11434/v1';
+      epF.append(epInp);
+      const epModelF = el('div', 'd-field');
+      epModelF.append(el('div', 'd-label', '接口模型名称'));
+      const epModelInp = el('input', 'd-input');
+      epModelInp.value = cfg.translator.endpoint_model || '';
+      epModelInp.placeholder = '如 qwen2.5:7b';
+      epModelF.append(epModelInp);
+      epGrid.append(epF, epModelF);
+      card.append(epGrid);
+
+      const swRemote = mkSwitch('允许非本机（远端）翻译 API 地址', '默认仅放行 127.0.0.1 / localhost，确保严格离线边界。', cfg.translator.allow_remote_endpoint);
+      card.append(swRemote.lbl);
+
+      const syncVis = () => {
+        const tb = selTrBackend.s.value;
+        ggufF.style.display = tb === 'llama_local' ? '' : 'none';
+        epGrid.style.display = tb === 'openai_compat' ? 'grid' : 'none';
+        swRemote.lbl.style.display = tb === 'openai_compat' ? 'flex' : 'none';
+      };
+      selTrBackend.s.onchange = syncVis;
+      syncVis();
+
+      const utilRow = el('div', 'd-btn-row');
+      utilRow.style.marginTop = '12px';
+      const unloadB = el('button', 'btn sm subtle', '🧹 立即释放显存');
+      unloadB.type = 'button';
+      unloadB.onclick = () => runAction(async () => {
+        await api('subtitle_unload');
+        toast('已卸载离线字幕模型并释放显存');
+      });
+      const clearB = el('button', 'btn sm danger', '🗑 清空全部字幕缓存');
+      clearB.type = 'button';
+      clearB.onclick = () => runAction(async () => {
+        if (!await confirmModal('清空字幕缓存', '确定清空本机所有已生成的字幕缓存？（原视频不受任何影响）', '清空', true)) return;
+        const r = await api('subtitle_clear_cache');
+        toast(`已清理 ${r.deleted || 0} 条字幕缓存`);
+      });
+      utilRow.append(unloadB, clearB);
+      card.append(utilRow);
+
+      const acts = el('div', 'modal-actions');
+      const cancelB = el('button', 'btn subtle', '取消');
+      cancelB.type = 'button';
+      cancelB.onclick = close;
+      const saveB = el('button', 'btn primary', '保存设置');
+      saveB.type = 'button';
+      saveB.onclick = () => runAction(async () => {
+        const nextCfg = {
+          enabled: swEnable.inp.checked,
+          allow_mobile: swMobile.inp.checked,
+          display_mode: selMode.s.value,
+          source_lang: selLang.s.value,
+          device: selDev.s.value,
+          idle_unload_sec: Number(idleInp.value) || 0,
+          model_dir: dirInp.value.trim(),
+          asr: {
+            backend: selAsrBackend.s.value,
+            model: selAsrModel.s.value,
+          },
+          translator: {
+            backend: selTrBackend.s.value,
+            model_path: ggufInp.value.trim(),
+            endpoint: epInp.value.trim(),
+            endpoint_model: epModelInp.value.trim(),
+            allow_remote_endpoint: swRemote.inp.checked,
+          },
+          style: {
+            font_size: Number(fontInp.value) || 28,
+          },
+        };
+        const saved = await api('subtitle_save_config', { config: nextCfg });
+        if (state.boot) {
+          state.boot.prefs = { ...(state.boot.prefs || {}), subtitles: saved.config };
+        }
+        $('subDot')?.classList.toggle('on', Boolean(saved.config.enabled));
+        close();
+        toast(saved.config.enabled ? 'AI 字幕设置已保存（已启用）' : 'AI 字幕已关闭并释放模型');
+      });
+      acts.append(cancelB, saveB);
+      card.append(acts);
+    });
+  }
+
+  const taskTimers = { scan: null, thumbs: null, pregen: null };
+  const taskTexts = { scan: '', thumbs: '', pregen: '' };
 
   function syncTaskPill() {
-    const active = state.tasks.scan || state.tasks.thumbs;
+    const active = state.tasks.scan || state.tasks.thumbs || state.tasks.pregen;
     $('taskPill').classList.toggle('show', active);
     if (active) {
-      $('taskText').textContent = [state.tasks.scan ? taskTexts.scan : '', state.tasks.thumbs ? taskTexts.thumbs : ''].filter(Boolean).join(' · ');
+      $('taskText').textContent = [
+        state.tasks.scan ? taskTexts.scan : '',
+        state.tasks.thumbs ? taskTexts.thumbs : '',
+        state.tasks.pregen ? taskTexts.pregen : '',
+      ].filter(Boolean).join(' · ');
     }
   }
 
@@ -2627,6 +2901,22 @@
             if (st.error) toast(st.error, true);
             else if (st.summary) toast(`扫描完成：共 ${st.summary.found} 个，新增 ${st.summary.new} 个`);
             await refreshAll({ preserveScroll: true });
+          }
+        } else if (kind === 'pregen') {
+          const st = await api('subtitle_pregen_status');
+          if (st.running) {
+            const pct = Math.round((st.progress || 0) * 100);
+            taskTexts.pregen = `正在生成 AI 字幕 ${st.done || 0}/${st.total || 0} (${pct}%) · ${st.current_name || ''}`;
+            syncTaskPill();
+            taskTimers.pregen = setTimeout(poll, 600);
+          } else {
+            state.tasks.pregen = false;
+            taskTexts.pregen = '';
+            syncTaskPill();
+            if (st.cancelled) toast('已取消字幕预生成（已完成部分已缓存）');
+            else if (st.errors?.length) toast(`字幕生成完成，${st.errors.length} 项失败：${st.errors[0]}`, true);
+            else toast(`AI 字幕预生成完成（共 ${st.done || 0} 个视频）`);
+            if (state.drawerOpen && state.detailVideoId) await loadDetailDrawer(state.detailVideoId, { force: true });
           }
         } else {
           const st = await api('thumbs_status');
@@ -2656,6 +2946,7 @@
   $('taskCancelBtn').onclick = () => {
     if (state.tasks.scan) api('scan_cancel').catch(() => {});
     if (state.tasks.thumbs) api('thumbs_cancel').catch(() => {});
+    if (state.tasks.pregen) api('subtitle_pregen_cancel').catch(() => {});
   };
 
   /* ---------- Navigation & Refresh ---------- */
@@ -2724,6 +3015,7 @@
     }
   });
   $('mobileLinkBtn').onclick = () => navigate({ kind: 'mobile_share' });
+  $('subSettingsBtn').onclick = openSubtitleSettingsModal;
   $('backupBtn').onclick = openBackupModal;
 
   $('upBtn').onclick = () => {
@@ -2927,6 +3219,7 @@
     try {
       state.boot = await api('bootstrap');
       state.share = await api('share_status').catch(() => null);
+      $('subDot')?.classList.toggle('on', Boolean(state.boot.prefs?.subtitles?.enabled));
       if (state.boot.prefs?.theme && !localStorage.getItem('xj_theme')) {
         applyTheme(state.boot.prefs.theme);
       } else {

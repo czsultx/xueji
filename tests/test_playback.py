@@ -18,6 +18,7 @@ class PlaybackStoreTests(unittest.TestCase):
             store.set_notes(video['id'], '旧备注')
             store.close()
             with closing(sqlite3.connect(path)) as db:
+                db.execute('DROP TABLE IF EXISTS subtitles')
                 db.execute('DROP TABLE IF EXISTS milk_logs')
                 db.execute('DROP TABLE IF EXISTS video_like_bonus')
                 db.execute('DROP TABLE IF EXISTS folder_like_bonus')
@@ -34,7 +35,8 @@ class PlaybackStoreTests(unittest.TestCase):
             archive.write_bytes(path.read_bytes())
             store = Store(path)
             try:
-                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0],11)
+                from xueji.store import SCHEMA_VERSION
+                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
                 self.assertEqual(store.video(video['id'])['notes'],'旧备注')
                 store.save_playback(store.video(video['id']),25,100)
                 store.restore(archive)

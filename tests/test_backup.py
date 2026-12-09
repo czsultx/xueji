@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from xueji.scanner import ScanEntry
-from xueji.store import SCHEMA, Store, VERSION_TABLES
+from xueji.store import SCHEMA, SCHEMA_VERSION, Store, TABLES, VERSION_TABLES
 
 
 class BackupTests(unittest.TestCase):
@@ -154,14 +154,14 @@ class BackupTests(unittest.TestCase):
         self.assertFalse(created_before[0].exists())
         self.assertEqual(self.store.video(self.vid)['notes'], '原笔记')
 
-    def test_restore_legacy_v6_through_v9_backups(self):
-        for version in (6, 7, 8, 9):
+    def test_restore_legacy_v6_through_v11_backups(self):
+        for version in (6, 7, 8, 9, 10, 11):
             bk = self.base / f'legacy_v{version}.xueji'
             conn = sqlite3.connect(bk)
             try:
                 conn.executescript(SCHEMA)
                 allowed = set(VERSION_TABLES[version])
-                for tbl in list(VERSION_TABLES[11]):
+                for tbl in list(TABLES):
                     if tbl not in allowed:
                         conn.execute(f'DROP TABLE IF EXISTS {tbl}')
                 conn.execute(f'PRAGMA user_version={version}')

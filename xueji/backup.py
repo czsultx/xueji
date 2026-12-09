@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from .paths import normalize_relative, normalize_root
+from .subtitle_codec import validate_subtitle_blob
 from .thumbnails import validate_png
 from .video_config import validate_config
 
@@ -216,3 +217,14 @@ class BackupMixin:
             normalize_recorded_at(record['recorded_at'])
             if record['position'] < 0 or len(record['note']) > MAX_MILK_NOTE_LEN:
                 raise ValueError('备份中的牛奶记录进度或备注无效。')
+        elif table == 'subtitles':
+            if not record['source_lang'].strip() or len(record['source_lang']) > 32:
+                raise ValueError('备份中的字幕源语言无效。')
+            if not record['target_lang'].strip() or len(record['target_lang']) > 32:
+                raise ValueError('备份中的字幕目标语言无效。')
+            if normalize_relative(record['relative_path']) != record['relative_path'] or record['size'] < 0:
+                raise ValueError('备份中的字幕指纹无效。')
+            if record['complete'] not in (0, 1):
+                raise ValueError('备份中的字幕完成状态无效。')
+            normalize_recorded_at(record['updated_at'])
+            validate_subtitle_blob(record['payload'])

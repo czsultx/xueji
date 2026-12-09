@@ -43,6 +43,28 @@ class _WorkerApp:
     def notify_change(self, kind, video_id=None):
         self._emit({'event': 'changed', 'kind': kind, 'video_id': video_id})
 
+    def subtitle_start(self, video_id, position, mode, source_lang):
+        self._emit({
+            'event': 'sub_cmd', 'action': 'start',
+            'video_id': int(video_id), 'position': float(position),
+            'mode': str(mode), 'source_lang': str(source_lang or 'auto'),
+        })
+
+    def subtitle_seek(self, video_id, position):
+        self._emit({
+            'event': 'sub_cmd', 'action': 'seek',
+            'video_id': int(video_id), 'position': float(position),
+        })
+
+    def subtitle_heartbeat(self, video_id, position):
+        self._emit({
+            'event': 'sub_cmd', 'action': 'heartbeat',
+            'video_id': int(video_id), 'position': float(position),
+        })
+
+    def subtitle_stop(self):
+        self._emit({'event': 'sub_cmd', 'action': 'stop'})
+
     def refresh_all(self, *, clear_images=False):
         if clear_images:
             self._images.clear()
@@ -161,6 +183,10 @@ def run_worker(db_path):
             if app.player and app.player.winfo_exists():
                 app.player.close()
             emit({'event': 'closed'})
+            return
+        if cmd in ('sub_reset', 'sub_append'):
+            if app.player and app.player.winfo_exists():
+                app.player.on_subtitle_event(msg)
             return
         if cmd == 'play':
             try:

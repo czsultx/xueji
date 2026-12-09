@@ -60,6 +60,24 @@ class _FakeMpvLib:
     def mpv_command(self, _h, _argv):
         return 0
 
+    def mpv_command_node(self, _h, node_ptr, _result):
+        node = node_ptr._obj if hasattr(node_ptr, '_obj') else node_ptr.contents
+        nlist = node.u.list.contents
+        entry = {}
+        for i in range(nlist.num):
+            k = nlist.keys[i].decode('utf-8')
+            v = nlist.values[i]
+            if v.format == mpv_engine.MPV_FORMAT_STRING:
+                entry[k] = v.u.string.decode('utf-8')
+            elif v.format == mpv_engine.MPV_FORMAT_INT64:
+                entry[k] = v.u.int64
+            elif v.format == mpv_engine.MPV_FORMAT_FLAG:
+                entry[k] = bool(v.u.flag)
+            elif v.format == mpv_engine.MPV_FORMAT_DOUBLE:
+                entry[k] = v.u.double_
+        self.commands.append(('node', entry))
+        return 0
+
     def mpv_command_async(self, _h, req_id, argv):
         parts = []
         i = 0
@@ -154,6 +172,16 @@ class MPVStateMachineTests(unittest.TestCase):
         self.assertEqual(tracks[1]['title'], '中文字幕')
         self.assertEqual(len(fake.freed), 1)
 
+        # Test osd-overlay node command (set + remove)
+        m.set_osd_overlay(1, r'{\an2}你好世界\NHello')
+        m.remove_osd_overlay(1)
+        node_cmds = [x[1] for x in fake.commands if x[0] == 'node']
+        self.assertEqual(len(node_cmds), 2)
+        self.assertEqual(node_cmds[0]['name'], 'osd-overlay')
+        self.assertEqual(node_cmds[0]['format'], 'ass-events')
+        self.assertIn('你好世界', node_cmds[0]['data'])
+        self.assertEqual(node_cmds[1]['format'], 'none')
+
         # Idempotent close() calls mpv_terminate_destroy exactly once
         t1 = m.close()
         t1.join(2)
@@ -196,6 +224,9 @@ class MPVTests(unittest.TestCase):
                 wait(lambda:abs(player.values.get('time-pos',0)-3)<.2)
                 player.command('set','speed','1.5')
                 wait(lambda:player.values.get('speed')==1.5)
+                # Real libmpv C ABI verification for ASS osd-overlay
+                player.set_osd_overlay(1, r'{\an2\pos(640,670)\fs28}实时双语字幕测试\NLive subtitle test')
+                player.remove_osd_overlay(1)
                 self.assertEqual(original,(hashlib.sha256(clip.read_bytes()).digest(),clip.stat().st_mtime_ns))
                 self.assertEqual([p.name for p in Path(temp).iterdir()],[clip.name])
             finally:

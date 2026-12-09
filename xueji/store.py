@@ -7,6 +7,7 @@ import sqlite3
 
 from .backup import BackupMixin
 from .paths import normalize_relative, normalize_root
+from .subtitle_codec import decode_subtitle_payload, encode_subtitle_payload
 from .thumbnails import validate_png
 from .video_config import VideoConfigs
 
@@ -83,6 +84,17 @@ CREATE TABLE IF NOT EXISTS milk_logs (
  recorded_at TEXT NOT NULL,
  position REAL NOT NULL DEFAULT 0 CHECK(position>=0),
  note TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS subtitles (
+ video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+ source_lang TEXT NOT NULL DEFAULT 'auto',
+ target_lang TEXT NOT NULL DEFAULT 'zh-CN',
+ size INTEGER NOT NULL,
+ modified REAL NOT NULL,
+ relative_path TEXT NOT NULL COLLATE NOCASE,
+ complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0,1)),
+ updated_at TEXT NOT NULL,
+ payload BLOB NOT NULL,
+ PRIMARY KEY(video_id, source_lang, target_lang));
 DROP INDEX IF EXISTS idx_video_source;
 CREATE INDEX IF NOT EXISTS idx_tag ON tags(tag);
 CREATE INDEX IF NOT EXISTS idx_collection_items_video ON collection_items(video_id);
@@ -91,20 +103,21 @@ CREATE INDEX IF NOT EXISTS idx_videos_state ON videos(state, name COLLATE NOCASE
 CREATE INDEX IF NOT EXISTS idx_thumbnails_meta ON thumbnails(video_id, size, modified, relative_path);
 CREATE INDEX IF NOT EXISTS idx_milk_recorded ON milk_logs(recorded_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_milk_video ON milk_logs(video_id, recorded_at DESC);
-PRAGMA user_version=11;
+CREATE INDEX IF NOT EXISTS idx_subtitles_video ON subtitles(video_id, size, modified, relative_path);
+PRAGMA user_version=12;
 """
 TABLES = (
     'sources', 'videos', 'tags', 'collections', 'collection_items', 'favorites',
     'directories', 'thumbnails', 'playback', 'video_configs', 'folder_marks',
     'folder_tags', 'video_opens', 'folder_opens', 'media_info',
-    'video_like_bonus', 'folder_like_bonus', 'milk_logs',
+    'video_like_bonus', 'folder_like_bonus', 'milk_logs', 'subtitles',
 )
 VERSION_TABLES = {
     1: TABLES[:5], 2: TABLES[:6], 3: TABLES[:7], 4: TABLES[:8],
     5: TABLES[:9], 6: TABLES[:10], 7: TABLES[:12], 8: TABLES[:14],
-    9: TABLES[:15], 10: TABLES[:17], 11: TABLES,
+    9: TABLES[:15], 10: TABLES[:17], 11: TABLES[:18], 12: TABLES,
 }
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 MAX_MILK_NOTE_LEN = 500
 
 
@@ -777,6 +790,7 @@ class Store(BackupMixin, VideoConfigs):
         parents = [(sid, '/'.join(parts[:i])) for i in range(1, len(parts) + 1)]
         with self.db:
             self.db.execute('UPDATE videos SET relative_path=?,name=?,missing=0 WHERE id=?', (relative, Path(relative).name, video_id))
+            self.db.execute('UPDATE subtitles SET relative_path=? WHERE video_id=?', (relative, video_id))
             if parents:
                 self.db.executemany(
                     'INSERT INTO directories(source_id,relative_path) VALUES (?,?) ON CONFLICT(source_id,relative_path) DO UPDATE SET missing=0',
@@ -1293,3 +1307,114 @@ class Store(BackupMixin, VideoConfigs):
         else:
             rows.sort(key=lambda x: (x['year_count'], x['total_count']), reverse=True)
         return rows
+
+    def subtitle_cache(self, video_id, source_lang='auto', target_lang='zh-CN'):
+        """Return validated subtitle cache dict for video_id (or None if absent/stale)."""
+        src = str(source_lang or 'auto').strip()[:32] or 'auto'
+        tgt = str(target_lang or 'zh-CN').strip()[:32] or 'zh-CN'
+        row = self.db.execute(
+            '''SELECT sub.source_lang, sub.target_lang, sub.complete, sub.updated_at, sub.payload
+               FROM subtitles sub JOIN videos v ON v.id=sub.video_id
+               WHERE sub.video_id=? AND sub.source_lang=? AND sub.target_lang=?
+                 AND sub.size=v.size AND sub.modified=v.modified
+                 AND sub.relative_path=v.relative_path COLLATE NOCASE''',
+            (int(video_id), src, tgt),
+        ).fetchone()
+        if row is None:
+            return None
+        doc = decode_subtitle_payload(row['payload'])
+        doc['source_lang'] = row['source_lang']
+        doc['target_lang'] = row['target_lang']
+        doc['complete'] = bool(row['complete'])
+        doc['updated_at'] = row['updated_at']
+        return doc
+
+    def subtitle_cache_any(self, video_id, target_lang='zh-CN'):
+        """Return the freshest valid subtitle cache for video_id matching target_lang (or any lang)."""
+        tgt = str(target_lang or 'zh-CN').strip()[:32] or 'zh-CN'
+        row = self.db.execute(
+            '''SELECT sub.source_lang, sub.target_lang, sub.complete, sub.updated_at, sub.payload
+               FROM subtitles sub JOIN videos v ON v.id=sub.video_id
+               WHERE sub.video_id=?
+                 AND sub.size=v.size AND sub.modified=v.modified
+                 AND sub.relative_path=v.relative_path COLLATE NOCASE
+               ORDER BY (sub.target_lang=?) DESC, sub.complete DESC, sub.updated_at DESC
+               LIMIT 1''',
+            (int(video_id), tgt),
+        ).fetchone()
+        if row is None:
+            return None
+        doc = decode_subtitle_payload(row['payload'])
+        doc['source_lang'] = row['source_lang']
+        doc['target_lang'] = row['target_lang']
+        doc['complete'] = bool(row['complete'])
+        doc['updated_at'] = row['updated_at']
+        return doc
+
+    def save_subtitle_cache(self, video, doc, *, source_lang='auto', target_lang='zh-CN', complete=False):
+        """Persist validated compressed subtitle payload if video fingerprint still matches."""
+        src = str(source_lang or 'auto').strip()[:32] or 'auto'
+        tgt = str(target_lang or 'zh-CN').strip()[:32] or 'zh-CN'
+        payload = encode_subtitle_payload(doc)
+        vid = int(video['id'])
+        current = self.db.execute(
+            'SELECT size, modified, relative_path FROM videos WHERE id=?', (vid,)
+        ).fetchone()
+        if current is None:
+            raise ValueError('视频存档不存在。')
+        if (current[0], current[1], current[2].casefold()) != (
+            video['size'], video['modified'], video['relative_path'].casefold()
+        ):
+            return False
+        now_stamp = datetime.now().isoformat(timespec='seconds')
+        with self.db:
+            self.db.execute(
+                '''INSERT INTO subtitles(video_id, source_lang, target_lang, size, modified, relative_path, complete, updated_at, payload)
+                   VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(video_id, source_lang, target_lang) DO UPDATE SET
+                     size=excluded.size, modified=excluded.modified, relative_path=excluded.relative_path,
+                     complete=excluded.complete, updated_at=excluded.updated_at, payload=excluded.payload''',
+                (vid, src, tgt, video['size'], video['modified'], current[2], 1 if complete else 0, now_stamp, payload),
+            )
+        return True
+
+    def subtitle_video_ids(self, video_ids=None):
+        """Return set of video IDs that currently have at least one non-stale subtitle cache."""
+        if video_ids is None:
+            rows = self.db.execute(
+                '''SELECT DISTINCT sub.video_id FROM subtitles sub JOIN videos v ON v.id=sub.video_id
+                   WHERE sub.size=v.size AND sub.modified=v.modified
+                     AND sub.relative_path=v.relative_path COLLATE NOCASE'''
+            )
+            return {r[0] for r in rows}
+        ids = list(dict.fromkeys(int(x) for x in video_ids))
+        found = set()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ','.join('?' for _ in chunk)
+            rows = self.db.execute(
+                f'''SELECT DISTINCT sub.video_id FROM subtitles sub JOIN videos v ON v.id=sub.video_id
+                    WHERE v.id IN ({marks}) AND sub.size=v.size AND sub.modified=v.modified
+                      AND sub.relative_path=v.relative_path COLLATE NOCASE''',
+                chunk,
+            )
+            found.update(r[0] for r in rows)
+        return found
+
+    def subtitle_cache_stats(self):
+        row = self.db.execute(
+            '''SELECT COUNT(*) AS entries,
+                      COUNT(DISTINCT video_id) AS videos,
+                      COALESCE(SUM(complete), 0) AS complete_entries,
+                      COALESCE(SUM(length(payload)), 0) AS bytes
+               FROM subtitles'''
+        ).fetchone()
+        return dict(row)
+
+    def delete_subtitle_cache(self, video_id=None):
+        with self.db:
+            if video_id is None:
+                cur = self.db.execute('DELETE FROM subtitles')
+            else:
+                cur = self.db.execute('DELETE FROM subtitles WHERE video_id=?', (int(video_id),))
+            return cur.rowcount

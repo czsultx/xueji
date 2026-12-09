@@ -45,6 +45,12 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
 .spacer{flex:1}
 #hud{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);padding:9px 16px;border-radius:14px;background:rgba(15,21,32,.9);border:1px solid rgba(255,255,255,.18);font:600 14px system-ui,sans-serif;color:#fff;pointer-events:none;opacity:0;transition:opacity .16s;max-width:86%;text-align:center}
 #hud.show{opacity:1}
+#aiSubBox{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);max-width:92%;padding:6px 12px;border-radius:10px;background:rgba(8,12,20,.72);text-align:center;pointer-events:none;z-index:4;display:none;transition:bottom .18s ease}
+#aiSubBox.show{display:block}
+#stage.chrome-up #aiSubBox{bottom:86px}
+#aiSubTrans{font-size:15px;font-weight:700;color:#FFF6D6;line-height:1.38;text-shadow:0 1px 3px rgba(0,0,0,.9)}
+#aiSubOrig{font-size:12.5px;color:#CBD5E1;line-height:1.32;margin-top:2px;text-shadow:0 1px 2px rgba(0,0,0,.9)}
+.btn.subon{background:rgba(115,134,255,.28);border-color:rgba(115,134,255,.75);color:#C7D2FE}
 #errBanner{display:none;position:absolute;inset:0;background:rgba(11,15,23,.92);z-index:6;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;gap:10px}
 #errBanner.show{display:flex}
 #errBanner p{margin:0;color:#CBD5E1;font-size:13.5px;max-width:340px;line-height:1.55}
@@ -69,8 +75,9 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
   <h1>{{TITLE}}</h1>
   <a class="btn accent" href="{{DL_URL}}">下载</a>
 </header>
-<section id="stage">
+<section id="stage" class="chrome-up">
   <video id="v" playsinline webkit-playsinline preload="metadata" poster="/cover/{{VIDEO_ID}}" src="/video/{{VIDEO_ID}}"></video>
+  <div id="aiSubBox"><div id="aiSubTrans"></div><div id="aiSubOrig"></div></div>
   <div id="hud"></div>
   <div id="errBanner">
     <strong>⚠ 当前浏览器无法直接播放此视频格式</strong>
@@ -99,6 +106,7 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
       <div class="act-row">
         <button id="miniPlay" class="btn" type="button">播放</button>
         <span class="spacer"></span>
+        <button id="subBarBtn" class="btn" type="button">✨ 字幕</button>
         <button id="milkBarBtn" class="btn" type="button">🥛</button>
         <button id="speedBtn" class="btn" type="button">1.0×</button>
         <button id="fsBtn" class="btn accent" type="button">⛶ 全屏</button>
@@ -116,6 +124,17 @@ html,body{margin:0;background:#0B0F17;color:#F2F5FB;font:15px system-ui,-apple-s
       <button id="fsCardBtn" class="btn" type="button">⛶ 横屏全屏</button>
       <a class="btn" href="{{DL_URL}}">保存到手机「下载」</a>
     </div>
+  </div>
+  <div class="card">
+    <h2><span>✨ AI 实时字幕与翻译</span><span id="subBadge" class="meta">未开启</span></h2>
+    <div id="subModes" class="rates" style="margin-bottom:10px">
+      <button class="btn sub-opt active" data-sub="off" type="button">关闭</button>
+      <button class="btn sub-opt" data-sub="bilingual" type="button">双语</button>
+      <button class="btn sub-opt" data-sub="translated" type="button">仅中文</button>
+      <button class="btn sub-opt" data-sub="original" type="button">仅原文</button>
+      <a id="subSrtLink" class="btn" href="/subtitles/{{VIDEO_ID}}.srt?mode=bilingual" style="display:none">📝 下载 .srt</a>
+    </div>
+    <div id="subHint" class="meta">借助已配对电脑实时离线识别与翻译，手机零耗电；如电脑已有缓存可秒出。</div>
   </div>
   <div class="card">
     <h2><span>🔁 A–B 片段循环</span></h2>
@@ -223,9 +242,13 @@ function toast(text) {
 
 function showChrome(keep) {
   chrome.classList.remove('hidden');
+  stage.classList.add('chrome-up');
   clearTimeout(hideTimer);
   if (!keep && !v.paused && !dragging) {
-    hideTimer = setTimeout(() => chrome.classList.add('hidden'), 4500);
+    hideTimer = setTimeout(() => {
+      chrome.classList.add('hidden');
+      stage.classList.remove('chrome-up');
+    }, 4500);
   }
 }
 
@@ -607,19 +630,210 @@ v.addEventListener('timeupdate', () => {
     cur.textContent = fmt(v.currentTime);
     dur.textContent = fmt(v.duration);
   }
+  renderAiSubAt(v.currentTime || 0);
   if (!v.paused && Date.now() - lastSave > 15000) saveProgress(false);
+});
+v.addEventListener('seeked', () => {
+  renderAiSubAt(v.currentTime || 0);
+  if (subMode !== 'off' && !subComplete && Math.abs((v.currentTime || 0) - subLastSeek) > 2.5) {
+    subLastSeek = v.currentTime || 0;
+    callApi('sub_seek', { position: subLastSeek });
+  }
 });
 v.addEventListener('play', () => { v.playbackRate = rate; syncPlayUi(); showChrome(); });
 v.addEventListener('pause', () => { syncPlayUi(); showChrome(true); saveProgress(false); });
 v.addEventListener('ended', () => { syncPlayUi(); showChrome(true); saveProgress(false, v.duration); });
 
-window.addEventListener('pagehide', () => saveProgress(true));
+/* ---------- Mobile Web AI Real-Time Bilingual Subtitles ---------- */
+const aiSubBox = document.getElementById('aiSubBox');
+const aiSubTrans = document.getElementById('aiSubTrans');
+const aiSubOrig = document.getElementById('aiSubOrig');
+const subBarBtn = document.getElementById('subBarBtn');
+const subBadge = document.getElementById('subBadge');
+const subSrtLink = document.getElementById('subSrtLink');
+let subMode = 'off';
+let subCues = [];
+let subSeq = 0;
+let subComplete = false;
+let subPollTimer = null;
+let subLastSeek = 0;
+let nativeTrack = null;
+
+function findCueAt(pos) {
+  if (!subCues.length) return null;
+  let lo = 0, hi = subCues.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (subCues[mid].s <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  const idx = lo - 1;
+  let best = null;
+  for (let j = Math.max(0, idx - 2); j <= idx; j++) {
+    const c = subCues[j];
+    if (c.s <= pos && pos <= c.e) best = c;
+  }
+  return best;
+}
+
+function syncNativeVttTrack() {
+  if (typeof VTTCue === 'undefined' || !v.addTextTrack) return;
+  if (!nativeTrack) {
+    nativeTrack = v.addTextTrack('subtitles', 'AI 双语', 'zh');
+  }
+  nativeTrack.mode = (subMode !== 'off' && isFs()) ? 'showing' : 'hidden';
+  try {
+    while (nativeTrack.cues && nativeTrack.cues.length) {
+      nativeTrack.removeCue(nativeTrack.cues[0]);
+    }
+    if (subMode === 'off') return;
+    for (const c of subCues) {
+      const lines = [];
+      if (subMode === 'original') { if (c.o) lines.push(c.o); }
+      else if (subMode === 'translated') { if (c.t || c.o) lines.push(c.t || c.o); }
+      else {
+        if (c.t) lines.push(c.t);
+        if (c.o && c.o !== c.t) lines.push(c.o);
+      }
+      if (lines.length && c.e > c.s) nativeTrack.addCue(new VTTCue(c.s, c.e, lines.join('\n')));
+    }
+  } catch (_) {}
+}
+
+function renderAiSubAt(pos) {
+  if (subMode === 'off' || !subCues.length) {
+    aiSubBox.classList.remove('show');
+    return;
+  }
+  const cue = findCueAt(pos);
+  if (!cue) {
+    aiSubBox.classList.remove('show');
+    return;
+  }
+  let top = '', bot = '';
+  if (subMode === 'original') { top = cue.o || cue.t || ''; }
+  else if (subMode === 'translated') { top = cue.t || cue.o || ''; }
+  else {
+    top = cue.t || cue.o || '';
+    if (cue.t && cue.o && cue.t !== cue.o) bot = cue.o;
+  }
+  if (!top) { aiSubBox.classList.remove('show'); return; }
+  aiSubTrans.textContent = top;
+  aiSubOrig.textContent = bot;
+  aiSubOrig.style.display = bot ? '' : 'none';
+  aiSubBox.classList.add('show');
+}
+
+function updateSubButtons() {
+  document.querySelectorAll('.sub-opt').forEach(b => {
+    b.classList.toggle('active', b.dataset.sub === subMode);
+    b.classList.toggle('accent', b.dataset.sub === subMode && subMode !== 'off');
+  });
+  subBarBtn.classList.toggle('subon', subMode !== 'off');
+  subSrtLink.style.display = subCues.length > 0 ? '' : 'none';
+  if (subMode !== 'off') subSrtLink.href = `/subtitles/${vid}.srt?mode=${encodeURIComponent(subMode)}`;
+}
+
+function stopSubPolling() {
+  clearTimeout(subPollTimer);
+  subPollTimer = null;
+}
+
+function scheduleSubPoll() {
+  stopSubPolling();
+  if (subMode === 'off' || subComplete) return;
+  subPollTimer = setTimeout(async () => {
+    try {
+      const pos = isFinite(v.currentTime) ? v.currentTime : 0;
+      const r = await fetch(`/subtitles/${vid}?since=${subSeq}&pos=${pos.toFixed(1)}`);
+      if (r.ok) {
+        const d = await r.json();
+        if (d.cues) {
+          subCues = d.cues;
+          subSeq = d.seq || subSeq;
+          syncNativeVttTrack();
+          renderAiSubAt(v.currentTime || 0);
+        }
+        subComplete = Boolean(d.complete);
+        if (d.status === 'error') {
+          subBadge.textContent = '出错：' + (d.error || '未知错误');
+          toast('AI 字幕出错：' + (d.error || ''));
+          return;
+        }
+        subBadge.textContent = subComplete
+          ? `就绪 · ${subCues.length} 句`
+          : `实时识别中 · ${subCues.length} 句`;
+        updateSubButtons();
+      }
+    } catch (_) {}
+    if (subMode !== 'off' && !subComplete) scheduleSubPoll();
+  }, 1200);
+}
+
+async function setSubMode(mode) {
+  subMode = mode;
+  updateSubButtons();
+  if (mode === 'off') {
+    stopSubPolling();
+    renderAiSubAt(0);
+    syncNativeVttTrack();
+    subBadge.textContent = '已关闭';
+    callApi('sub_stop');
+    toast('已关闭 AI 字幕');
+    return;
+  }
+  if (subComplete && subCues.length) {
+    renderAiSubAt(v.currentTime || 0);
+    syncNativeVttTrack();
+    subBadge.textContent = `缓存就绪 · ${subCues.length} 句`;
+    toast('已切换字幕显示模式');
+    return;
+  }
+  subBadge.textContent = '正在连接电脑生成…';
+  subLastSeek = isFinite(v.currentTime) ? v.currentTime : 0;
+  const d = await callApi('sub_start', { position: subLastSeek, mode });
+  if (!d || d._error) {
+    subMode = 'off';
+    updateSubButtons();
+    subBadge.textContent = d?._error || '无法开启';
+    toast(d?._error || '无法开启 AI 字幕');
+    return;
+  }
+  if (d.cues) subCues = d.cues;
+  subSeq = d.seq || 0;
+  subComplete = Boolean(d.complete);
+  syncNativeVttTrack();
+  renderAiSubAt(v.currentTime || 0);
+  updateSubButtons();
+  subBadge.textContent = subComplete ? `就绪 · ${subCues.length} 句` : `实时识别中 · ${subCues.length} 句`;
+  if (!subComplete) scheduleSubPoll();
+}
+
+document.querySelectorAll('.sub-opt').forEach(b => {
+  b.onclick = () => setSubMode(b.dataset.sub);
+});
+subBarBtn.onclick = () => {
+  const order = ['off', 'bilingual', 'translated', 'original'];
+  setSubMode(order[(order.indexOf(subMode) + 1) % order.length]);
+};
+document.addEventListener('fullscreenchange', syncNativeVttTrack);
+
+window.addEventListener('pagehide', () => {
+  saveProgress(true);
+  if (subMode !== 'off' && !subComplete) callApi('sub_stop', {}, true);
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) saveProgress(true);
 });
 
 renderRates();
 renderLoopUi();
+callApi('sub_status').then(st => {
+  if (st && !st._error && st.video_cache?.cached) {
+    subBadge.textContent = `电脑已有缓存 (${st.video_cache.cue_count} 句)`;
+    subSrtLink.style.display = '';
+  }
+});
 callApi('open').then(d => {
   if (d && !d._error) {
     applyInfo(d);

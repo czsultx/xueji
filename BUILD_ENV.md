@@ -208,3 +208,42 @@ powershell -ExecutionPolicy Bypass -File mobile\build-apk.ps1
 - **手机连接**：PC 主界面左下角「📱 手机连接」已内置局域网共享（二维码 + 优先固定 `8080` 端口 + UDP `41888` 局域网自动发现），无需再单开独立连接工具。
 - **源码直接运行**：`.build\venv\Scripts\python.exe main.py`（加 `--classic` 可临时切回经典 Tkinter 界面）。
 - **默认本机资料库位置**：`%LOCALAPPDATA%\XueJi\library.sqlite3`（可用 `--data-dir <路径>` 指定其他目录）。
+
+---
+
+## 7. 可选：离线 AI 实时字幕与双语翻译环境
+
+> **零负担原则**：该模块默认**完全关闭**（`enabled: false`），不打包进 `XueJi.exe`，不安装 PyTorch，也不强依赖独立显卡。未安装以下可选依赖时，学迹全部基础功能与测试 100% 正常运行。
+
+模型默认统一存放在 `%LOCALAPPDATA%\XueJi\models\`（可在桌面端左下角「✨ AI 字幕」中自定义路径），原视频盘**全程只读**。
+
+### 7.1 方案 A：无独显笔记本（CPU 轻量开发 / 离线验证）
+
+仅安装轻量 CTranslate2 推理引擎即可在 CPU（INT8）跑通真实离线识别：
+
+```powershell
+.build\venv\Scripts\python.exe -m pip install faster-whisper
+```
+
+- 推荐配置：设备选 `cpu`（或 `auto`），Whisper 模型选 `base` 或 `small`，翻译后端选 `none`（仅原文识别）或接入本机 `Ollama` / `LM Studio`（`http://127.0.0.1:11434/v1`）。
+- 未下载模型前，也可直接运行 `.build\venv\Scripts\python.exe -m unittest tests.test_subtitles -v` 验证全链路（内置 `MockAsrBackend` + `MockTranslator` + 真实 FFmpeg 内存管道）。
+
+### 7.2 方案 B：NVIDIA 独立显卡主力机（推荐 RTX 4070 Super / 12 GB 显存）
+
+1. **语音识别（ASR：Whisper `large-v3-turbo`）**：
+
+   ```powershell
+   .build\venv\Scripts\python.exe -m pip install faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12
+   ```
+
+   - 将 Hugging Face 上的 `Systran/faster-whisper-large-v3-turbo`（CTranslate2 格式）放入 `%LOCALAPPDATA%\XueJi\models\whisper\faster-whisper-large-v3-turbo\`（或联网首次启用时由 `faster-whisper` 自动下载至模型目录，之后完全断网运行）。
+   - RTX 4070 Super 上 `float16` / `int8_float16` 显存占用约 `2.5~3.2 GB`，10 秒音频识别耗时 `< 0.5 秒`。
+
+2. **离线双语翻译（`llama-server.exe` + GGUF Q4_K_M）**：
+
+   - 从 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下载 Windows CUDA 预编译包，将 `llama-server.exe` 与随附的 `*.dll` 解压到 `%LOCALAPPDATA%\XueJi\models\bin\`（或在「✨ AI 字幕」设置中选择其路径）。
+   - 下载任意 4B–8B 量化翻译模型（推荐 `Qwen2.5-7B-Instruct-Q4_K_M.gguf` 或 `HY-MT` GGUF，约 `4.5 GB`），放入 `%LOCALAPPDATA%\XueJi\models\llm\` 并在设置中选择该 `.gguf` 文件。
+   - 翻译后端选 `llama_server`，学迹会在真正开启字幕时按需拉起本机回环进程并绑定 Windows Job Object；视频停止或空闲超时（默认 180 秒）后自动终止子进程并 100% 释放显存。
+
+3. **也可复用本机 Ollama / LM Studio**：
+   - 若本机已运行 Ollama，翻译后端选择 `openai_compat`，地址填 `http://127.0.0.1:11434/v1`、模型填 `qwen2.5:7b` 即可零额外配置接入（出于安全默认仅允许本机回环地址）。

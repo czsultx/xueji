@@ -172,6 +172,10 @@ def _run_desktop_v2_smoke(store, sid, first_vid):
         assert mstats['summary']['total'] >= 1
         picker = post_api({'op': 'video_picker', 'q': '入门'})
         assert len(picker['videos']) == 1
+        sub_st = post_api({'op': 'subtitle_status'})
+        assert sub_st['config']['enabled'] is False and sub_st['config']['allow_mobile'] is False
+        sub_hw = post_api({'op': 'subtitle_hardware'})
+        assert sub_hw['recommended_device'] in ('cuda', 'cpu') and sub_hw['cpu_count'] >= 1
         checks += 1
 
         # Embedded LAN share lifecycle check (live socket if permitted, else status + QR verification).

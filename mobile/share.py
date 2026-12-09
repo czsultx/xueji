@@ -31,6 +31,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 
 from catalog import catalog, Store
 from xueji.catalog_service import StorePool
+from xueji.subtitles import SubtitleService
 
 _EXTRA_MIME = {
     '.mp4': 'video/mp4',
@@ -440,6 +441,51 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 store.close(checkpoint=False)
 
+    def _get_subtitle_service(self):
+        srv = self.server
+        svc = getattr(srv, 'subtitle_service', None)
+        if svc is not None:
+            return svc
+        with srv.lock:
+            svc = getattr(srv, 'subtitle_service', None)
+            if svc is None:
+                svc = SubtitleService(srv.db)
+                srv.subtitle_service = svc
+                srv._owns_subtitle_service = True
+            return svc
+
+    def _run_subtitle_rpc(self, args):
+        op = args.get('op')
+        svc = self._get_subtitle_service()
+        if op == 'sub_status':
+            vid = int(args['id']) if args.get('id') not in (None, '') else None
+            st = svc.status(video_id=vid)
+            cfg = st['config']
+            return {
+                'enabled': bool(cfg['enabled']),
+                'allow_mobile': bool(cfg['allow_mobile']),
+                'display_mode': cfg['display_mode'],
+                'source_lang': cfg['source_lang'],
+                'target_lang': cfg['target_lang'],
+                'video_cache': st['video_cache'],
+                'live': st['live'],
+            }
+        if op == 'sub_start':
+            vid = int(args['id'])
+            return svc.start_live(
+                vid,
+                position=float(args.get('position') or 0.0),
+                source_lang=args.get('source_lang'),
+                display_mode=args.get('mode'),
+                owner='mobile',
+                require_mobile_permission=True,
+            )
+        if op == 'sub_seek':
+            return svc.seek_live(int(args['id']), float(args.get('position') or 0.0))
+        if op == 'sub_stop':
+            return svc.stop_live()
+        raise ValueError('未知字幕操作')
+
     def do_POST(self):
         if not self._check_host():
             return self.send_error(403)
@@ -457,6 +503,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('请求格式无效')
                 allow_file_ops = bool(getattr(self.server, 'allow_file_ops', False))
                 op = args.get('op')
+                if isinstance(op, str) and op.startswith('sub_'):
+                    result = self._run_subtitle_rpc(args)
+                    return self.send(200, json.dumps(result, ensure_ascii=False).encode('utf-8'), 'application/json')
                 result = self._run_catalog_rpc(args, allow_file_ops)
                 on_change = getattr(self.server, 'on_change', None)
                 if on_change is not None and op in _WRITE_OPS:
@@ -570,6 +619,39 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(304, b'', 'text/html; charset=utf-8', cache='no-cache', etag=etag, head_only=head_only)
             return self.send(200, raw, 'text/html; charset=utf-8', cache='no-cache', etag=etag, head_only=head_only)
 
+        sub_match = re.fullmatch(r'/subtitles/(\d+)(?:\.(srt|vtt))?', url.path)
+        if sub_match:
+            vid = int(sub_match.group(1))
+            ext = sub_match.group(2)
+            qs = parse_qs(url.query)
+            svc = self._get_subtitle_service()
+            if ext in ('srt', 'vtt'):
+                mode = (qs.get('mode') or ['bilingual'])[0]
+                text = svc.export_text(vid, fmt=ext, mode=mode)
+                raw = (('\ufeff' + text) if ext == 'srt' else text).encode('utf-8')
+                mime = 'text/vtt; charset=utf-8' if ext == 'vtt' else 'application/x-subrip; charset=utf-8'
+                self.send_response(200)
+                self.send_header('Content-Type', mime)
+                self.send_header('Content-Length', str(len(raw)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                if ext == 'srt':
+                    self.send_header('Content-Disposition', f'attachment; filename="subtitle-{vid}.srt"')
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(raw)
+                return
+            since = int((qs.get('since') or ['0'])[0] or '0')
+            pos_raw = (qs.get('pos') or [None])[0]
+            pos = float(pos_raw) if pos_raw not in (None, '') else None
+            payload = svc.get_cues(vid, since=since, position=pos)
+            return self.send(
+                200,
+                json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                'application/json',
+                head_only=head_only,
+            )
+
         match = re.fullmatch(r'/(cover|play|video|download)/(\d+)', url.path)
         if not match:
             return self.send_error(404)
@@ -671,7 +753,8 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
 
 
-def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery=False, on_change=None):
+def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery=False,
+                  on_change=None, subtitle_service=None):
     with closing(Store(db_path)) as _:
         pass
     srv = ShareServer((host, port), Handler)
@@ -685,6 +768,8 @@ def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery
     srv.attempts = {}
     srv.allow_file_ops = bool(allow_file_ops)
     srv.on_change = on_change
+    srv.subtitle_service = subtitle_service
+    srv._owns_subtitle_service = False
     srv.beacon = None
     if enable_discovery:
         actual_host, actual_port = srv.server_address
@@ -694,7 +779,7 @@ def create_server(host, port, db_path, *, allow_file_ops=False, enable_discovery
 
 
 def create_server_preferred(host, db_path, *, preferred_port=DEFAULT_SHARE_PORT, allow_file_ops=False,
-                            enable_discovery=True, on_change=None):
+                            enable_discovery=True, on_change=None, subtitle_service=None):
     """Try preferred_port first (so phones keep the same address); fall back to OS ephemeral port if busy."""
     pref = int(preferred_port or 0)
     if 1 <= pref <= 65535:
@@ -704,6 +789,7 @@ def create_server_preferred(host, db_path, *, preferred_port=DEFAULT_SHARE_PORT,
                 allow_file_ops=allow_file_ops,
                 enable_discovery=enable_discovery,
                 on_change=on_change,
+                subtitle_service=subtitle_service,
             )
         except OSError:
             pass
@@ -712,6 +798,7 @@ def create_server_preferred(host, db_path, *, preferred_port=DEFAULT_SHARE_PORT,
         allow_file_ops=allow_file_ops,
         enable_discovery=enable_discovery,
         on_change=on_change,
+        subtitle_service=subtitle_service,
     )
 
 
@@ -729,6 +816,11 @@ def stop_server_instance(srv):
         srv.server_close()
     except OSError:
         pass
+    if getattr(srv, '_owns_subtitle_service', False) and getattr(srv, 'subtitle_service', None) is not None:
+        try:
+            srv.subtitle_service.shutdown()
+        except Exception:
+            pass
     pool = getattr(srv, 'pool', None)
     if pool is not None:
         try:

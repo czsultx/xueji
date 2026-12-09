@@ -85,6 +85,7 @@ class FolderBrowserTests(unittest.TestCase):
         self.assertIn('课程C', self.store.folders(self.sid))
 
     def test_v2_upgrade_and_restore_infers_folders_from_video_paths(self):
+        self.store.db.execute('DROP TABLE IF EXISTS subtitles')
         self.store.db.execute('DROP TABLE IF EXISTS milk_logs')
         self.store.db.execute('DROP TABLE IF EXISTS video_like_bonus')
         self.store.db.execute('DROP TABLE IF EXISTS folder_like_bonus')
@@ -103,7 +104,8 @@ class FolderBrowserTests(unittest.TestCase):
         self.store.backup(legacy)
         self.store.close()
         self.store = Store(self.base / 'library.sqlite3')
-        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], 11)
+        from xueji.store import SCHEMA_VERSION
+        self.assertEqual(self.store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
         self.assertIn('课程A/章节1', self.store.folders(self.sid))
         self.store.restore(legacy)
         self.assertIn('课程B', self.store.folders(self.sid))

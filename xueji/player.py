@@ -15,6 +15,9 @@ from .loop_ui import LoopBar
 from .marker_ui import MarkerPanel
 from .mpv_engine import MPV
 from .paths import resolve_video
+from .prefs import load_prefs
+from .subtitle_backends import merge_subtitle_config
+from .subtitle_codec import DISPLAY_MODES, find_cue_at, format_ass_overlay
 from .thumbnails import extract_frame
 from .win32_ui import apply_tk_titlebar_dark
 
@@ -303,6 +306,13 @@ class Player(tk.Toplevel):
         self.before_like = None
         self.before_like_video = None
         self.is_dark_theme = True
+        self.ai_sub_mode = 'off'
+        self.ai_sub_lang = 'auto'
+        self.ai_sub_cues = []
+        self.ai_sub_complete = False
+        self.ai_sub_status = 'idle'
+        self._last_overlay_ass = ''
+        self._last_sub_hb = 0.0
         self.title('学迹 · 沉浸播放')
         prefs = getattr(app, 'prefs', {})
         self.geometry(prefs.get('player_geometry', '1180x740'))
@@ -583,6 +593,7 @@ class Player(tk.Toplevel):
             messagebox.showinfo('视频暂不可用', '请接入对应硬盘，或在资料库中重新定位文件。', parent=self)
             return
         self.save_progress()
+        self._stop_ai_subtitles(clear_overlay=True)
         if self.current and (self.current['source_id'], self.current['relative_path'].rpartition('/')[0]) != (
                 video['source_id'], video['relative_path'].rpartition('/')[0]):
             self.before_like = None
@@ -618,6 +629,7 @@ class Player(tk.Toplevel):
             if progress and progress['duration'] and start >= progress['duration'] - 3:
                 start = 0
         self.resume_start = start
+        self._load_cached_ai_subtitles(video['id'])
         self.engine.load(path, start)
         return True
 
@@ -882,9 +894,17 @@ class Player(tk.Toplevel):
                 self.position = self.duration
             if time.monotonic() - self.last_save >= 5:
                 self.save_progress()
+            self._render_ai_subtitle_frame()
+            if (self.ai_sub_mode != 'off' and not self.ai_sub_complete
+                    and self.ai_sub_status in ('starting', 'running')
+                    and self.current and time.monotonic() - self._last_sub_hb >= 3.5):
+                self._last_sub_hb = time.monotonic()
+                if hasattr(self.app, 'subtitle_heartbeat'):
+                    self.app.subtitle_heartbeat(self.current['id'], self.position)
         if self.full:
             self.update_fullscreen_dock()
-        self.job = self.after(150, self.tick)
+        delay = 100 if (self.ai_sub_mode != 'off' and self.ai_sub_cues) else 150
+        self.job = self.after(delay, self.tick)
 
     def save_progress(self, *, force=False):
         if self.current and self.ready and self.duration > 0:
@@ -914,10 +934,12 @@ class Player(tk.Toplevel):
                 target = min(target, self.duration)
             self.send('seek', target, 'absolute+exact')
             self.send('set', 'pause', 'no')
+            self._notify_ai_subtitle_seek(target)
 
     def seek_relative(self, seconds):
         if self.ready:
             self.send('seek', seconds, 'relative+exact')
+            self._notify_ai_subtitle_seek(max(0.0, self.position + float(seconds)))
         return 'break'
 
     def seek_key(self, event, seconds):
@@ -982,6 +1004,7 @@ class Player(tk.Toplevel):
             self.progress.set(target)
             self.dragging = False
             self.send('seek', target, 'absolute+exact')
+            self._notify_ai_subtitle_seek(target)
         else:
             self.dragging = False
 
@@ -1057,13 +1080,151 @@ class Player(tk.Toplevel):
         y = button.winfo_rooty() - 4
         menu.tk_popup(x, y)
 
+    def _ai_sub_config(self):
+        return merge_subtitle_config(load_prefs(self.app.store.path).get('subtitles'))
+
+    def _load_cached_ai_subtitles(self, video_id):
+        """Passively load an already-complete local subtitle cache without invoking any AI model."""
+        cfg = self._ai_sub_config()
+        self.ai_sub_lang = cfg['source_lang']
+        cached = self.app.store.subtitle_cache_any(video_id, target_lang=cfg['target_lang'])
+        if cached and cached.get('complete') and cached.get('cues'):
+            self.ai_sub_cues = list(cached['cues'])
+            self.ai_sub_complete = True
+            self.ai_sub_status = 'ready'
+            if cfg['enabled'] and cfg['display_mode'] != 'off':
+                self.ai_sub_mode = cfg['display_mode']
+            else:
+                self.ai_sub_mode = 'off'
+        else:
+            self.ai_sub_cues = []
+            self.ai_sub_complete = False
+            self.ai_sub_status = 'idle'
+            self.ai_sub_mode = 'off'
+        self._last_overlay_ass = ''
+
+    def _stop_ai_subtitles(self, *, clear_overlay=True):
+        was_active = self.ai_sub_status in ('starting', 'running')
+        self.ai_sub_mode = 'off'
+        self.ai_sub_status = 'ready' if self.ai_sub_complete else 'idle'
+        if clear_overlay and self.engine and self._last_overlay_ass:
+            try:
+                self.engine.remove_osd_overlay(1)
+            except RuntimeError:
+                pass
+            self._last_overlay_ass = ''
+        if was_active and hasattr(self.app, 'subtitle_stop'):
+            self.app.subtitle_stop()
+
+    def _notify_ai_subtitle_seek(self, target_pos):
+        if (self.current and self.ai_sub_mode != 'off'
+                and not self.ai_sub_complete and self.ai_sub_status in ('starting', 'running')):
+            if hasattr(self.app, 'subtitle_seek'):
+                self.app.subtitle_seek(self.current['id'], target_pos)
+            self._last_sub_hb = time.monotonic()
+
+    def _render_ai_subtitle_frame(self):
+        if not self.engine or self.closed:
+            return
+        if self.ai_sub_mode == 'off' or not self.ai_sub_cues:
+            if self._last_overlay_ass:
+                try:
+                    self.engine.remove_osd_overlay(1)
+                except RuntimeError:
+                    pass
+                self._last_overlay_ass = ''
+            return
+        cue = find_cue_at(self.ai_sub_cues, self.position)
+        cfg = self._ai_sub_config()
+        ass = format_ass_overlay(cue, mode=self.ai_sub_mode, style=cfg.get('style'))
+        if ass == self._last_overlay_ass:
+            return
+        try:
+            if ass:
+                self.engine.set_osd_overlay(1, ass)
+            else:
+                self.engine.remove_osd_overlay(1)
+            self._last_overlay_ass = ass
+        except RuntimeError:
+            pass
+
+    def set_ai_subtitle_mode(self, mode, *, source_lang=None):
+        if mode not in DISPLAY_MODES:
+            return
+        if source_lang is not None:
+            self.ai_sub_lang = source_lang
+        if mode == 'off':
+            self._stop_ai_subtitles(clear_overlay=True)
+            self.status.set('已关闭 AI 实时字幕')
+            return
+        if not self.current:
+            return
+        self.ai_sub_mode = mode
+        mode_labels = {'bilingual': '双语', 'translated': '仅中文', 'original': '仅原文'}
+        # Already complete in cache -> display immediately with 0 inference
+        if self.ai_sub_complete and self.ai_sub_cues and source_lang is None:
+            self._render_ai_subtitle_frame()
+            self.status.set(f'AI 字幕已加载缓存（{mode_labels.get(mode, mode)}）')
+            return
+        if hasattr(self.app, 'subtitle_start'):
+            self.ai_sub_status = 'starting'
+            self._last_sub_hb = time.monotonic()
+            self.app.subtitle_start(self.current['id'], self.position, mode, self.ai_sub_lang)
+            self.status.set(f'正在启动 AI 实时字幕（{mode_labels.get(mode, mode)}）…')
+        else:
+            self.status.set('当前模式暂不支持 AI 实时字幕')
+
+    def on_subtitle_event(self, msg):
+        if self.closed or not isinstance(msg, dict) or not self.current:
+            return
+        if int(msg.get('video_id') or 0) != int(self.current['id']):
+            return
+        cues = msg.get('cues')
+        if isinstance(cues, list):
+            self.ai_sub_cues = cues
+        self.ai_sub_complete = bool(msg.get('complete', self.ai_sub_complete))
+        st = str(msg.get('status') or '')
+        if st:
+            self.ai_sub_status = st
+        if st == 'error':
+            self.ai_sub_mode = 'off'
+            self._render_ai_subtitle_frame()
+            self.status.set('AI 字幕：' + str(msg.get('message') or '启动失败'))
+            return
+        if st == 'ready' and self.ai_sub_mode != 'off':
+            self.status.set(f'AI 字幕就绪（共 {len(self.ai_sub_cues)} 句）')
+        elif st == 'running' and self.ai_sub_mode != 'off' and self.ai_sub_cues:
+            ahead = max(0.0, self.ai_sub_cues[-1]['e'] - self.position)
+            self.status.set(f'AI 实时字幕 · 已缓冲 +{int(round(ahead))}s')
+        self._render_ai_subtitle_frame()
+
     def show_subtitle_menu(self):
         menu = tk.Menu(self, **self._menu_opts)
+        ai_modes = [
+            ('off', '关闭 AI 实时字幕'),
+            ('bilingual', '✨ AI 双语字幕（中 + 原文）'),
+            ('translated', '✨ AI 仅中文字幕'),
+            ('original', '✨ AI 仅原文字幕'),
+        ]
+        for key, label in ai_modes:
+            mark = '✓ ' if self.ai_sub_mode == key else '   '
+            menu.add_command(label=mark + label, command=lambda m=key: self.set_ai_subtitle_mode(m))
+        lang_menu = tk.Menu(menu, **self._menu_opts)
+        for code, lbl in (('auto', '自动检测'), ('en', '英语 (en)'), ('ja', '日语 (ja)'), ('ko', '韩语 (ko)'), ('zh', '中文 (zh)')):
+            mark = '✓ ' if self.ai_sub_lang == code else '   '
+            lang_menu.add_command(
+                label=mark + lbl,
+                command=lambda c=code: self.set_ai_subtitle_mode(
+                    self.ai_sub_mode if self.ai_sub_mode != 'off' else 'bilingual', source_lang=c
+                ),
+            )
+        menu.add_cascade(label='   AI 源语种', menu=lang_menu)
+        menu.add_separator()
         tracks = [t for t in (self.engine.track_list() if self.engine else []) if t.get('type') == 'sub']
         any_sel = any(t.get('selected') for t in tracks)
         menu.add_command(
-            label=('✓ ' if not any_sel else '   ') + '关闭字幕',
-            command=lambda: (self.send('set', 'sid', 'no'), self.status.set('已关闭字幕')),
+            label=('✓ ' if not any_sel else '   ') + '关闭视频内嵌字幕',
+            command=lambda: (self.send('set', 'sid', 'no'), self.status.set('已关闭视频内嵌字幕')),
         )
         if tracks:
             menu.add_separator()
@@ -1160,6 +1321,7 @@ class Player(tk.Toplevel):
     def close(self):
         if self.closed:
             return
+        self._stop_ai_subtitles(clear_overlay=True)
         self.save_progress(force=True)
         if self.current:
             self._notify_app('playback', self.current['id'])

@@ -151,7 +151,7 @@ def catalog_transfer(store, source, target, sid, root, moved):
                             'DELETE FROM videos WHERE source_id=? AND relative_path=? AND missing=1 AND id!=?',
                             (sid, new, row_id),
                         )
-                        for linked in ('thumbnails', 'playback'):
+                        for linked in ('thumbnails', 'playback', 'subtitles'):
                             db.execute(f'UPDATE {linked} SET relative_path=? WHERE video_id=?', (new, row_id))
                         db.execute(
                             'UPDATE videos SET source_id=?,relative_path=?,name=? WHERE id=?',

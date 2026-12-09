@@ -77,7 +77,9 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -159,6 +161,10 @@ public class Player extends Activity {
     private ProgressBar hudBar;
     private TextView speedBanner;
 
+    private LinearLayout subBox;
+    private TextView subTransView;
+    private TextView subOrigView;
+
     private LinearLayout bottomBar;
     private TextView curTimeView;
     private TextView totalTimeView;
@@ -196,6 +202,15 @@ public class Player extends Activity {
     private long loopA = -1, loopB = -1;
     private boolean loopActive;
     private String lastSubtitleText = "";
+
+    private String aiSubMode = "off";
+    private List<SubtitleOverlayHelper.Cue> aiSubCues = Collections.emptyList();
+    private int aiSubSeq;
+    private boolean aiSubComplete;
+    private boolean aiSubActive;
+    private String aiSubStatus = "idle";
+    private String lastSubTop = "";
+    private String lastSubBot = "";
 
     private float startBrightness;
     private int startVolume;
@@ -485,6 +500,7 @@ public class Player extends Activity {
             updateSubtitle();
             ui.postDelayed(hideChrome, 4500);
         }
+        updateSubOverlayLayout();
     }
 
     private void flashLockButton() {
@@ -595,7 +611,9 @@ public class Player extends Activity {
             centerPlayIcon.setKind(playKind);
             miniPlayIcon.setKind(playKind);
             if (chromeVisible && !inPip) updateSubtitle();
-            ui.postDelayed(this, 350);
+            renderAiSubtitle(pos);
+            long interval = (!"off".equals(aiSubMode) && !aiSubCues.isEmpty()) ? 120L : 350L;
+            ui.postDelayed(this, interval);
         }
     };
 
@@ -660,6 +678,7 @@ public class Player extends Activity {
         FrameLayout.LayoutParams lockLp = (FrameLayout.LayoutParams) lockBtn.getLayoutParams();
         lockLp.leftMargin = Math.max(dp(14), insetL + dp(12));
         lockBtn.setLayoutParams(lockLp);
+        updateSubOverlayLayout();
     }
 
     private TextView createPillButton(String text, View.OnClickListener click) {
@@ -758,6 +777,7 @@ public class Player extends Activity {
         buildCenterControls();
         buildLockButton();
         buildHudAndBanner();
+        buildSubtitleOverlay();
         buildBottomBar();
         buildDrawer();
         setupGestures();
@@ -1017,6 +1037,245 @@ public class Player extends Activity {
         stage.addView(speedBanner, bLp);
     }
 
+    private void buildSubtitleOverlay() {
+        subBox = new LinearLayout(this);
+        subBox.setOrientation(LinearLayout.VERTICAL);
+        subBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        subBox.setPadding(dp(12), dp(6), dp(12), dp(6));
+        subBox.setBackground(roundRect(0xB8080C14, 10, 0));
+        subBox.setVisibility(View.GONE);
+        subBox.setClickable(false);
+
+        subTransView = new TextView(this);
+        subTransView.setTextColor(0xFFFFF6D6);
+        subTransView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        subTransView.setTypeface(Typeface.DEFAULT_BOLD);
+        subTransView.setGravity(Gravity.CENTER);
+        subTransView.setShadowLayer(4f, 0f, 1.5f, 0xE6000000);
+        subTransView.setVisibility(View.GONE);
+        subBox.addView(subTransView);
+
+        subOrigView = new TextView(this);
+        subOrigView.setTextColor(0xFFCBD5E1);
+        subOrigView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        subOrigView.setGravity(Gravity.CENTER);
+        subOrigView.setShadowLayer(3f, 0f, 1f, 0xE6000000);
+        subOrigView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        oLp.topMargin = dp(2);
+        subBox.addView(subOrigView, oLp);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        lp.leftMargin = dp(18);
+        lp.rightMargin = dp(18);
+        lp.bottomMargin = dp(94);
+        stage.addView(subBox, lp);
+    }
+
+    private void updateSubOverlayLayout() {
+        if (subBox == null) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) subBox.getLayoutParams();
+        int targetBottom;
+        if (inPip) {
+            targetBottom = dp(6);
+            subTransView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            subOrigView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        } else {
+            targetBottom = (chromeVisible ? dp(94) : dp(18)) + insetB;
+            subTransView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+            subOrigView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        }
+        int side = dp(inPip ? 6 : 18) + Math.max(insetL, insetR);
+        if (lp.bottomMargin != targetBottom || lp.leftMargin != side || lp.rightMargin != side) {
+            lp.bottomMargin = targetBottom;
+            lp.leftMargin = side;
+            lp.rightMargin = side;
+            subBox.setLayoutParams(lp);
+        }
+    }
+
+    private static List<SubtitleOverlayHelper.Cue> parseSubtitleCues(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return Collections.emptyList();
+        List<SubtitleOverlayHelper.Cue> list = new ArrayList<>(arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject obj = arr.optJSONObject(i);
+            if (obj == null) continue;
+            long sMs = Math.round(obj.optDouble("s", 0.0) * 1000.0);
+            long eMs = Math.round(obj.optDouble("e", 0.0) * 1000.0);
+            list.add(new SubtitleOverlayHelper.Cue(sMs, eMs, obj.optString("o", ""), obj.optString("t", "")));
+        }
+        return SubtitleOverlayHelper.sortCues(list);
+    }
+
+    private void renderAiSubtitle(long posMs) {
+        if (subBox == null) return;
+        if ("off".equals(aiSubMode) || aiSubCues.isEmpty()) {
+            if (subBox.getVisibility() != View.GONE) subBox.setVisibility(View.GONE);
+            lastSubTop = "";
+            lastSubBot = "";
+            return;
+        }
+        SubtitleOverlayHelper.Cue cue = SubtitleOverlayHelper.findCueAt(aiSubCues, posMs);
+        String[] lines = SubtitleOverlayHelper.formatLines(cue, aiSubMode);
+        String top = lines[0];
+        String bot = lines[1];
+        if (top.equals(lastSubTop) && bot.equals(lastSubBot)) return;
+        lastSubTop = top;
+        lastSubBot = bot;
+        if (top.isEmpty() && bot.isEmpty()) {
+            subBox.setVisibility(View.GONE);
+            return;
+        }
+        subTransView.setText(top);
+        subTransView.setVisibility(top.isEmpty() ? View.GONE : View.VISIBLE);
+        subOrigView.setText(bot);
+        subOrigView.setVisibility(bot.isEmpty() ? View.GONE : View.VISIBLE);
+        subBox.setVisibility(View.VISIBLE);
+    }
+
+    private void applySubResponse(Object value) {
+        if (!(value instanceof JSONObject)) return;
+        JSONObject obj = (JSONObject) value;
+        aiSubSeq = obj.optInt("seq", aiSubSeq);
+        aiSubComplete = obj.optBoolean("complete", aiSubComplete);
+        aiSubActive = obj.optBoolean("active", aiSubActive);
+        aiSubStatus = obj.optString("status", aiSubStatus);
+        JSONArray cuesArr = obj.optJSONArray("cues");
+        if (cuesArr != null) {
+            aiSubCues = parseSubtitleCues(cuesArr);
+        }
+        String err = obj.optString("error", "");
+        if (!err.isEmpty() && "error".equals(aiSubStatus)) {
+            notice(err);
+        }
+        if (player != null) {
+            renderAiSubtitle(Math.max(0L, player.getTime()));
+        }
+        if (activeDrawer == DRAWER_MORE) {
+            populateMoreDrawer();
+        }
+    }
+
+    private final Runnable subPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isDestroyed() || (!foreground && !inPip) || api == null) return;
+            if ("off".equals(aiSubMode) || aiSubComplete) return;
+            final long gen = videoGeneration;
+            double posSec = player == null ? 0.0 : Math.max(0L, player.getTime()) / 1000.0;
+            String path = "/subtitles/" + id + "?since=" + aiSubSeq + "&pos=" + String.format(Locale.ROOT, "%.1f", posSec);
+            api.getJson(path, v -> {
+                if (gen != videoGeneration || isDestroyed() || "off".equals(aiSubMode)) return;
+                applySubResponse(v);
+                if (!aiSubComplete && !"error".equals(aiSubStatus) && (foreground || inPip)) {
+                    ui.postDelayed(subPollRunnable, 1200L);
+                }
+            }, err -> {
+                if (gen == videoGeneration && !isDestroyed() && !"off".equals(aiSubMode) && (foreground || inPip)) {
+                    ui.postDelayed(subPollRunnable, 2500L);
+                }
+            });
+        }
+    };
+
+    private void scheduleSubPoll() {
+        ui.removeCallbacks(subPollRunnable);
+        if (!"off".equals(aiSubMode) && !aiSubComplete && api != null && (foreground || inPip)) {
+            ui.postDelayed(subPollRunnable, 1200L);
+        }
+    }
+
+    private void stopAiSubtitles(boolean notifyServer) {
+        ui.removeCallbacks(subPollRunnable);
+        boolean wasActive = aiSubActive;
+        aiSubMode = "off";
+        aiSubActive = false;
+        aiSubStatus = "idle";
+        lastSubTop = "";
+        lastSubBot = "";
+        if (subBox != null) subBox.setVisibility(View.GONE);
+        if (notifyServer && wasActive && api != null) {
+            api.sendFireAndForget(LibraryApi.args("op", "sub_stop", "id", id));
+        }
+    }
+
+    private void resetAiSubtitles(boolean notifyServer) {
+        stopAiSubtitles(notifyServer);
+        aiSubCues = Collections.emptyList();
+        aiSubSeq = 0;
+        aiSubComplete = false;
+    }
+
+    private void setAiSubMode(String mode) {
+        String next = (mode == null || mode.isEmpty()) ? "off" : mode;
+        if ("off".equals(next)) {
+            stopAiSubtitles(true);
+            showTempHud("已关闭 AI 字幕", null, 800);
+            if (activeDrawer == DRAWER_MORE) populateMoreDrawer();
+            return;
+        }
+        aiSubMode = next;
+        lastSubTop = "";
+        lastSubBot = "";
+        if (aiSubComplete && !aiSubCues.isEmpty()) {
+            if (player != null) renderAiSubtitle(Math.max(0L, player.getTime()));
+            showTempHud("AI 字幕：" + aiSubModeLabel(next), "使用本地缓存", 900);
+            if (activeDrawer == DRAWER_MORE) populateMoreDrawer();
+            return;
+        }
+        if (api == null) {
+            notice("尚未连接电脑端资料库");
+            return;
+        }
+        double posSec = player == null ? 0.0 : Math.max(0L, player.getTime()) / 1000.0;
+        aiSubStatus = "starting";
+        if (activeDrawer == DRAWER_MORE) populateMoreDrawer();
+        final long gen = videoGeneration;
+        JSONObject data = LibraryApi.args("op", "sub_start", "id", id, "position", posSec, "mode", next);
+        api.send(data, v -> {
+            if (gen != videoGeneration || isDestroyed() || "off".equals(aiSubMode)) return;
+            applySubResponse(v);
+            showTempHud("AI 字幕：" + aiSubModeLabel(next), aiSubComplete ? "使用本地缓存" : "电脑端实时识别中…", 1100);
+            scheduleSubPoll();
+        }, err -> {
+            if (gen != videoGeneration || isDestroyed()) return;
+            aiSubMode = "off";
+            aiSubActive = false;
+            aiSubStatus = "idle";
+            if (subBox != null) subBox.setVisibility(View.GONE);
+            notice(err);
+            if (activeDrawer == DRAWER_MORE) populateMoreDrawer();
+        });
+    }
+
+    private void notifySubSeek(long targetMs) {
+        if ("off".equals(aiSubMode) || aiSubComplete || api == null) return;
+        sync("sub_seek", null, "position", Math.max(0L, targetMs) / 1000.0);
+        scheduleSubPoll();
+    }
+
+    private static String aiSubModeLabel(String mode) {
+        if ("bilingual".equals(mode)) return "双语";
+        if ("translated".equals(mode)) return "仅中文";
+        if ("original".equals(mode)) return "仅原文";
+        return "关闭";
+    }
+
+    private String aiSubStatusBadge() {
+        if ("off".equals(aiSubMode)) {
+            return aiSubComplete ? "有缓存" : "已关闭";
+        }
+        if (aiSubComplete) return aiSubModeLabel(aiSubMode) + " · 已缓存";
+        if ("starting".equals(aiSubStatus) || "running".equals(aiSubStatus)) {
+            return aiSubModeLabel(aiSubMode) + " · 识别中";
+        }
+        if ("error".equals(aiSubStatus)) return "出错";
+        return aiSubModeLabel(aiSubMode);
+    }
+
     private void buildBottomBar() {
         bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.VERTICAL);
@@ -1061,7 +1320,9 @@ public class Player extends Activity {
             @Override
             public void onStopTrackingTouch(SeekBar s) {
                 if (player != null && player.isSeekable() && player.getLength() > 0) {
-                    player.setTime(player.getLength() * s.getProgress() / 10000L);
+                    long targetMs = player.getLength() * s.getProgress() / 10000L;
+                    player.setTime(targetMs);
+                    notifySubSeek(targetMs);
                 }
                 dragging = false;
                 hideHud();
@@ -1518,6 +1779,35 @@ public class Player extends Activity {
         abWrapLp.bottomMargin = dp(10);
         drawerBody.addView(abRow, abWrapLp);
 
+        // AI Real-time Subtitles Controls
+        addDrawerItem("✨ AI 实时字幕与翻译", aiSubStatusBadge(), !"off".equals(aiSubMode), () -> {
+            setAiSubMode("off".equals(aiSubMode) ? "bilingual" : "off");
+        });
+        LinearLayout subRow = new LinearLayout(this);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        String[][] subModes = {
+                {"off", "关闭"},
+                {"bilingual", "双语"},
+                {"translated", "仅中文"},
+                {"original", "仅原文"},
+        };
+        for (int i = 0; i < subModes.length; i++) {
+            final String mKey = subModes[i][0];
+            boolean sel = mKey.equals(aiSubMode);
+            TextView pill = createPillButton(subModes[i][1], v -> setAiSubMode(mKey));
+            if (sel) {
+                pill.setTextColor(ACCENT);
+                pill.setBackground(withRipple(roundRect(0x337386FF, 16, 0x887386FF)));
+            }
+            LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) sLp.leftMargin = dp(6);
+            subRow.addView(pill, sLp);
+        }
+        LinearLayout.LayoutParams subWrapLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subWrapLp.bottomMargin = dp(10);
+        drawerBody.addView(subRow, subWrapLp);
+
         if (Build.VERSION.SDK_INT >= 26) {
             addDrawerItem("画中画小窗播放", "PiP", false, () -> {
                 closeDrawer();
@@ -1741,7 +2031,10 @@ public class Player extends Activity {
             }
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 if (gestureMode == GESTURE_SEEK) {
-                    if (player != null && player.isSeekable()) player.setTime(seekTargetPos);
+                    if (player != null && player.isSeekable()) {
+                        player.setTime(seekTargetPos);
+                        notifySubSeek(seekTargetPos);
+                    }
                     dragging = false;
                     hideHud();
                     if (chromeVisible) {
@@ -1899,7 +2192,9 @@ public class Player extends Activity {
 
     private void jump(long delta) {
         if (player != null && player.isSeekable() && player.getLength() > 0) {
-            player.setTime(Math.max(0, Math.min(player.getLength(), player.getTime() + delta)));
+            long target = Math.max(0, Math.min(player.getLength(), player.getTime() + delta));
+            player.setTime(target);
+            notifySubSeek(target);
         }
     }
 
@@ -1914,6 +2209,7 @@ public class Player extends Activity {
         if (next == null || next.optLong("id") == id) return;
         savePosition(true, false);
         clearLoop();
+        resetAiSubtitles(true);
         lastSavedPosMs = -1;
         videoGeneration++;
         info = null;
@@ -2247,6 +2543,7 @@ public class Player extends Activity {
             setChrome(true);
             stage.post(this::resize);
         }
+        updateSubOverlayLayout();
     }
 
     @Override
@@ -2280,6 +2577,7 @@ public class Player extends Activity {
             ui.removeCallbacks(tick);
             ui.post(tick);
         }
+        scheduleSubPoll();
     }
 
     @Override
@@ -2291,6 +2589,7 @@ public class Player extends Activity {
         savePosition(true, true);
         if (!pipActive) {
             ui.removeCallbacks(tick);
+            ui.removeCallbacks(subPollRunnable);
             setKeepScreenOn(false);
             if (player != null && player.isPlaying()) {
                 player.pause();
@@ -2305,6 +2604,7 @@ public class Player extends Activity {
         if (inPip || !foreground) {
             savePosition(true, true);
             ui.removeCallbacks(tick);
+            ui.removeCallbacks(subPollRunnable);
             setKeepScreenOn(false);
             setNoisyReceiver(false);
             if (player != null && player.isPlaying()) {
@@ -2326,6 +2626,7 @@ public class Player extends Activity {
         ui.removeCallbacks(hideLockOnly);
         ui.removeCallbacks(hideHudTask);
         ui.removeCallbacks(unlockOrientationTask);
+        resetAiSubtitles(true);
         if (activeDialog != null && activeDialog.isShowing()) {
             activeDialog.dismiss();
             activeDialog = null;

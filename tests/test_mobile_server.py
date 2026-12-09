@@ -391,6 +391,113 @@ class MobileServerTests(unittest.TestCase):
         finally:
             pool.close_all()
 
+    def test_mobile_subtitle_rpc_permission_gate_polling_and_export(self):
+        import subprocess
+        import time
+        from xueji.subtitle_backends import MockAsrBackend, MockTranslator
+        from xueji.subtitles import SubtitleService
+        from xueji.thumbnails import find_ffmpeg
+
+        talk = self.src / 'Course' / 'talk.mp4'
+        subprocess.run(
+            [
+                str(find_ffmpeg()), '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=5',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000',
+                '-t', '3', '-c:v', 'mpeg4', '-c:a', 'aac', '-shortest', str(talk),
+            ],
+            check=True,
+            capture_output=True,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        st_t = talk.stat()
+        store = Store(self.db_path)
+        try:
+            store.apply_scan(self.sid, [
+                ScanEntry('Course/lesson.mkv', self.clip.stat().st_size, self.clip.stat().st_mtime, 120.0, 1920, 1080),
+                ScanEntry('Course/empty.mp4', 0, self.empty_clip.stat().st_mtime, 120.0, 1280, 720),
+                ScanEntry('Course/talk.mp4', st_t.st_size, st_t.st_mtime, 3.0, 160, 90),
+            ])
+            talk_vid = {v['name']: v['id'] for v in store.videos()}['talk.mp4']
+        finally:
+            store.close()
+
+        svc = SubtitleService(
+            self.db_path,
+            asr_factory=lambda _cfg: MockAsrBackend(delay_sec=0.01),
+            translator_factory=lambda _cfg: MockTranslator(delay_sec=0.01),
+        )
+        self.server.subtitle_service = svc
+        cookie = {'Cookie': f'session={self.server.token}'}
+        try:
+            # Player page exposes AI subtitle UI hooks
+            st, _, play_html = self.request('GET', f'/play/{talk_vid}', headers=cookie)
+            self.assertEqual(st, 200)
+            self.assertIn(b'id="aiSubBox"', play_html)
+            self.assertIn(b'id="subBarBtn"', play_html)
+
+            # Default disabled -> sub_status reflects off, sub_start blocked
+            st, sst = self.api({'op': 'sub_status', 'id': talk_vid})
+            self.assertEqual(st, 200)
+            self.assertFalse(sst['enabled'])
+            self.assertFalse(sst['allow_mobile'])
+
+            st, err1 = self.api({'op': 'sub_start', 'id': talk_vid, 'position': 0.0, 'mode': 'bilingual'})
+            self.assertEqual(st, 400)
+            self.assertIn('未开启', err1['error'])
+
+            # Global enabled without mobile permission -> still blocked
+            svc.save_config({'enabled': True, 'allow_mobile': False})
+            st, err2 = self.api({'op': 'sub_start', 'id': talk_vid, 'position': 0.0, 'mode': 'bilingual'})
+            self.assertEqual(st, 400)
+            self.assertIn('手机', err2['error'])
+
+            # Enable mobile permission -> sub_start + GET /subtitles/<id> polling completes
+            svc.save_config({'enabled': True, 'allow_mobile': True})
+            st, started = self.api({'op': 'sub_start', 'id': talk_vid, 'position': 0.0, 'mode': 'bilingual'})
+            self.assertEqual(st, 200)
+            self.assertEqual(started['video_id'], talk_vid)
+
+            st, seek_res = self.api({'op': 'sub_seek', 'id': talk_vid, 'position': 0.5})
+            self.assertEqual(st, 200)
+            self.assertTrue(seek_res['ok'])
+
+            deadline = time.monotonic() + 8.0
+            snap = None
+            while time.monotonic() < deadline:
+                st, _, raw = self.request('GET', f'/subtitles/{talk_vid}?since=0&pos=0.5', headers=cookie)
+                self.assertEqual(st, 200)
+                snap = json.loads(raw.decode('utf-8'))
+                if snap.get('complete'):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(snap and snap['complete'], snap)
+            self.assertGreater(len(snap['cues']), 0)
+
+            # Export SRT & VTT + HEAD
+            st, hdrs, srt_raw = self.request('GET', f'/subtitles/{talk_vid}.srt?mode=bilingual', headers=cookie)
+            self.assertEqual(st, 200)
+            self.assertTrue(srt_raw.startswith(b'\xef\xbb\xbf'))
+            self.assertIn('[译]', srt_raw.decode('utf-8-sig'))
+            self.assertIn('attachment;', hdrs.get('Content-Disposition', ''))
+
+            st, hdrs_h, head_body = self.request('HEAD', f'/subtitles/{talk_vid}.srt', headers=cookie)
+            self.assertEqual(st, 200)
+            self.assertEqual(head_body, b'')
+            self.assertGreater(int(hdrs_h.get('Content-Length', 0)), 0)
+
+            st, _, vtt_raw = self.request('GET', f'/subtitles/{talk_vid}.vtt?mode=original', headers=cookie)
+            self.assertEqual(st, 200)
+            self.assertTrue(vtt_raw.decode('utf-8').startswith('WEBVTT'))
+
+            # Stop live session
+            st, stopped = self.api({'op': 'sub_stop', 'id': talk_vid})
+            self.assertEqual(st, 200)
+            self.assertTrue(stopped['ok'])
+        finally:
+            self.server.subtitle_service = None
+            svc.shutdown()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -865,6 +865,10 @@ public class Main extends Activity {
                     download(uri);
                     return true;
                 }
+                if (uri.getPath() != null && uri.getPath().matches("/subtitles/[0-9]+\\.(srt|vtt)")) {
+                    downloadSubtitle(uri);
+                    return true;
+                }
                 return false;
             }
 
@@ -939,6 +943,34 @@ public class Main extends Activity {
             toast("正在保存到手机下载目录");
         } catch (RuntimeException e) {
             toast("无法开始下载，请检查手机存储和下载管理器。");
+        }
+    }
+
+    private void downloadSubtitle(Uri link) {
+        String cookie = CookieManager.getInstance().getCookie(origin);
+        if (cookie == null || cookie.isEmpty()) {
+            toast("配对状态已失效，请重新连接电脑");
+            return;
+        }
+        String path = link.getEncodedPath();
+        if (path == null || path.isEmpty()) return;
+        String query = link.getEncodedQuery();
+        Uri target = Uri.parse(origin + path + (query != null && !query.isEmpty() ? "?" + query : ""));
+        String last = link.getLastPathSegment();
+        String base = (last == null || last.isEmpty()) ? "subtitle.srt" : last.replaceAll("[^A-Za-z0-9._-]", "_");
+        String fileName = System.currentTimeMillis() + "-" + base;
+        boolean isVtt = base.toLowerCase(Locale.ROOT).endsWith(".vtt");
+        try {
+            DownloadManager.Request request = new DownloadManager.Request(target);
+            request.addRequestHeader("Cookie", cookie);
+            request.setMimeType(isVtt ? "text/vtt" : "text/plain");
+            request.setTitle(base);
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(request);
+            toast("正在保存字幕到手机下载目录");
+        } catch (RuntimeException e) {
+            toast("无法下载字幕，请检查手机存储和下载管理器。");
         }
     }
 

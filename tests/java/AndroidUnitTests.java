@@ -9,6 +9,7 @@ import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -66,6 +67,50 @@ public final class AndroidUnitTests {
         assertEquals("1.25×", UiUtils.formatSpeed(1.25f), "1.25x");
         assertEquals("1.5×", UiUtils.formatSpeed(1.5f), "1.5x");
         assertEquals("2.0×", UiUtils.formatSpeed(2.0f), "2x");
+    }
+
+    private static void testSubtitleOverlayHelper() {
+        List<SubtitleOverlayHelper.Cue> raw = Arrays.asList(
+                new SubtitleOverlayHelper.Cue(5000, 8000, "Second line", "第二句"),
+                new SubtitleOverlayHelper.Cue(1000, 4500, "Outer long cue", "外层长句"),
+                new SubtitleOverlayHelper.Cue(2000, 3000, "Inner cue", "内层短句"),
+                new SubtitleOverlayHelper.Cue(9000, 10000, "中文原句", "中文原句")
+        );
+        List<SubtitleOverlayHelper.Cue> sorted = SubtitleOverlayHelper.sortCues(raw);
+        assertEquals(1000L, sorted.get(0).startMs, "sorted first");
+        assertEquals(2000L, sorted.get(1).startMs, "sorted second");
+        assertEquals(5000L, sorted.get(2).startMs, "sorted third");
+        assertEquals(9000L, sorted.get(3).startMs, "sorted fourth");
+
+        assertEquals(null, SubtitleOverlayHelper.findCueAt(sorted, 500), "before first");
+        assertEquals("外层长句", SubtitleOverlayHelper.findCueAt(sorted, 1000).trans, "exact start");
+        assertEquals("内层短句", SubtitleOverlayHelper.findCueAt(sorted, 2500).trans, "overlapping inner");
+        assertEquals("外层长句", SubtitleOverlayHelper.findCueAt(sorted, 4000).trans, "after inner resumes outer");
+        assertEquals(null, SubtitleOverlayHelper.findCueAt(sorted, 4800), "gap between cues");
+        assertEquals("第二句", SubtitleOverlayHelper.findCueAt(sorted, 8000).trans, "exact end");
+        assertEquals(null, SubtitleOverlayHelper.findCueAt(sorted, 12000), "after last");
+
+        SubtitleOverlayHelper.Cue c = sorted.get(2);
+        String[] off = SubtitleOverlayHelper.formatLines(c, "off");
+        assertEquals("", off[0], "off top");
+        assertEquals("", off[1], "off bot");
+
+        String[] bi = SubtitleOverlayHelper.formatLines(c, "bilingual");
+        assertEquals("第二句", bi[0], "bilingual top");
+        assertEquals("Second line", bi[1], "bilingual bot");
+
+        String[] trOnly = SubtitleOverlayHelper.formatLines(c, "translated");
+        assertEquals("第二句", trOnly[0], "translated top");
+        assertEquals("", trOnly[1], "translated bot");
+
+        String[] origOnly = SubtitleOverlayHelper.formatLines(c, "original");
+        assertEquals("Second line", origOnly[0], "original top");
+        assertEquals("", origOnly[1], "original bot");
+
+        // Identical orig & trans dedups bottom line
+        String[] same = SubtitleOverlayHelper.formatLines(sorted.get(3), "bilingual");
+        assertEquals("中文原句", same[0], "same top");
+        assertEquals("", same[1], "same dedup bot");
     }
 
     private static final class MockHttpConn extends HttpURLConnection {
@@ -214,6 +259,7 @@ public final class AndroidUnitTests {
         testNormalizeLanAddress();
         testSafeDownloadName();
         testUiFormatting();
+        testSubtitleOverlayHelper();
         testRangeClientInMemory();
         System.out.println("AndroidUnitTests OK (" + passed + " assertions passed)");
     }

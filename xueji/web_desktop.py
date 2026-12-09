@@ -33,6 +33,7 @@ from .prefs import load_prefs, record_recent_played, safe_int, save_prefs
 from .recycle import remove_candidate
 from .scanner import ScanCancelled, VIDEO_EXTENSIONS, scan
 from .store import STATES, Store
+from .subtitles import SubtitleService
 from .thumbnails import run_thumbnail_batch
 from .win32_ui import ProcessJob, apply_webview_titlebar_dark
 
@@ -178,6 +179,17 @@ class PlayerClient:
             payload['playlist_ids'] = [int(x) for x in playlist_ids[:500]]
         self._send(payload)
 
+    def send_subtitle_event(self, payload):
+        """Forward subtitle updates to an already-running worker process without spawning a new one."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return
+            try:
+                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+                self._proc.stdin.flush()
+            except OSError:
+                pass
+
     def close_window(self, *, wait=True, timeout=2.0):
         proc = None
         with self._lock:
@@ -223,9 +235,10 @@ def _import_share_module():
 class EmbeddedShareManager:
     """Manages an embedded LAN companion HTTP server + UDP discovery beacon bound to the active catalog DB."""
 
-    def __init__(self, db_path, *, on_change=None):
+    def __init__(self, db_path, *, on_change=None, subtitle_service=None):
         self.db_path = Path(db_path)
         self.on_change = on_change
+        self.subtitle_service = subtitle_service
         self._lock = threading.Lock()
         self._server = None
         self._thread = None
@@ -314,10 +327,13 @@ class EmbeddedShareManager:
             }
             if self.on_change is not None:
                 create_kwargs['on_change'] = self.on_change
+            if self.subtitle_service is not None:
+                create_kwargs['subtitle_service'] = self.subtitle_service
             try:
                 srv = share_mod.create_server_preferred(chosen_host, self.db_path, **create_kwargs)
             except TypeError:
                 create_kwargs.pop('on_change', None)
+                create_kwargs.pop('subtitle_service', None)
                 srv = share_mod.create_server_preferred(chosen_host, self.db_path, **create_kwargs)
             try:
                 actual_host, actual_port = srv.server_address
@@ -397,7 +413,10 @@ class DesktopController:
         self.on_push = on_push
         self.pool = StorePool(self.db_path)
         self.player = PlayerClient(self.db_path, on_event=self._on_player_event)
-        self.share_manager = EmbeddedShareManager(self.db_path, on_change=self._on_share_change)
+        self.subtitles = SubtitleService(self.db_path, on_live_event=self._on_subtitle_live_event)
+        self.share_manager = EmbeddedShareManager(
+            self.db_path, on_change=self._on_share_change, subtitle_service=self.subtitles
+        )
         self._scan_lock = threading.Lock()
         self._scan_state = {'running': False}
         self._scan_cancel = threading.Event()
@@ -408,8 +427,36 @@ class DesktopController:
         self._thumb_thread = None
         self._handlers = self._build_dispatch_table()
 
+    def _on_subtitle_live_event(self, payload):
+        self.player.send_subtitle_event(payload)
+
     def _on_player_event(self, event):
         if not isinstance(event, dict):
+            return
+        if event.get('event') == 'sub_cmd':
+            action = event.get('action')
+            try:
+                if action == 'start':
+                    self.subtitles.start_live(
+                        int(event['video_id']),
+                        position=float(event.get('position') or 0.0),
+                        display_mode=event.get('mode') or 'bilingual',
+                        source_lang=event.get('source_lang') or 'auto',
+                        owner='pc',
+                    )
+                elif action == 'seek':
+                    self.subtitles.seek_live(int(event['video_id']), float(event.get('position') or 0.0))
+                elif action == 'heartbeat':
+                    self.subtitles.heartbeat_live(int(event['video_id']), float(event.get('position') or 0.0))
+                elif action == 'stop':
+                    self.subtitles.stop_live()
+            except Exception as exc:
+                self.player.send_subtitle_event({
+                    'cmd': 'sub_append',
+                    'video_id': event.get('video_id'),
+                    'status': 'error',
+                    'message': str(exc),
+                })
             return
         if event.get('event') == 'changed':
             self.pool.invalidate_covers()
@@ -501,6 +548,37 @@ class DesktopController:
             return self.share_manager.set_file_ops(bool(p.get('allow_file_ops')))
         if op == 'share_regenerate_pin':
             return self.share_manager.regenerate_pin()
+        if op == 'subtitle_status':
+            vid = int(p['video_id']) if p.get('video_id') not in (None, '') else None
+            return self.subtitles.status(video_id=vid)
+        if op == 'subtitle_hardware':
+            return self.subtitles.hardware_info()
+        if op == 'subtitle_save_config':
+            return {'config': self.subtitles.save_config(p.get('config', {}))}
+        if op == 'subtitle_unload':
+            return self.subtitles.unload_models()
+        if op == 'subtitle_pregen_start':
+            return self.subtitles.start_pregen(
+                p.get('ids', []),
+                source_lang=p.get('source_lang'),
+                target_lang=p.get('target_lang'),
+                force=bool(p.get('force')),
+            )
+        if op == 'subtitle_pregen_status':
+            return self.subtitles.pregen_status()
+        if op == 'subtitle_pregen_cancel':
+            return self.subtitles.cancel_pregen()
+        if op == 'subtitle_clear_cache':
+            vid = int(p['video_id']) if p.get('video_id') not in (None, '') else None
+            return self.subtitles.clear_cache(video_id=vid)
+        if op == 'subtitle_export_text':
+            return {
+                'text': self.subtitles.export_text(
+                    int(p['id']),
+                    fmt=p.get('fmt', 'srt'),
+                    mode=p.get('mode', 'bilingual'),
+                )
+            }
 
         handler = self._handlers.get(op)
         if handler is None:
@@ -991,6 +1069,18 @@ class DesktopController:
         v['markers'] = store.markers(vid)
         v['milk'] = store.video_milk_counts(vid)
         v['collection_ids'] = store.video_collection_ids(vid)
+        sub_cfg = self.subtitles.get_config()
+        cached_sub = store.subtitle_cache_any(vid, target_lang=sub_cfg['target_lang'])
+        v['subtitle_cache'] = (
+            {
+                'cached': True,
+                'complete': cached_sub['complete'],
+                'cue_count': len(cached_sub['cues']),
+                'detected_lang': cached_sub.get('detected_lang', ''),
+            }
+            if cached_sub is not None
+            else {'cached': False, 'complete': False, 'cue_count': 0, 'detected_lang': ''}
+        )
         v.pop('root', None)
         return v
 
@@ -1177,10 +1267,20 @@ class DesktopController:
                 pass
         if close_player:
             self.player.close_window(wait=True, timeout=min(timeout, 2.5))
+        try:
+            self.subtitles.stop_live()
+            self.subtitles.cancel_pregen()
+            self.subtitles.unload_models()
+        except Exception:
+            pass
         self.pool.close_all()
 
     def shutdown(self):
         self.quiesce_workers(stop_share=True, close_player=False, timeout=4.0)
+        try:
+            self.subtitles.shutdown()
+        except Exception:
+            pass
         self.player.shutdown()
 
 
@@ -1399,6 +1499,48 @@ class DesktopBridge:
         if res and len(res) > 0:
             return str(res[0])
         return None
+
+    def pick_model_file(self, title='选择本地 GGUF 翻译模型'):
+        import webview
+        if not self.window:
+            return None
+        res = self.window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            file_types=('GGUF 模型 (*.gguf)', '所有文件 (*.*)'),
+        )
+        if res and len(res) > 0:
+            return str(res[0])
+        return None
+
+    def export_subtitle(self, video_id, fmt='srt', mode='bilingual'):
+        import webview
+        if not self.window:
+            return {'cancelled': True}
+        ext = 'vtt' if str(fmt).lower() == 'vtt' else 'srt'
+        store = self.controller._open_store()
+        try:
+            video = store.video(int(video_id))
+            stem = Path(video['name']).stem or f'video-{video_id}'
+            text = self.controller.subtitles.export_text(int(video_id), fmt=ext, mode=mode)
+            res = self.window.create_file_dialog(
+                webview.FileDialog.SAVE,
+                save_filename=f'{stem}.{ext}',
+                file_types=(f'字幕文件 (*.{ext})',),
+            )
+            if not res:
+                return {'cancelled': True}
+            dest = Path(res[0] if isinstance(res, (list, tuple)) else str(res))
+            if dest.suffix.lower() != f'.{ext}':
+                dest = dest.with_suffix(f'.{ext}')
+            if store.is_source_location(dest):
+                return {'error': '资料源目录只读，请将字幕导出到所有资料源目录之外。'}
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding='utf-8-sig' if ext == 'srt' else 'utf-8')
+            return {'ok': True, 'path': str(dest)}
+        except Exception as exc:
+            return {'error': str(exc)}
+        finally:
+            store.close(checkpoint=False)
 
     def relink_video(self, video_id):
         import webview

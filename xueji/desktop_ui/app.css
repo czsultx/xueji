@@ -738,6 +738,26 @@ button { cursor: pointer; }
 /* Quick date chips inside Milk modal */
 .quick-date-row { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 
+/* AI Subtitles settings & drawer pills */
+.sidebar-footer { flex-wrap: wrap; }
+.sub-dot-live {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+  display: none; margin-left: auto;
+}
+.sub-dot-live.on { display: inline-block; }
+.sub-hw-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+  padding: 12px 14px; font-size: 12.5px; line-height: 1.7; margin-bottom: 14px; color: var(--text-2);
+}
+.sub-hw-card b { color: var(--text); }
+.sub-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.sub-pill {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+  padding: 4px 10px; border-radius: 999px; background: var(--surface-2);
+  border: 1px solid var(--border); color: var(--muted); margin-bottom: 8px;
+}
+.sub-pill.ok { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 600; }
+
 @media (max-width: 1120px) {
   .kpi-grid { grid-template-columns: repeat(2, 1fr); }
   .analytics-grid { grid-template-columns: 1fr; }
