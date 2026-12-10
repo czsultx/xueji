@@ -3,9 +3,11 @@ from datetime import datetime
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import tempfile
 import tkinter as tk
 from types import SimpleNamespace
@@ -201,11 +203,24 @@ class WebDesktopTests(unittest.TestCase):
         self.assertIn('SORT_OPTIONS', html)
         self.assertIsNone(re.search(r'\b(prompt|confirm|alert)\s*\(', html))
 
-        js = (ROOT / 'xueji' / 'desktop_ui' / 'app.js').read_text(encoding='utf-8')
+        ui_dir = ROOT / 'xueji' / 'desktop_ui'
+        js = '\n'.join(
+            p.read_text(encoding='utf-8')
+            for p in [ui_dir / 'app.js', *sorted((ui_dir / 'modules').glob('*.js'))]
+        )
         self.assertIn('IntersectionObserver', js)
         self.assertIn('collection_reorder', js)
         self.assertIn('share_start', js)
         self.assertIn('set_theme', js)
+        self.assertIn('PAGE_SIZE', js)
+
+        st_mod, _, mod_bytes = self.request('GET', '/modules/core.js')
+        self.assertEqual(st_mod, 200)
+        self.assertIn('export async function api', mod_bytes.decode('utf-8'))
+        st_bad, _, _ = self.request('GET', '/modules/../app.js')
+        self.assertEqual(st_bad, 404)
+        st_miss, _, _ = self.request('GET', '/modules/nonexistent.js')
+        self.assertEqual(st_miss, 404)
 
     def test_continue_watching_collection_reorder_milk_backfill_and_share_lifecycle(self):
         # Record playback progress on vid1 (in progress) and vid2 (finished)
@@ -454,6 +469,29 @@ class WebDesktopTests(unittest.TestCase):
             res_bad = bridge.relink_video(self.vid1)
             self.assertIn('error', res_bad)
 
+            # Valid relink with unchanged size+mtime preserves cached thumbnail and playback
+            st_c2 = self.clip2.stat()
+            moved2 = self.src / 'Unit1' / 'hd_relocated.mp4'
+            moved2.write_bytes(self.clip2.read_bytes())
+            os.utime(moved2, ns=(st_c2.st_atime_ns, st_c2.st_mtime_ns))
+            s_rel = Store(self.db_path)
+            try:
+                v2_row = s_rel.video(self.vid2)
+                thumb_bytes = _sample_thumb()
+                s_rel.set_thumbnail(v2_row, thumb_bytes)
+                s_rel.save_playback(v2_row, 10.0, 60.0)
+            finally:
+                s_rel.close()
+            bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: [str(moved2)])
+            res_same = bridge.relink_video(self.vid2)
+            self.assertTrue(res_same.get('ok'))
+            s_chk = Store(self.db_path)
+            try:
+                self.assertEqual(s_chk.thumbnail(self.vid2), thumb_bytes)
+                self.assertEqual(s_chk.playback(self.vid2)['relative_path'], 'Unit1/hd_relocated.mp4')
+            finally:
+                s_chk.close()
+
             # Valid relink succeeds
             bridge.window = SimpleNamespace(create_file_dialog=lambda *a, **k: [str(moved)])
             res_ok = bridge.relink_video(self.vid1)
@@ -472,6 +510,60 @@ class WebDesktopTests(unittest.TestCase):
                 rst = bridge.restore_backup()
             self.assertTrue(rst.get('ok'))
             qmock.assert_called_once()
+
+    def test_paginated_list_webp_mime_and_share_change_throttling(self):
+        from xueji.thumbnails import extract_frame, find_ffmpeg
+
+        # Server pagination on desktop /api list
+        st, page1 = self.api('list', {'limit': 1, 'offset': 0})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(page1['videos']), 1)
+        self.assertEqual(page1['total_videos'], 2)
+        self.assertTrue(page1['has_more'])
+
+        st, page2 = self.api('list', {'limit': 1, 'offset': 1})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(page2['videos']), 1)
+        self.assertFalse(page2['has_more'])
+        self.assertEqual(page2['folders'], [])
+
+        # WebP cover MIME type served on /cover/<id>
+        sample = self.base / 'sample_webp.mp4'
+        subprocess.run(
+            [str(find_ffmpeg()), '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
+             'testsrc=size=320x180:rate=10', '-t', '1', '-c:v', 'mpeg4', '-y', str(sample)],
+            check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        webp = extract_frame(sample)
+        store = Store(self.db_path)
+        try:
+            store.set_thumbnail(store.video(self.vid1), webp)
+        finally:
+            store.close()
+        self.controller.pool.invalidate_covers(self.vid1)
+        st_c, hdrs_c, body_c = self.request('GET', f'/cover/{self.vid1}')
+        self.assertEqual(st_c, 200)
+        self.assertEqual(hdrs_c.get('Content-Type'), 'image/webp')
+        self.assertEqual(body_c, webp)
+
+        # _on_share_change: cover invalidates targeted cover; progress is throttled within 15s; like keeps cover cache
+        pushed = []
+        self.controller.on_push = pushed.append
+        try:
+            self.controller.pool.get_cover(self.vid1)
+            self.controller._on_share_change('like', self.vid1)
+            self.controller._on_share_change('progress', self.vid1)
+            self.controller._on_share_change('progress', self.vid1)
+            self.assertEqual(len(pushed), 2)
+            self.assertIn(self.vid1, self.controller.pool._cover_cache)
+
+            self.controller._on_share_change('cover', self.vid1)
+            self.assertEqual(len(pushed), 3)
+            self.assertEqual(pushed[-1]['kind'], 'cover')
+            self.assertEqual(pushed[-1]['video_id'], self.vid1)
+            self.assertNotIn(self.vid1, self.controller.pool._cover_cache)
+        finally:
+            self.controller.on_push = None
 
 
 if __name__ == '__main__':

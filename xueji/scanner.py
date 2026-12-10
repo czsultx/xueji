@@ -150,12 +150,13 @@ def scan(root, cancelled=lambda: False, progress=lambda count: None, cached_medi
                 path_str, rel, size, mod = item
                 return media_entry(path_str, rel, size, mod)
 
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            pool = ThreadPoolExecutor(max_workers=workers)
+            aborted = False
+            try:
                 futures = [pool.submit(_probe, item) for item in uncached]
                 for fut in as_completed(futures):
                     if cancelled():
-                        for f in futures:
-                            f.cancel()
+                        aborted = True
                         raise ScanCancelled('已取消扫描，原存档保持不变。')
                     entry_obj = fut.result()
                     if entry_obj is not None:
@@ -164,6 +165,11 @@ def scan(root, cancelled=lambda: False, progress=lambda count: None, cached_medi
                     if len(result) % 25 == 0 or now - last_report >= 0.25:
                         progress(len(result))
                         last_report = now
+            except BaseException:
+                aborted = True
+                raise
+            finally:
+                pool.shutdown(wait=not aborted, cancel_futures=aborted)
     if cancelled():
         raise ScanCancelled('已取消扫描，原存档保持不变。')
     if not root.is_dir():

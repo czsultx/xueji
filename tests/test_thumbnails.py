@@ -69,7 +69,11 @@ class ThumbnailTests(unittest.TestCase):
         self.assertIsNotNone(importlib.util.find_spec('xueji.thumbnails'))
 
     def test_extract_real_frame_preserves_original_and_caches_offline(self):
-        from xueji.thumbnails import extract_frame, find_ffmpeg, validate_png, ThumbnailCancelled
+        from xueji.thumbnails import (
+            extract_frame, find_ffmpeg, is_png, is_webp,
+            thumbnail_mime, to_tk_png, validate_png, validate_thumbnail,
+            validate_webp, ThumbnailCancelled,
+        )
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             source = base / 'videos'
@@ -79,8 +83,21 @@ class ThumbnailTests(unittest.TestCase):
                             'testsrc=size=320x180:rate=10', '-t', '1', '-c:v', 'mpeg4', str(video)],
                            check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
             original = (hashlib.sha256(video.read_bytes()).hexdigest(), video.stat().st_mtime_ns)
-            png = extract_frame(video)
-            validate_png(png)
+            webp = extract_frame(video)
+            self.assertTrue(is_webp(webp))
+            validate_webp(webp)
+            validate_thumbnail(webp)
+            self.assertEqual(thumbnail_mime(webp), 'image/webp')
+
+            tk_png = to_tk_png(webp)
+            self.assertTrue(is_png(tk_png))
+            validate_png(tk_png)
+
+            explicit_png = extract_frame(video, fmt='png')
+            validate_png(explicit_png)
+            validate_thumbnail(explicit_png)
+            self.assertEqual(thumbnail_mime(explicit_png), 'image/png')
+
             self.assertEqual(original, (hashlib.sha256(video.read_bytes()).hexdigest(), video.stat().st_mtime_ns))
             with self.assertRaises(ThumbnailCancelled):
                 extract_frame(video, cancelled=lambda: True)
@@ -89,24 +106,42 @@ class ThumbnailTests(unittest.TestCase):
                 sid = store.add_source('Video', str(source))
                 store.apply_scan(sid, scan(source))
                 job = store.thumbnail_jobs(sid)[0]
-                store.set_thumbnail(job, png)
+                saved_cnt = store.set_thumbnails_batch([(job, webp)])
+                self.assertEqual(saved_cnt, 1)
                 self.assertEqual(store.thumbnail_jobs(sid), [])
                 archive = base / 'images.xueji'
                 store.backup(archive)
                 source.rename(base / 'offline')
-                self.assertEqual(store.thumbnail(job['id']), png)
+                self.assertEqual(store.thumbnail(job['id']), webp)
                 store.restore(archive)
-                self.assertEqual(store.thumbnail(job['id']), png)
+                self.assertEqual(store.thumbnail(job['id']), webp)
+                # Default relink clears cached thumbnail & playback path
                 store.relink_video(job['id'], 'renamed.mp4')
                 self.assertIsNone(store.thumbnail(job['id']))
                 self.assertEqual(len(store.thumbnail_jobs(sid)), 1)
+                # Preserving fingerprint keeps thumbnail and updates playback path
+                job2 = store.thumbnail_jobs(sid)[0]
+                store.set_thumbnail(job2, webp)
+                store.save_playback(store.video(job2['id']), 0.5, 1.0)
+                store.relink_video(job2['id'], 'renamed_again.mp4', preserve_fingerprint=True)
+                self.assertEqual(store.thumbnail(job2['id']), webp)
+                self.assertEqual(store.playback(job2['id'])['relative_path'], 'renamed_again.mp4')
             finally:
                 store.close()
 
     def test_invalid_thumbnail_bytes_rejected(self):
-        from xueji.thumbnails import validate_png
+        from xueji.thumbnails import validate_png, validate_thumbnail, validate_webp
         with self.assertRaises(ValueError):
             validate_png(b'invalid')
+        with self.assertRaises(ValueError):
+            validate_thumbnail(b'invalid')
+        with self.assertRaises(ValueError):
+            validate_webp(b'RIFF\x0c\x00\x00\x00WEBPVP8 ')
+        # Reject oversized WebP keyframe dimensions (400x300 > 320x180)
+        bad_vp8 = b'VP8 ' + struct.pack('<I', 10) + b'\x00\x00\x00\x9d\x01\x2a' + struct.pack('<HH', 400, 300)
+        bad_riff = b'RIFF' + struct.pack('<I', 4 + len(bad_vp8)) + b'WEBP' + bad_vp8
+        with self.assertRaises(ValueError):
+            validate_webp(bad_riff)
         def chunk(kind, payload):
             return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
         header = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 256, 144, 8, 2, 0, 0, 0))

@@ -191,9 +191,15 @@ const E = (tag, text, cls) => {
 };
 
 const CHUNK_SIZE = 60;
+const PAGE_SIZE = 60;
 let view = {};
 let home = null;
 let cachedList = null;
+let listTotal = 0;
+let listHasMore = false;
+let listOffset = 0;
+let listLoadingMore = false;
+let listQuery = null;
 let cachedMilk = null;
 let chunkObserver = null;
 let clipboard = null;
@@ -1132,7 +1138,7 @@ function renderListFromCache() {
     ...list.folders.map(d => ({ isFolder: true, item: d })),
     ...list.videos.map(v => ({ isFolder: false, item: v })),
   ];
-  if (!combined.length) {
+  if (!combined.length && !listHasMore) {
     const emp = E('div', null, 'empty');
     emp.append(E('div', '🎞️', 'e-ico'), E('div', '没有匹配的视频或文件夹'));
     app.append(emp);
@@ -1151,29 +1157,69 @@ function renderListFromCache() {
   app.append(sentinel);
 
   let rendered = 0;
-  const appendChunk = () => {
-    if (rendered >= combined.length) return;
-    const end = Math.min(combined.length, rendered + CHUNK_SIZE);
-    const frag = document.createDocumentFragment();
-    for (let i = rendered; i < end; i++) {
-      frag.append(buildItemCard(combined[i].item, combined[i].isFolder));
-    }
-    wrap.append(frag);
-    rendered = end;
-    if (rendered < combined.length) {
+  const syncSentinel = () => {
+    const totalShownCount = listHasMore
+      ? (list.folders.length + Math.max(listTotal, list.videos.length))
+      : combined.length;
+    if (rendered < combined.length || listHasMore) {
       sentinel.style.display = 'flex';
-      moreText.textContent = `已加载 ${rendered} / ${combined.length}`;
+      moreText.textContent = listLoadingMore
+        ? '正在加载更多…'
+        : `已加载 ${rendered} / ${totalShownCount}`;
     } else {
       sentinel.style.display = 'none';
       disconnectChunkObserver();
     }
   };
-  moreBtn.onclick = appendChunk;
+  const appendChunk = () => {
+    if (rendered < combined.length) {
+      const end = Math.min(combined.length, rendered + CHUNK_SIZE);
+      const frag = document.createDocumentFragment();
+      for (let i = rendered; i < end; i++) {
+        frag.append(buildItemCard(combined[i].item, combined[i].isFolder));
+      }
+      wrap.append(frag);
+      rendered = end;
+    }
+    syncSentinel();
+  };
+  const fetchMore = async () => {
+    if (rendered < combined.length) {
+      appendChunk();
+      return;
+    }
+    if (listLoadingMore || !listHasMore || !listQuery) return;
+    const reqSeq = serial;
+    listLoadingMore = true;
+    moreBtn.disabled = true;
+    syncSentinel();
+    try {
+      const next = await api('list', { ...listQuery, limit: PAGE_SIZE, offset: listOffset });
+      if (reqSeq !== serial) return;
+      const incoming = next.videos || [];
+      for (const v of incoming) {
+        cachedList.videos.push(v);
+        combined.push({ isFolder: false, item: v });
+      }
+      listOffset += incoming.length;
+      if (typeof next.total_videos === 'number') listTotal = next.total_videos;
+      listHasMore = Boolean(next.has_more) && incoming.length > 0;
+    } catch (err) {
+      if (reqSeq === serial) note(err?.message || '加载更多失败');
+    } finally {
+      if (reqSeq === serial) {
+        listLoadingMore = false;
+        moreBtn.disabled = false;
+        appendChunk();
+      }
+    }
+  };
+  moreBtn.onclick = fetchMore;
   appendChunk();
 
-  if (rendered < combined.length && typeof IntersectionObserver !== 'undefined') {
+  if ((rendered < combined.length || listHasMore) && typeof IntersectionObserver !== 'undefined') {
     chunkObserver = new IntersectionObserver(entries => {
-      if (entries.some(e => e.isIntersecting)) appendChunk();
+      if (entries.some(e => e.isIntersecting)) fetchMore();
     }, { rootMargin: '320px 0px' });
     chunkObserver.observe(sentinel);
   }
@@ -1207,14 +1253,25 @@ async function render() {
     const library = Boolean(view.source || view.favorite || view.collection || view.recursive || view.q || view.tag || view.state || view.continue_watching);
     const activeSort = view.sort || savedSort || 'favorite';
     if (library) {
-      const list = await api('list', { ...view, sort: activeSort, include_meta: true });
+      const baseParams = { ...view, sort: activeSort };
+      listQuery = baseParams;
+      const list = await api('list', { ...baseParams, limit: PAGE_SIZE, offset: 0, include_meta: true });
       if (seq !== serial) return;
       if (list.meta) home = { ...(home || {}), ...list.meta };
       cachedList = list;
+      listTotal = list.total_videos ?? (list.videos?.length || 0);
+      listOffset = list.videos?.length || 0;
+      listHasMore = Boolean(list.has_more);
+      listLoadingMore = false;
     } else {
       home = await api('home');
       if (seq !== serial) return;
       cachedList = null;
+      listQuery = null;
+      listHasMore = false;
+      listTotal = 0;
+      listOffset = 0;
+      listLoadingMore = false;
     }
 
     const app = $('app');

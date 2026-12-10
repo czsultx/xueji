@@ -392,15 +392,11 @@ public class Main extends Activity {
                         DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                         sock.receive(pkt);
                         String jsonStr = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
-                        JSONObject obj = new JSONObject(jsonStr);
-                        if (!"xueji".equals(obj.optString("app"))) continue;
-                        String host = obj.optString("host", "").trim();
-                        if (host.isEmpty() && pkt.getAddress() != null) host = pkt.getAddress().getHostAddress();
-                        int port = obj.optInt("port", 0);
-                        String normalized = normalizeLanAddress(host + ":" + port);
-                        if (normalized == null) continue;
-                        String name = obj.optString("name", "学迹电脑").trim();
-                        if (name.isEmpty()) name = "学迹电脑";
+                        String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
+                        String[] discovered = parseDiscoveryResponse(jsonStr, senderIp);
+                        if (discovered == null) continue;
+                        String normalized = discovered[0];
+                        String name = discovered[1];
                         if (!found.containsKey(normalized)) {
                             found.put(normalized, name);
                             final Map<String, String> snapshot = new LinkedHashMap<>(found);
@@ -912,6 +908,108 @@ public class Main extends Activity {
         String stem = (dot > 0 && name.length() - dot <= 8) ? name.substring(0, dot) : name;
         if (stem.length() > 55) stem = stem.substring(0, 55);
         return System.currentTimeMillis() + "-" + stem + ext;
+    }
+
+    /** Minimal pure-JDK flat JSON object parser so discovery validation needs no Android stubs in unit tests. */
+    private static String unescapeJsonString(String src, int start, int[] outNext) {
+        StringBuilder sb = new StringBuilder();
+        int i = start + 1;
+        int n = src.length();
+        while (i < n) {
+            char c = src.charAt(i++);
+            if (c == '"') {
+                outNext[0] = i;
+                return sb.toString();
+            }
+            if (c == '\\') {
+                if (i >= n) return null;
+                char esc = src.charAt(i++);
+                if (esc == '"' || esc == '\\' || esc == '/') sb.append(esc);
+                else if (esc == 'b') sb.append('\b');
+                else if (esc == 'f') sb.append('\f');
+                else if (esc == 'n') sb.append('\n');
+                else if (esc == 'r') sb.append('\r');
+                else if (esc == 't') sb.append('\t');
+                else if (esc == 'u' && i + 4 <= n) {
+                    try {
+                        sb.append((char) Integer.parseInt(src.substring(i, i + 4), 16));
+                        i += 4;
+                    } catch (NumberFormatException e) {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
+    }
+
+    private static Map<String, String> parseFlatJsonObject(String jsonStr) {
+        String s = jsonStr == null ? "" : jsonStr.trim();
+        int n = s.length();
+        if (n < 2 || s.charAt(0) != '{' || s.charAt(n - 1) != '}') return null;
+        Map<String, String> out = new LinkedHashMap<>();
+        int i = 1;
+        int[] next = new int[1];
+        while (i < n - 1) {
+            while (i < n - 1 && (Character.isWhitespace(s.charAt(i)) || s.charAt(i) == ',')) i++;
+            if (i >= n - 1) break;
+            if (s.charAt(i) != '"') return null;
+            String key = unescapeJsonString(s, i, next);
+            if (key == null) return null;
+            i = next[0];
+            while (i < n - 1 && Character.isWhitespace(s.charAt(i))) i++;
+            if (i >= n - 1 || s.charAt(i) != ':') return null;
+            i++;
+            while (i < n - 1 && Character.isWhitespace(s.charAt(i))) i++;
+            if (i >= n - 1) return null;
+            char ch = s.charAt(i);
+            if (ch == '"') {
+                String val = unescapeJsonString(s, i, next);
+                if (val == null) return null;
+                out.put(key, val);
+                i = next[0];
+            } else {
+                int valStart = i;
+                while (i < n - 1 && s.charAt(i) != ',') i++;
+                String rawVal = s.substring(valStart, i).trim();
+                if (!"null".equals(rawVal)) {
+                    out.put(key, rawVal);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Parse and validate a LAN UDP discovery response against the packet's actual sender IP. */
+    static String[] parseDiscoveryResponse(String jsonStr, String senderIp) {
+        if (jsonStr == null || senderIp == null) return null;
+        String expectedSender = senderIp.trim();
+        if (expectedSender.isEmpty()) return null;
+        try {
+            Map<String, String> obj = parseFlatJsonObject(jsonStr);
+            if (obj == null || !"xueji".equals(obj.get("app"))) return null;
+            String rawHost = obj.get("host");
+            String host = rawHost == null ? "" : rawHost.trim();
+            if (host.isEmpty()) {
+                host = expectedSender;
+            } else if (!host.equals(expectedSender)) {
+                return null;
+            }
+            String portStr = obj.get("port");
+            int port = portStr == null ? 0 : Integer.parseInt(portStr.trim());
+            String normalized = normalizeLanAddress(host + ":" + port);
+            if (normalized == null) return null;
+            String rawName = obj.get("name");
+            String name = rawName == null ? "学迹电脑" : rawName.trim();
+            if (name.isEmpty()) name = "学迹电脑";
+            return new String[]{normalized, name};
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private void download(Uri link) {

@@ -663,63 +663,19 @@ public class Player extends Activity {
     }
 
     private TextView createPillButton(String text, View.OnClickListener click) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setGravity(Gravity.CENTER);
-        tv.setSingleLine(true);
-        tv.setPadding(dp(9), dp(6), dp(9), dp(6));
-        tv.setBackground(withRipple(roundRect(SURFACE_GLASS, 16, SURFACE_BORDER)));
-        tv.setOnClickListener(click);
-        return tv;
+        return PlayerUi.createPillButton(this, text, SURFACE_GLASS, SURFACE_BORDER, click);
     }
 
     private FrameLayout createIconCircle(IconView icon, int sizeDp, int iconSizeDp, int bgColor, int strokeColor, Runnable onClick) {
-        FrameLayout box = new FrameLayout(this);
-        box.setBackground(withRipple(circleBg(bgColor, strokeColor)));
-        box.setClickable(true);
-        box.setFocusable(true);
-        box.addView(icon, new FrameLayout.LayoutParams(dp(iconSizeDp), dp(iconSizeDp), Gravity.CENTER));
-        box.setOnClickListener(v -> onClick.run());
-        box.setLayoutParams(new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
-        return box;
+        return PlayerUi.createIconCircle(this, icon, sizeDp, iconSizeDp, bgColor, strokeColor, onClick);
     }
 
     private Drawable createSeekProgressDrawable() {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0x45FFFFFF);
-        bg.setCornerRadius(dpf(3));
-        GradientDrawable fg = new GradientDrawable();
-        fg.setColor(ACCENT);
-        fg.setCornerRadius(dpf(3));
-        ClipDrawable progress = new ClipDrawable(fg, Gravity.START, ClipDrawable.HORIZONTAL);
-        LayerDrawable layers = new LayerDrawable(new Drawable[]{bg, progress});
-        layers.setId(0, android.R.id.background);
-        layers.setId(1, android.R.id.progress);
-        int h = dp(4);
-        layers.setLayerHeight(0, h);
-        layers.setLayerHeight(1, h);
-        layers.setLayerGravity(0, Gravity.CENTER_VERTICAL);
-        layers.setLayerGravity(1, Gravity.CENTER_VERTICAL);
-        return layers;
+        return PlayerUi.createSeekProgressDrawable(this, ACCENT);
     }
 
     private Drawable createSeekThumb() {
-        GradientDrawable outer = new GradientDrawable();
-        outer.setShape(GradientDrawable.OVAL);
-        outer.setColor(0x557386FF);
-        outer.setSize(dp(20), dp(20));
-        GradientDrawable inner = new GradientDrawable();
-        inner.setShape(GradientDrawable.OVAL);
-        inner.setColor(Color.WHITE);
-        inner.setStroke(dp(3), ACCENT);
-        inner.setSize(dp(13), dp(13));
-        LayerDrawable thumb = new LayerDrawable(new Drawable[]{outer, inner});
-        thumb.setLayerGravity(0, Gravity.CENTER);
-        thumb.setLayerGravity(1, Gravity.CENTER);
-        return thumb;
+        return PlayerUi.createSeekThumb(this, ACCENT);
     }
 
     @Override
@@ -1936,67 +1892,19 @@ public class Player extends Activity {
         if (activeDialog != null && activeDialog.isShowing()) {
             activeDialog.dismiss();
         }
-        LinearLayout wrap = new LinearLayout(this);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
-
-        TextView stateLabel = new TextView(this);
-        stateLabel.setText("学习状态");
-        stateLabel.setTextColor(TEXT_MUTED);
-        stateLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        wrap.addView(stateLabel);
-
-        Spinner stateSpinner = new Spinner(this);
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, LEARNING_STATES);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        stateSpinner.setAdapter(adapter);
-        String curState = info.optString("state", "未学");
-        for (int i = 0; i < LEARNING_STATES.length; i++) {
-            if (LEARNING_STATES[i].equals(curState)) {
-                stateSpinner.setSelection(i);
-                break;
-            }
-        }
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        spLp.topMargin = dp(4);
-        spLp.bottomMargin = dp(10);
-        wrap.addView(stateSpinner, spLp);
-
-        TextView notesLabel = new TextView(this);
-        notesLabel.setText("学习笔记");
-        notesLabel.setTextColor(TEXT_MUTED);
-        notesLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        wrap.addView(notesLabel);
-
-        EditText notesInput = new EditText(this);
-        notesInput.setHint("记录要点或心得…");
-        notesInput.setText(info.optString("notes", ""));
-        notesInput.setTextColor(Color.WHITE);
-        notesInput.setHintTextColor(0x88FFFFFF);
-        notesInput.setMinLines(3);
-        notesInput.setMaxLines(6);
-        notesInput.setGravity(Gravity.TOP | Gravity.START);
-        wrap.addView(notesInput);
-
-        final JSONArray keepTags = info.optJSONArray("tags") != null ? info.optJSONArray("tags") : new JSONArray();
-        activeDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("编辑笔记与学习状态")
-                .setView(wrap)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存", (d, i) -> {
-                    String nextState = LEARNING_STATES[Math.max(0, Math.min(LEARNING_STATES.length - 1, stateSpinner.getSelectedItemPosition()))];
-                    String nextNotes = notesInput.getText().toString();
-                    sync("edit", v -> {
-                        updateInfo(v);
-                        showTempHud("已保存笔记与状态", nextState, 1000);
-                    }, "tags", keepTags, "notes", nextNotes, "state", nextState);
-                })
-                .create();
-        activeDialog.setOnDismissListener(d -> {
-            if (activeDialog == d) activeDialog = null;
-            applySystemBars();
-        });
-        activeDialog.show();
+        final AlertDialog[] box = new AlertDialog[1];
+        box[0] = PlayerDialogs.showNotesAndState(
+                this, info, LEARNING_STATES, TEXT_MUTED,
+                (nextState, nextNotes, keepTags) -> sync("edit", v -> {
+                    updateInfo(v);
+                    showTempHud("已保存笔记与状态", nextState, 1000);
+                }, "tags", keepTags, "notes", nextNotes, "state", nextState),
+                () -> {
+                    if (activeDialog == box[0]) activeDialog = null;
+                    applySystemBars();
+                }
+        );
+        activeDialog = box[0];
     }
 
     private void promptMilk() {
@@ -2006,70 +1914,13 @@ public class Player extends Activity {
         }
         final long posMs = player == null ? 0L : Math.max(0L, player.getTime());
         final double posSec = posMs / 1000.0;
-        JSONObject milk = info.optJSONObject("milk");
-        long yearCount = milk == null ? 0 : milk.optLong("year");
-        long totalCount = milk == null ? 0 : milk.optLong("total");
-
         if (activeDialog != null && activeDialog.isShowing()) {
             activeDialog.dismiss();
         }
-        LinearLayout wrap = new LinearLayout(this);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
-
-        TextView meta = new TextView(this);
-        meta.setText("当前位置：" + UiUtils.formatTime(posMs) + "\n本视频统计：本年 " + yearCount + " 杯 · 累计 " + totalCount + " 杯");
-        meta.setTextColor(TEXT_MUTED);
-        meta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        meta.setPadding(0, 0, 0, dp(8));
-        wrap.addView(meta);
-
-        EditText dateInput = new EditText(this);
-        dateInput.setHint("记录时间（留空为当前，格式 YYYY-MM-DD HH:MM）");
-        dateInput.setSingleLine(true);
-        dateInput.setTextColor(Color.WHITE);
-        dateInput.setHintTextColor(0x88FFFFFF);
-        dateInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        TextView nowChip = createPillButton("现在", v -> dateInput.setText(""));
-        TextView yestChip = createPillButton("昨天此时", v -> {
-            Calendar cal = Calendar.getInstance();
-            cal.add(Calendar.DAY_OF_YEAR, -1);
-            dateInput.setText(milkDateFmt.format(cal.getTime()));
-        });
-        TextView twoDaysChip = createPillButton("前天此时", v -> {
-            Calendar cal = Calendar.getInstance();
-            cal.add(Calendar.DAY_OF_YEAR, -2);
-            dateInput.setText(milkDateFmt.format(cal.getTime()));
-        });
-        LinearLayout.LayoutParams cLp2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cLp2.leftMargin = dp(6);
-        LinearLayout.LayoutParams cLp3 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cLp3.leftMargin = dp(6);
-        chipRow.addView(nowChip);
-        chipRow.addView(yestChip, cLp2);
-        chipRow.addView(twoDaysChip, cLp3);
-        LinearLayout.LayoutParams chipWrapLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        chipWrapLp.bottomMargin = dp(6);
-        wrap.addView(chipRow, chipWrapLp);
-        wrap.addView(dateInput);
-
-        EditText input = new EditText(this);
-        input.setHint("备注（可选）");
-        input.setTextColor(Color.WHITE);
-        input.setHintTextColor(0x88FFFFFF);
-        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(500)});
-        wrap.addView(input);
-
-        activeDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("🥛 记录一杯牛奶")
-                .setView(wrap)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("确认记录", (d, i) -> {
-                    String note = input.getText().toString().trim();
-                    String rec = dateInput.getText().toString().trim();
+        final AlertDialog[] box = new AlertDialog[1];
+        box[0] = PlayerDialogs.showMilkDialog(
+                this, info, posMs, milkDateFmt, SURFACE_GLASS, SURFACE_BORDER, TEXT_MUTED,
+                (note, rec) -> {
                     if (!rec.isEmpty()) {
                         sync("milk", v -> {
                             updateInfo(v);
@@ -2085,38 +1936,28 @@ public class Player extends Activity {
                             showTempHud("🥛 已记录一杯牛奶", "本视频今年第 " + y + " 杯 · " + UiUtils.formatTime(posMs), 1400);
                         }, "position", posSec, "note", note);
                     }
-                })
-                .create();
-        activeDialog.setOnDismissListener(d -> {
-            if (activeDialog == d) activeDialog = null;
-            applySystemBars();
-        });
-        activeDialog.show();
+                },
+                () -> {
+                    if (activeDialog == box[0]) activeDialog = null;
+                    applySystemBars();
+                }
+        );
+        activeDialog = box[0];
     }
 
     private void editValue(String name, String old, Consumer<String> commit) {
         if (activeDialog != null && activeDialog.isShowing()) {
             activeDialog.dismiss();
         }
-        EditText input = new EditText(this);
-        input.setText(old);
-        input.setTextColor(Color.WHITE);
-        input.setHintTextColor(0x88FFFFFF);
-        input.selectAll();
-        FrameLayout wrap = new FrameLayout(this);
-        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
-        wrap.addView(input);
-        activeDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(name)
-                .setView(wrap)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存", (d, i) -> commit.accept(input.getText().toString().trim()))
-                .create();
-        activeDialog.setOnDismissListener(d -> {
-            if (activeDialog == d) activeDialog = null;
-            applySystemBars();
-        });
-        activeDialog.show();
+        final AlertDialog[] box = new AlertDialog[1];
+        box[0] = PlayerDialogs.showEditValue(
+                this, name, old, commit,
+                () -> {
+                    if (activeDialog == box[0]) activeDialog = null;
+                    applySystemBars();
+                }
+        );
+        activeDialog = box[0];
     }
 
     private void saveCover() {

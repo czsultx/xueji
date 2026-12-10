@@ -614,8 +614,8 @@ button { cursor: pointer; }
 }
 .modal-backdrop.open { display: flex; }
 .modal-card {
-  width: 100%; max-width: 460px; background: var(--surface);
-  border: 1px solid var(--border-strong); border-radius: 16px;
+  width: 100%; max-width: 460px; max-height: 88vh; overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 16px;
   padding: 22px 24px; box-shadow: var(--shadow-lg);
 }
 .modal-card h3 { margin: 0 0 6px; font-size: 17px; }

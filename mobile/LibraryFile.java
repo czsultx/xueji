@@ -101,6 +101,7 @@ final class LibraryFile extends ProxyFileDescriptorCallback {
         private InputStream input;
         private long cursor;
         private long length = -1;
+        private String etag = null;
 
         RangeClient(URL url, String cookie) {
             this.url = url;
@@ -162,6 +163,47 @@ final class LibraryFile extends ProxyFileDescriptorCallback {
             }
         }
 
+        private boolean probeHead() throws IOException {
+            if (cancelled) throw new FatalHttpException("已取消读取");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("HEAD");
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(15000);
+            if (cookie != null && !cookie.isEmpty()) {
+                conn.setRequestProperty("Cookie", cookie);
+            }
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            try {
+                int status = conn.getResponseCode();
+                if (status == 401 || status == 403 || status == 404) {
+                    throw new FatalHttpException(
+                            status == 404 ? "电脑上的视频已移动或磁盘未连接"
+                                    : "配对已过期，请返回重新连接电脑");
+                }
+                if (status == 429 || (status >= 500 && status != 501)) {
+                    throw new IOException("电脑读取失败（HTTP " + status + "）");
+                }
+                if (status == 200) {
+                    String cl = conn.getHeaderField("Content-Length");
+                    if (cl != null && !cl.trim().isEmpty()) {
+                        length = parseLongStrict(cl, "电脑返回的视频大小无效");
+                        String serverEtag = conn.getHeaderField("ETag");
+                        if (serverEtag != null && !serverEtag.trim().isEmpty()) {
+                            etag = serverEtag.trim();
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
         private void open(long offset) throws IOException {
             if (cancelled) throw new FatalHttpException("已取消读取");
             closeStream();
@@ -183,6 +225,9 @@ final class LibraryFile extends ProxyFileDescriptorCallback {
                 conn.setRequestProperty("Cookie", cookie);
             }
             conn.setRequestProperty("Accept-Encoding", "identity");
+            if (etag != null && !etag.isEmpty()) {
+                conn.setRequestProperty("If-Range", etag);
+            }
             conn.setRequestProperty("Range", "bytes=" + offset + "-");
             int status = conn.getResponseCode();
             if (status == 416) {
@@ -194,6 +239,23 @@ final class LibraryFile extends ProxyFileDescriptorCallback {
                     return;
                 }
                 throw new FatalHttpException("电脑返回的视频范围无效");
+            }
+            if (status == 200) {
+                if (offset > 0) {
+                    throw new FatalHttpException("电脑上的视频文件已变更，请重新打开");
+                }
+                String cl = conn.getHeaderField("Content-Length");
+                if (cl == null || cl.trim().isEmpty()) {
+                    throw new FatalHttpException("电脑返回的视频大小无效");
+                }
+                length = parseLongStrict(cl, "电脑返回的视频大小无效");
+                String respEtag = conn.getHeaderField("ETag");
+                if (respEtag != null && !respEtag.trim().isEmpty()) {
+                    etag = respEtag.trim();
+                }
+                cursor = 0;
+                input = new BufferedInputStream(conn.getInputStream(), 131072);
+                return;
             }
             if (status != 206) {
                 if (status == 401 || status == 403 || status == 404) {
@@ -207,6 +269,14 @@ final class LibraryFile extends ProxyFileDescriptorCallback {
             Matcher range = CONTENT_RANGE.matcher(header == null ? "" : header);
             if (!range.matches() || parseLongStrict(range.group(1), "电脑返回的视频范围无效") != offset) {
                 throw new FatalHttpException("电脑返回的视频范围无效");
+            }
+            String respEtag = conn.getHeaderField("ETag");
+            if (respEtag != null && !respEtag.trim().isEmpty()) {
+                respEtag = respEtag.trim();
+                if (etag != null && !etag.isEmpty() && !etag.equals(respEtag)) {
+                    throw new FatalHttpException("电脑上的视频文件已变更，请重新打开");
+                }
+                etag = respEtag;
             }
             length = parseLongStrict(range.group(3), "电脑返回的视频范围无效");
             cursor = offset;
@@ -272,6 +342,9 @@ final class LibraryFile extends ProxyFileDescriptorCallback {
             IOException lastError = null;
             for (int attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
                 try {
+                    if (probeHead()) {
+                        return Math.max(0, length);
+                    }
                     open(0);
                     return Math.max(0, length);
                 } catch (FatalHttpException e) {

@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .paths import resolve_video
-from .thumbnails import extract_frame, find_ffmpeg, ThumbnailCancelled
+from .thumbnails import ThumbnailCancelled, extract_frame, find_ffmpeg, to_tk_png
 
 
 class ThumbnailUI:
@@ -35,9 +35,10 @@ class ThumbnailUI:
             images = None
             if data:
                 try:
-                    full = tk.PhotoImage(data=base64.b64encode(data))
+                    png_bytes = to_tk_png(data)
+                    full = tk.PhotoImage(data=base64.b64encode(png_bytes))
                     images = (full, full.subsample(3))
-                except tk.TclError:
+                except (tk.TclError, OSError, ValueError):
                     pass
             self.thumbnail_images[video_id] = images
         self.thumbnail_images.move_to_end(video_id)
@@ -160,12 +161,16 @@ class ThumbnailUI:
                             break
                         run_job(job)
                 else:
-                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                    pool = ThreadPoolExecutor(max_workers=workers)
+                    try:
                         futures = [pool.submit(run_job, job) for job in jobs]
                         for fut in futures:
                             if cancelled.is_set():
                                 break
                             fut.result()
+                    finally:
+                        aborted = cancelled.is_set()
+                        pool.shutdown(wait=not aborted, cancel_futures=aborted)
             finally:
                 finished.set()
 
@@ -175,18 +180,28 @@ class ThumbnailUI:
             if not self.root.winfo_exists():
                 cancelled.set()
                 return
-            for _ in range(8):
+            drained = []
+            for _ in range(25):
                 try:
-                    job, data = events.get_nowait()
+                    drained.append(events.get_nowait())
                 except queue.Empty:
                     break
-                try:
-                    saved = data is not None and self.store.set_thumbnail(job, data)
-                except Exception:
-                    saved = False
-                counts[0 if saved else 1] += 1
+            if drained:
+                last_name = drained[-1][0]['name']
+                valid = [(job, data) for job, data in drained if data is not None]
+                batch_saved = 0
+                if valid:
+                    try:
+                        if hasattr(self.store, 'set_thumbnails_batch'):
+                            batch_saved = int(self.store.set_thumbnails_batch(valid))
+                        else:
+                            batch_saved = sum(1 for job, data in valid if self.store.set_thumbnail(job, data))
+                    except Exception:
+                        batch_saved = 0
+                counts[0] += batch_saved
+                counts[1] += len(drained) - batch_saved
                 bar['value'] = sum(counts)
-                text.set(f'{sum(counts)} / {len(jobs)} · {job["name"]}')
+                text.set(f'{sum(counts)} / {len(jobs)} · {last_name}')
             if finished.is_set() and events.empty():
                 window.grab_release()
                 window.destroy()

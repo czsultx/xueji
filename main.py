@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 import traceback
 
+from xueji.win32_ui import InstanceActivator, enable_dpi_awareness, kernel32_dll, signal_existing_instance, user32_dll
+
 _MAX_ERROR_LOG_BYTES = 2 * 1024 * 1024
 
 
@@ -42,8 +44,10 @@ def _show_message(title, message, *, error=False):
     if os.name == 'nt':
         try:
             flags = 0x10 if error else 0x40
-            ctypes.windll.user32.MessageBoxW(None, str(message), str(title), flags)
-            return
+            u = user32_dll()
+            if u is not None:
+                u.MessageBoxW(None, str(message), str(title), flags)
+                return
         except (OSError, AttributeError):
             pass
     import tkinter as tk
@@ -56,13 +60,14 @@ def _show_message(title, message, *, error=False):
         root.destroy()
 
 
-def _run_classic_tk(data_dir):
+def _run_classic_tk(data_dir, *, instance_identity=None):
     import tkinter as tk
     from tkinter import messagebox
     from xueji.store import Store
     from xueji.app import Application
 
     store = None
+    activator = None
     root = tk.Tk()
     root.withdraw()
     try:
@@ -78,6 +83,13 @@ def _run_classic_tk(data_dir):
                 _append_error_log(log, exc_type, exc, tb)
             messagebox.showerror('操作未完成', f'{exc}\n\n错误记录：{log}', parent=root)
 
+        def _wake_tk():
+            try:
+                root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
+            except tk.TclError:
+                pass
+
+        activator = InstanceActivator(instance_identity, _wake_tk)
         root.report_callback_exception = handle_error
         root.deiconify()
         root.mainloop()
@@ -91,6 +103,9 @@ def _run_classic_tk(data_dir):
         messagebox.showerror('无法启动学迹', f'{exc}\n\n资料目录：{data_dir}', parent=root)
         root.destroy()
         return 1
+    finally:
+        if activator is not None:
+            activator.close()
 
 
 def main():
@@ -102,10 +117,7 @@ def main():
     parser.add_argument('--player-worker', action='store_true', help='内部参数：运行独立暗夜播放器子进程')
     parser.add_argument('--db', type=Path, help='内部参数：播放器子进程数据库路径')
     args = parser.parse_args()
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except (OSError, AttributeError):
-        pass
+    enable_dpi_awareness()
 
     if args.player_worker:
         if not args.db:
@@ -144,17 +156,17 @@ def main():
     data_dir = args.data_dir or Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'XueJi'
     mutex = None
     kernel = None
+    identity = None
     try:
         if os.name == 'nt':
-            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-            kernel.CreateMutexW.restype = ctypes.c_void_p
-            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel = kernel32_dll()
             identity = catalog_key(data_dir)
-            mutex = kernel.CreateMutexW(None, False, 'Local\\XueJi-' + identity)
+            mutex = kernel.CreateMutexW(None, 0, 'Local\\XueJi-' + identity)
             if not mutex:
                 raise OSError('无法创建资料库实例锁。')
             if ctypes.get_last_error() == 183:
+                if signal_existing_instance(identity):
+                    return 0
                 _show_message('学迹已在运行', '这个资料库已经打开，请使用现有的学迹窗口。')
                 return 0
 
@@ -165,8 +177,8 @@ def main():
             except ImportError:
                 run_desktop = None
             if run_desktop is not None:
-                return run_desktop(data_dir)
-        return _run_classic_tk(data_dir)
+                return run_desktop(data_dir, instance_identity=identity)
+        return _run_classic_tk(data_dir, instance_identity=identity)
     except Exception as exc:
         log = data_dir / 'error.log'
         _append_error_log(log, type(exc), exc, exc.__traceback__)

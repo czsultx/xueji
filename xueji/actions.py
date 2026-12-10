@@ -417,8 +417,10 @@ class Actions:
         if target.suffix.lower() not in VIDEO_EXTENSIONS:
             raise ValueError('请选择支持的视频文件。')
         relative = normalize_relative(target.relative_to(base).as_posix())
+        st = target.stat()
+        same_file = (st.st_size == video['size'] and st.st_mtime == video['modified'])
         self.close_player()
-        self.store.relink_video(ids[0], relative)
+        self.store.relink_video(ids[0], relative, preserve_fingerprint=same_file)
         self.refresh_all()
 
     @guarded

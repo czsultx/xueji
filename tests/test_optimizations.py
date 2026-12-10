@@ -193,6 +193,167 @@ class OptimizationRegressionTests(unittest.TestCase):
                 root.destroy()
                 store.close()
 
+    def test_store_pool_bounded_and_cover_epoch_isolation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from xueji.catalog_service import StorePool
+        with tempfile.TemporaryDirectory() as temp:
+            db_path = Path(temp) / 'library.sqlite3'
+            store = Store(db_path)
+            try:
+                sid = store.add_source('Disk', str(Path(temp) / 'src'))
+                store.apply_scan(sid, [ScanEntry('a.mp4', 10, 1.0), ScanEntry('b.mp4', 20, 2.0)])
+                rows = store.videos()
+                v1, v2 = rows[0], rows[1]
+                thumb = png(256, 144, bytes([1, 2, 3, 255]) * (256 * 144))
+                store.set_thumbnail(v1, thumb)
+                store.set_thumbnail(v2, thumb)
+            finally:
+                store.close()
+
+            pool = StorePool(db_path, max_conns=2)
+            try:
+                def _touch(_i):
+                    with pool.borrow_store() as s:
+                        return s.counts()['total']
+
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    self.assertEqual(list(ex.map(_touch, range(12))), [2] * 12)
+                self.assertLessEqual(len(pool._live_stores), 2)
+
+                first_c1 = pool.get_cover(v1['id'])
+                first_c2 = pool.get_cover(v2['id'])
+                self.assertIsNotNone(first_c1)
+                self.assertIsNotNone(first_c2)
+                # Unrelated DB write must NOT invalidate cover cache
+                with pool.borrow_store() as s:
+                    s.record_video_open(v1['id'])
+                self.assertIs(pool.get_cover(v1['id']), first_c1)
+                # Surgical single-video invalidation keeps v2 cached
+                pool.invalidate_covers(v1['id'])
+                self.assertIsNot(pool.get_cover(v1['id']), first_c1)
+                self.assertIs(pool.get_cover(v2['id']), first_c2)
+                # Global epoch invalidation clears everything
+                pool.invalidate_covers()
+                self.assertIsNot(pool.get_cover(v2['id']), first_c2)
+            finally:
+                pool.close_all()
+
+    def test_win32_ui_64bit_signatures_dpi_and_activator(self):
+        import ctypes
+        import threading
+        from xueji.win32_ui import (
+            InstanceActivator, dwmapi_dll, enable_dpi_awareness,
+            kernel32_dll, signal_existing_instance, user32_dll,
+        )
+        if os.name != 'nt':
+            return
+        k = kernel32_dll()
+        u = user32_dll()
+        d = dwmapi_dll()
+        self.assertIs(k.CreateJobObjectW.restype, ctypes.c_void_p)
+        self.assertIs(k.CreateEventW.restype, ctypes.c_void_p)
+        self.assertIs(u.GetParent.restype, ctypes.c_void_p)
+        self.assertIs(u.FindWindowW.restype, ctypes.c_void_p)
+        self.assertIs(d.DwmSetWindowAttribute.argtypes[0], ctypes.c_void_p)
+        self.assertIsInstance(enable_dpi_awareness(), bool)
+
+        woke = threading.Event()
+        ident = f'test-{os.getpid()}-wake'
+        act = InstanceActivator(ident, woke.set)
+        try:
+            self.assertTrue(signal_existing_instance(ident))
+            self.assertTrue(woke.wait(timeout=2.0))
+        finally:
+            act.close()
+
+    def test_prefs_cross_process_lock_preserves_keys(self):
+        from xueji.prefs import load_prefs, record_recent_played, save_prefs
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / 'library.sqlite3')
+            try:
+                save_prefs(store, {'theme': 'dark'})
+                record_recent_played(store, 11)
+                save_prefs(store, {'player_volume': 88})
+                data = load_prefs(store.path)
+                self.assertEqual(data['theme'], 'dark')
+                self.assertEqual(data['recent_played'], [11])
+                self.assertEqual(data['player_volume'], 88)
+            finally:
+                store.close()
+
+    def test_store_sql_sort_pagination_parity_and_fts5_search_index(self):
+        from xueji.catalog_service import enrich_videos, sort_videos
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            store = Store(base / 'library.sqlite3')
+            try:
+                sid = store.add_source('Disk', str(base / 'src'))
+                entries = [
+                    ScanEntry(
+                        f'Unit{i % 5}/Lesson_{550 - i:03d}_{"入门教学" if i % 7 == 0 else "Python"}.mp4',
+                        100 + (i * 37) % 900,
+                        float(1000 + (i * 13) % 500),
+                        float(10 + (i * 17) % 300),
+                        1920,
+                        1080,
+                    )
+                    for i in range(520)
+                ]
+                store.apply_scan(sid, entries)
+                all_base = store.videos()
+                vids = [r['id'] for r in all_base]
+                for idx in range(0, 60, 3):
+                    store.set_like_count((idx % 5) + 1, vid=vids[idx])
+                for idx in range(0, 40, 2):
+                    for _ in range((idx % 4) + 1):
+                        store.record_video_open(vids[idx])
+                store.add_milk_log(vids[5], position=12.0, note='甜牛奶笔记')
+                store.add_milk_log(vids[5], position=24.0, note='第二杯')
+                store.add_milk_log(vids[9], position=3.0, note='milk note')
+                store.set_notes(vids[12], '深度学习特殊标记词')
+                store.set_video_tags(vids[15], ['精选标签'])
+
+                # Verify SQL sorting + OFFSET/LIMIT matches Python enrich_videos + sort_videos across every sort key
+                baseline = enrich_videos(store, store.videos())
+                for sort_key in ('name', 'name_only', 'favorite', 'opens', 'size', 'modified', 'duration', 'milk'):
+                    for desc in (False, True):
+                        if sort_key in ('name_only', 'favorite') and desc:
+                            continue
+                        py_sorted = list(baseline)
+                        if sort_key == 'favorite':
+                            py_sorted.sort(key=lambda r: (-r['favorite'], r['name'].casefold()))
+                        elif sort_key == 'name_only':
+                            py_sorted.sort(key=lambda r: r['name'].casefold())
+                        else:
+                            sort_videos(py_sorted, sort_key, desc)
+                        expected_slice = [r['id'] for r in py_sorted[20:70]]
+
+                        sql_rows, total = store.videos(sort=sort_key, sort_desc=desc, limit=50, offset=20, with_total=True)
+                        self.assertEqual(total, 520)
+                        self.assertEqual([r['id'] for r in sql_rows], expected_slice, (sort_key, desc))
+
+                # Build & test FTS5 trigram sidecar (<db>.search.sqlite3), incremental updates, and offline safety
+                for kw in ('入门教', '特殊标记', '精选标', 'lesson_05'):
+                    fts_hits = {r['id'] for r in store.videos(query=kw)}
+                    idx_ref = store._search_index
+                    store._search_index = None
+                    try:
+                        like_hits = {r['id'] for r in store.videos(query=kw)}
+                    finally:
+                        store._search_index = idx_ref
+                    self.assertEqual(fts_hits, like_hits, kw)
+
+                self.assertTrue((base / 'library.search.sqlite3').is_file())
+                with patch('os.scandir', side_effect=AssertionError('disk scan')), \
+                        patch('pathlib.Path.is_file', side_effect=AssertionError('file probe')), \
+                        patch('pathlib.Path.is_dir', side_effect=AssertionError('dir probe')):
+                    self.assertEqual(len(store.videos(query='特殊标记')), 1)
+
+                store.set_notes(vids[12], '')
+                self.assertEqual(store.videos(query='特殊标记'), [])
+            finally:
+                store.close()
+
 
 if __name__ == '__main__':
     unittest.main()

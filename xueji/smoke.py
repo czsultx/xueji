@@ -16,7 +16,7 @@ from unittest.mock import patch
 from .app import Application
 from .scanner import scan
 from .store import Store
-from .thumbnails import find_ffmpeg
+from .thumbnails import find_ffmpeg, validate_thumbnail
 from .web_desktop import DesktopController, DesktopHandler, DesktopServer, PlayerClient
 
 
@@ -142,7 +142,7 @@ def _run_desktop_v2_smoke(store, sid, first_vid):
             st_a, _, body_a = do_req('GET', path, headers={'Cookie': cookie_pair})
             assert st_a == 200, f'Expected 200 for {path}, got {st_a}'
             if path.startswith('/cover/'):
-                assert body_a.startswith(b'\x89PNG\r\n\x1a\n')
+                validate_thumbnail(body_a)
         checks += 1
 
         # Authenticated JSON API ops: bootstrap, list, milk_add, milk_stats, video_picker.

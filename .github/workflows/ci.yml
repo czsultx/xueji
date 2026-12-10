@@ -18,6 +18,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          python -m pip install ruff
+      - name: Lint critical Python issues
+        run: ruff check xueji tests tools main.py
       - name: Bytecode compile check
         run: python -m compileall -q xueji mobile tools tests main.py
       - name: Run unit tests

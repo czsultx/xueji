@@ -3,7 +3,7 @@ from datetime import datetime
 import hashlib
 import hmac
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -14,10 +14,12 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .catalog_service import (
+    PooledHTTPServer,
     StorePool,
     build_milk_stats_payload,
     coerce_recorded_at,
@@ -33,8 +35,8 @@ from .prefs import load_prefs, record_recent_played, safe_int, save_prefs
 from .recycle import remove_candidate
 from .scanner import ScanCancelled, VIDEO_EXTENSIONS, scan
 from .store import STATES, Store
-from .thumbnails import run_thumbnail_batch
-from .win32_ui import ProcessJob, apply_webview_titlebar_dark
+from .thumbnails import run_thumbnail_batch, thumbnail_mime
+from .win32_ui import InstanceActivator, ProcessJob, activate_webview_window, apply_webview_titlebar_dark
 
 _HTML_CSP = (
     "default-src 'self'; "
@@ -50,6 +52,8 @@ _HTML_CSP = (
 
 _STATIC_LOCK = threading.Lock()
 _STATIC_CACHE = {}
+_COVER_MUTATING_OPS = frozenset({'cover', 'trash', 'trash_folder', 'source_delete', 'source_scan', 'restore', 'paste'})
+_LIGHTWEIGHT_OPS = frozenset({'progress', 'open', 'folder_open', 'playback'})
 
 
 def _ui_dir():
@@ -406,26 +410,49 @@ class DesktopController:
         self._thumb_state = {'running': False}
         self._thumb_cancel = threading.Event()
         self._thumb_thread = None
+        self._push_lock = threading.Lock()
+        self._last_light_push = None
         self._handlers = self._build_dispatch_table()
 
     def _on_player_event(self, event):
         if not isinstance(event, dict):
             return
-        if event.get('event') == 'changed':
-            self.pool.invalidate_covers()
+        if event.get('event') == 'changed' and event.get('kind') == 'cover':
+            self.pool.invalidate_covers(event.get('video_id'))
         if self.on_push and event.get('event') in ('changed', 'error'):
             self.on_push(event)
 
-    def _on_share_change(self, op_name=None):
-        self.pool.invalidate_covers()
-        if self.on_push:
-            self.on_push({'event': 'changed', 'source': 'mobile', 'op': op_name or ''})
+    def _on_share_change(self, op_name=None, video_id=None):
+        op = op_name or ''
+        if op in _COVER_MUTATING_OPS:
+            if op == 'cover' and video_id not in (None, ''):
+                self.pool.invalidate_covers(int(video_id))
+            else:
+                self.pool.invalidate_covers()
+        if not self.on_push:
+            return
+        if op in _LIGHTWEIGHT_OPS and op != 'open':
+            now = time.monotonic()
+            with self._push_lock:
+                if self._last_light_push is not None and now - self._last_light_push < 15.0:
+                    return
+                self._last_light_push = now
+        vid = None
+        if video_id not in (None, ''):
+            try:
+                vid = int(video_id)
+            except (TypeError, ValueError):
+                vid = None
+        self.on_push({
+            'event': 'changed',
+            'source': 'mobile',
+            'kind': op,
+            'op': op,
+            'video_id': vid,
+        })
 
     def _open_store(self):
         return Store(self.db_path, initialize_schema=False)
-
-    def _get_store(self):
-        return self.pool.get_store()
 
     def _build_dispatch_table(self):
         return {
@@ -505,8 +532,8 @@ class DesktopController:
         handler = self._handlers.get(op)
         if handler is None:
             raise ValueError(f'未知操作：{op}')
-        store = self._get_store()
-        return handler(store, p)
+        with self.pool.borrow_store() as store:
+            return handler(store, p)
 
     # --- Operation handlers ---
 
@@ -815,9 +842,6 @@ class DesktopController:
         # Favorites hierarchical drill-down (matching classic 1.8 source -> folder -> video tree)
         if favorite and fav_tree and not tag and collection_id is None and not continue_only:
             all_fav_videos = store.videos(query=q, source_id=sid, folder=folder or None, state=state, favorite=True, recursive=True)
-            thumbed = store.thumbnailed_video_ids([v['id'] for v in all_fav_videos])
-            for v in all_fav_videos:
-                v['cover_id'] = v['id'] if v['id'] in thumbed else None
             nodes_map = favorite_nodes(all_fav_videos)
             folder_meta = store.folder_metadata()
             source_names = store.source_names()
@@ -849,7 +873,7 @@ class DesktopController:
                             'cover_ids': [],
                             'pinned': False, 'favorite': 1, 'tags': [], 'opens': 0,
                         })
-                return {'videos': [], 'folders': folders, 'hierarchical': True, 'favorite_tree': True}
+                return {'videos': [], 'folders': folders, 'hierarchical': True, 'favorite_tree': True, 'total_videos': 0, 'has_more': False}
             norm_folder = normalize_relative(folder) if folder else ''
             parent_key_cf = (f'favfolder:{sid}:{norm_folder}' if norm_folder else f'favsource:{sid}').casefold()
             child_nodes = [n for n in nodes_map.values() if n['parent'].casefold() == parent_key_cf]
@@ -879,7 +903,14 @@ class DesktopController:
                 v.pop('cover_id', None)
             enrich_videos(store, direct_rows)
             sort_videos(direct_rows, sort, sort_desc)
-            return {'videos': direct_rows, 'folders': folders, 'hierarchical': True, 'favorite_tree': True}
+            return {
+                'videos': direct_rows,
+                'folders': folders,
+                'hierarchical': True,
+                'favorite_tree': True,
+                'total_videos': len(direct_rows),
+                'has_more': False,
+            }
 
         if continue_only:
             c_ids = store.continue_watching_ids()
@@ -894,93 +925,92 @@ class DesktopController:
             ]
             r_rank = {vid: i for i, vid in enumerate(recent)}
             rows.sort(key=lambda r: (0, r_rank[r['id']]) if r['id'] in r_rank else (1, c_rank[r['id']]))
+            total_videos = len(rows)
+            if limit is not None:
+                rows = rows[offset:offset + limit]
         else:
-            rows = store.videos(
+            rows, total_videos = store.videos(
                 query=q, source_id=sid, folder=folder or None, collection_id=collection_id,
                 tag=tag, state=state, favorite=favorite, recursive=not hierarchical,
-                limit=limit if (sort == 'name' and not sort_desc and collection_id is not None) else None,
-                offset=offset if (sort == 'name' and not sort_desc and collection_id is not None) else 0,
+                limit=limit, offset=offset, sort=sort, sort_desc=sort_desc, with_total=True,
             )
 
         folders = []
-        if hierarchical:
-            folder_meta = store.folder_metadata()
-            source_names = store.source_names()
-            for d in store.child_folders(sid, folder):
-                meta = folder_meta.get((sid, d['relative_path'].casefold()), {})
-                folders.append({
-                    'source_id': sid,
-                    'source_name': source_names.get(sid, ''),
-                    'name': d['name'],
-                    'relative_path': d['relative_path'],
-                    'video_count': d['video_count'],
-                    'cover_ids': d.get('cover_ids', []),
-                    'pinned': bool(meta.get('pinned')),
-                    'favorite': meta.get('favorite', 0),
-                    'tags': meta.get('tags', []),
-                    'opens': meta.get('opens', 0),
-                })
-        elif (favorite or tag) and state not in STATES:
-            folder_meta = store.folder_metadata()
-            source_names = store.source_names()
-            wanted_tag = tag.casefold() if tag else ''
-            q_cf = q.strip().casefold()
-            # Filter directly from folder_meta instead of scanning every source's folders N+1 times.
-            matched_keys = []
-            for (s_id, path_cf), meta in folder_meta.items():
-                if sid is not None and s_id != sid:
-                    continue
-                if s_id not in source_names:
-                    continue
-                if tag:
-                    if wanted_tag not in (t.casefold() for t in meta.get('tags', ())):
-                        continue
-                elif not meta.get('favorite'):
-                    continue
-                if q_cf and q_cf not in path_cf:
-                    continue
-                matched_keys.append((s_id, path_cf, meta))
-            if matched_keys:
-                covers = store.navigation_covers()
-                canon_map = {}
-                needed_sids = {s_id for s_id, _, _ in matched_keys}
-                for s_id in needed_sids:
-                    for canon_path in store.folders(s_id):
-                        canon_map[(s_id, canon_path.casefold())] = canon_path
-                for s_id, path_cf, meta in matched_keys:
-                    canon_path = canon_map.get((s_id, path_cf))
-                    if not canon_path:
-                        continue
-                    cid = covers.get((s_id, path_cf))
+        if offset == 0:
+            if hierarchical:
+                folder_meta = store.folder_metadata()
+                source_names = store.source_names()
+                for d in store.child_folders(sid, folder):
+                    meta = folder_meta.get((sid, d['relative_path'].casefold()), {})
                     folders.append({
-                        'source_id': s_id,
-                        'source_name': source_names.get(s_id, ''),
-                        'name': canon_path.rsplit('/', 1)[-1],
-                        'relative_path': canon_path,
-                        'video_count': None,
-                        'cover_ids': [cid] if cid is not None else [],
+                        'source_id': sid,
+                        'source_name': source_names.get(sid, ''),
+                        'name': d['name'],
+                        'relative_path': d['relative_path'],
+                        'video_count': d['video_count'],
+                        'cover_ids': d.get('cover_ids', []),
                         'pinned': bool(meta.get('pinned')),
                         'favorite': meta.get('favorite', 0),
                         'tags': meta.get('tags', []),
                         'opens': meta.get('opens', 0),
                     })
+            elif (favorite or tag) and state not in STATES:
+                folder_meta = store.folder_metadata()
+                source_names = store.source_names()
+                wanted_tag = tag.casefold() if tag else ''
+                q_cf = q.strip().casefold()
+                # Filter directly from folder_meta instead of scanning every source's folders N+1 times.
+                matched_keys = []
+                for (s_id, path_cf), meta in folder_meta.items():
+                    if sid is not None and s_id != sid:
+                        continue
+                    if s_id not in source_names:
+                        continue
+                    if tag:
+                        if wanted_tag not in (t.casefold() for t in meta.get('tags', ())):
+                            continue
+                    elif not meta.get('favorite'):
+                        continue
+                    if q_cf and q_cf not in path_cf:
+                        continue
+                    matched_keys.append((s_id, path_cf, meta))
+                if matched_keys:
+                    covers = store.navigation_covers()
+                    canon_map = {}
+                    needed_sids = {s_id for s_id, _, _ in matched_keys}
+                    for s_id in needed_sids:
+                        for canon_path in store.folders(s_id):
+                            canon_map[(s_id, canon_path.casefold())] = canon_path
+                    for s_id, path_cf, meta in matched_keys:
+                        canon_path = canon_map.get((s_id, path_cf))
+                        if not canon_path:
+                            continue
+                        cid = covers.get((s_id, path_cf))
+                        folders.append({
+                            'source_id': s_id,
+                            'source_name': source_names.get(s_id, ''),
+                            'name': canon_path.rsplit('/', 1)[-1],
+                            'relative_path': canon_path,
+                            'video_count': None,
+                            'cover_ids': [cid] if cid is not None else [],
+                            'pinned': bool(meta.get('pinned')),
+                            'favorite': meta.get('favorite', 0),
+                            'tags': meta.get('tags', []),
+                            'opens': meta.get('opens', 0),
+                        })
 
-        folders.sort(key=lambda f: (not f['pinned'], -f['favorite'], f['name'].casefold()))
+            folders.sort(key=lambda f: (not f['pinned'], -f['favorite'], f['name'].casefold()))
 
         enrich_videos(store, rows)
-        sort_videos(rows, sort, sort_desc, collection_id=collection_id, continue_only=continue_only)
-
-        total_videos = len(rows)
-        if limit is not None and not (sort == 'name' and not sort_desc and collection_id is not None):
-            rows = rows[offset:offset + limit]
 
         result = {
             'videos': rows,
             'folders': folders,
             'hierarchical': hierarchical,
             'total_videos': total_videos,
+            'has_more': (offset + len(rows)) < total_videos,
         }
-        if sid is not None or p.get('include_tags'):
+        if offset == 0 and (sid is not None or p.get('include_tags')):
             result['tags'] = [{'tag': t, 'count': c} for t, c in store.tags(sid)]
         return result
 
@@ -1125,20 +1155,28 @@ class DesktopController:
                 try:
                     writer = self._open_store()
 
-                    def _save(job, img):
+                    def _save_batch(items):
                         try:
-                            return writer.set_thumbnail(job, img)
+                            return writer.set_thumbnails_batch(items)
                         except Exception:
-                            return False
+                            saved_one = 0
+                            for item_job, item_img in items:
+                                try:
+                                    if writer.set_thumbnail(item_job, item_img):
+                                        saved_one += 1
+                                except Exception:
+                                    pass
+                            return saved_one
 
                     def _progress(done, sv, sk, current_name):
                         self._update_thumbs(done=done, saved=sv, skipped=sk, current=current_name)
 
                     saved, skipped = run_thumbnail_batch(
                         jobs,
-                        _save,
                         cancelled=self._thumb_cancel.is_set,
                         on_progress=_progress,
+                        save_batch_fn=_save_batch,
+                        batch_size=25,
                     )
                     self.pool.invalidate_covers()
                     self._update_thumbs(running=False, finished=True, saved=saved, skipped=skipped)
@@ -1312,6 +1350,15 @@ class DesktopHandler(BaseHTTPRequestHandler):
                 if self.headers.get('If-None-Match') == etag:
                     return self._send(304, b'', 'application/javascript; charset=utf-8', cache='no-cache', etag=etag)
                 return self._send(200, raw, 'application/javascript; charset=utf-8', cache='no-cache', etag=etag)
+            mod_match = re.fullmatch(r'/modules/([a-z0-9_-]+\.js)', path)
+            if mod_match:
+                try:
+                    raw, etag = _read_static_asset('modules/' + mod_match.group(1))
+                except FileNotFoundError:
+                    return self._send(404, b'Not Found', 'text/plain')
+                if self.headers.get('If-None-Match') == etag:
+                    return self._send(304, b'', 'application/javascript; charset=utf-8', cache='no-cache', etag=etag)
+                return self._send(200, raw, 'application/javascript; charset=utf-8', cache='no-cache', etag=etag)
             m = re.fullmatch(r'/cover/(\d+)', path)
             if m:
                 if getattr(self.server, 'session_cookie', None):
@@ -1325,9 +1372,10 @@ class DesktopHandler(BaseHTTPRequestHandler):
                 if not cover:
                     return self._send(404, b'', 'text/plain')
                 etag, img = cover
+                mime = thumbnail_mime(img)
                 if self.headers.get('If-None-Match') == etag:
-                    return self._send(304, b'', 'image/png', cache='private, max-age=300', etag=etag)
-                return self._send(200, img, 'image/png', cache='private, max-age=300', etag=etag)
+                    return self._send(304, b'', mime, cache='private, max-age=300', etag=etag)
+                return self._send(200, img, mime, cache='private, max-age=300', etag=etag)
             return self._send(404, b'Not Found', 'text/plain')
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
@@ -1365,7 +1413,7 @@ class DesktopHandler(BaseHTTPRequestHandler):
             return self._send(500, json.dumps({'error': str(exc)}, ensure_ascii=False).encode('utf-8'))
 
 
-class DesktopServer(ThreadingHTTPServer):
+class DesktopServer(PooledHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
     request_queue_size = 64
@@ -1421,9 +1469,11 @@ class DesktopBridge:
             if target.suffix.lower() not in VIDEO_EXTENSIONS:
                 return {'error': '请选择支持的视频文件。'}
             rel = normalize_relative(target.relative_to(base).as_posix())
+            st = target.stat()
+            same_file = (st.st_size == video['size'] and st.st_mtime == video['modified'])
             self.controller.player.close_window()
-            store.relink_video(int(video_id), rel)
-            self.controller.pool.invalidate_covers()
+            store.relink_video(int(video_id), rel, preserve_fingerprint=same_file)
+            self.controller.pool.invalidate_covers(int(video_id))
             return {'ok': True, 'relative_path': rel}
         except Exception as exc:
             return {'error': str(exc)}
@@ -1477,7 +1527,7 @@ class DesktopBridge:
             self.controller.pool.invalidate_covers()
 
 
-def run_desktop(data_dir):
+def run_desktop(data_dir, *, instance_identity=None):
     """Launch the modern WebView2 desktop shell for data_dir."""
     import webview
 
@@ -1524,6 +1574,7 @@ def run_desktop(data_dir):
     )
     bridge.window = window
     window_holder['window'] = window
+    activator = InstanceActivator(instance_identity, lambda: activate_webview_window(window))
 
     def on_shown():
         apply_webview_titlebar_dark(window, initial_dark)
@@ -1536,6 +1587,7 @@ def run_desktop(data_dir):
         if cleaned_up['done']:
             return
         cleaned_up['done'] = True
+        activator.close()
         try:
             store = Store(db_path, initialize_schema=False)
             try:

@@ -103,6 +103,7 @@ public final class AndroidUnitTests {
         final AtomicInteger fail503Once = new AtomicInteger(1);
         final AtomicInteger truncateOnce = new AtomicInteger(0);
 
+        final AtomicInteger headCount = new AtomicInteger(0);
         URLStreamHandler handler = new URLStreamHandler() {
             @Override
             protected URLConnection openConnection(URL u) {
@@ -132,6 +133,26 @@ public final class AndroidUnitTests {
                             delegate = new MockHttpConn(u, 503, hdrs, new byte[0], false);
                             return delegate;
                         }
+                        if ("HEAD".equals(getRequestMethod())) {
+                            headCount.incrementAndGet();
+                            hdrs.put("Content-Length", String.valueOf(payload.length));
+                            hdrs.put("ETag", "\"v1\"");
+                            delegate = new MockHttpConn(u, 200, hdrs, new byte[0], false);
+                            return delegate;
+                        }
+                        if ("/video/changed".equals(u.getPath())) {
+                            String range = reqProps.get("Range");
+                            if (range != null && !"bytes=0-".equals(range) && "\"v1\"".equals(reqProps.get("If-Range"))) {
+                                hdrs.put("Content-Length", String.valueOf(payload.length));
+                                hdrs.put("ETag", "\"v2\"");
+                                delegate = new MockHttpConn(u, 200, hdrs, payload, false);
+                                return delegate;
+                            }
+                            hdrs.put("Content-Range", "bytes 0-" + (payload.length - 1) + "/" + payload.length);
+                            hdrs.put("ETag", "\"v1\"");
+                            delegate = new MockHttpConn(u, 206, hdrs, payload, false);
+                            return delegate;
+                        }
                         String range = reqProps.get("Range");
                         long start = 0;
                         if (range != null && range.startsWith("bytes=")) {
@@ -144,6 +165,7 @@ public final class AndroidUnitTests {
                             return delegate;
                         }
                         hdrs.put("Content-Range", "bytes " + start + "-" + (payload.length - 1) + "/" + payload.length);
+                        hdrs.put("ETag", "\"v1\"");
                         byte[] slice = Arrays.copyOfRange(payload, (int) start, payload.length);
                         boolean trunc = truncateOnce.getAndDecrement() > 0;
                         delegate = new MockHttpConn(u, 206, hdrs, slice, trunc);
@@ -160,9 +182,10 @@ public final class AndroidUnitTests {
         URL videoUrl = new URL("http", "192.168.1.10", 8080, "/video/1", handler);
         LibraryFile.RangeClient rc = new LibraryFile.RangeClient(videoUrl, "session=ok");
         try {
-            // 1. Transient 503 auto-retries and resolves size
+            // 1. Transient 503 auto-retries and resolves size via HEAD
             assertEquals((long) payload.length, rc.getSize(), "size after 503 retry");
-            assertEquals(2, reqCount.get(), "1 transient 503 + 1 success");
+            assertEquals(2, reqCount.get(), "1 transient 503 + 1 HEAD success");
+            assertEquals(1, headCount.get(), "HEAD probed size without GET body");
 
             // 2. Read head block
             byte[] head = new byte[1024];
@@ -205,9 +228,54 @@ public final class AndroidUnitTests {
             boolean threwBadCr = false;
             try { badCr.getSize(); } catch (IOException e) { threwBadCr = true; } finally { badCr.release(); }
             assertTrue(threwBadCr, "malformed Content-Range throws IOException");
+
+            // 8. 200 full-entity response on non-zero Range (file changed / If-Range mismatch) fails fast without retrying
+            URL urlChanged = new URL("http", "192.168.1.10", 8080, "/video/changed", handler);
+            LibraryFile.RangeClient changedRc = new LibraryFile.RangeClient(urlChanged, "session=ok");
+            try {
+                assertEquals((long) payload.length, changedRc.getSize(), "initial HEAD size");
+                int beforeChanged = reqCount.get();
+                boolean threwChanged = false;
+                byte[] buf = new byte[128];
+                try {
+                    changedRc.read(1024, 128, buf);
+                } catch (IOException e) {
+                    threwChanged = true;
+                }
+                assertTrue(threwChanged, "200 on offset > 0 throws FatalHttpException");
+                assertEquals(beforeChanged + 1, reqCount.get(), "changed file did not retry");
+            } finally {
+                changedRc.release();
+            }
         } finally {
             rc.release();
         }
+    }
+
+    private static void testParseDiscoveryResponse() {
+        String[] ok = Main.parseDiscoveryResponse(
+                "{\"app\":\"xueji\",\"host\":\"192.168.1.25\",\"port\":8080,\"name\":\"LabPC\"}",
+                "192.168.1.25");
+        assertTrue(ok != null, "matching senderIp accepted");
+        assertEquals("192.168.1.25:8080", ok[0], "normalized host:port");
+        assertEquals("LabPC", ok[1], "host display name");
+
+        String[] fallbackHost = Main.parseDiscoveryResponse(
+                "{\"app\":\"xueji\",\"port\":8080,\"name\":\"\"}",
+                "192.168.1.30");
+        assertTrue(fallbackHost != null, "empty host falls back to senderIp");
+        assertEquals("192.168.1.30:8080", fallbackHost[0], "fallback senderIp address");
+        assertEquals("学迹电脑", fallbackHost[1], "default display name");
+
+        assertEquals(null, Main.parseDiscoveryResponse(
+                "{\"app\":\"xueji\",\"host\":\"192.168.1.99\",\"port\":8080}",
+                "192.168.1.25"), "reject spoofed sender host");
+        assertEquals(null, Main.parseDiscoveryResponse(
+                "{\"app\":\"xueji\",\"host\":\"8.8.8.8\",\"port\":8080}",
+                "8.8.8.8"), "reject non-LAN IP");
+        assertEquals(null, Main.parseDiscoveryResponse(
+                "{\"app\":\"other\",\"host\":\"192.168.1.25\",\"port\":8080}",
+                "192.168.1.25"), "reject non-xueji app");
     }
 
     public static void main(String[] args) throws Exception {
@@ -215,6 +283,7 @@ public final class AndroidUnitTests {
         testSafeDownloadName();
         testUiFormatting();
         testRangeClientInMemory();
+        testParseDiscoveryResponse();
         System.out.println("AndroidUnitTests OK (" + passed + " assertions passed)");
     }
 }

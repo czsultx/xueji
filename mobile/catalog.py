@@ -15,7 +15,7 @@ from xueji.duplicates import Candidate
 from xueji.file_ops import transfer_paths
 from xueji.formatting import timestamp_text
 from xueji.paths import has_reparse_component, normalize_relative
-from xueji.prefs import load_prefs, record_recent_played
+from xueji.prefs import load_prefs, record_recent_played, safe_int
 from xueji.recycle import remove_candidate
 from xueji.scanner import scan
 from xueji.store import Store
@@ -120,6 +120,15 @@ def catalog(s, p, *, allow_file_ops=False):
         if collection is not None:
             collection = int(collection)
         continue_only = bool(p.get('continue_watching'))
+        sort_by = str(p.get('sort') or 'favorite')
+        sql_sort = (
+            'name_only' if sort_by == 'name'
+            else sort_by if sort_by in ('milk', 'opens', 'modified', 'duration', 'size')
+            else 'favorite'
+        )
+        limit = safe_int(p.get('limit'), 0) or None if op == 'list' else None
+        offset = max(0, safe_int(p.get('offset'), 0)) if op == 'list' else 0
+
         if continue_only:
             c_ids = s.continue_watching_ids()
             rows = s.videos(
@@ -137,8 +146,13 @@ def catalog(s, p, *, allow_file_ops=False):
             recent = _read_recent_played(s)
             r_rank = {v_id: i for i, v_id in enumerate(recent)}
             rows.sort(key=lambda v: (0, r_rank[v['id']]) if v['id'] in r_rank else (1, c_rank[v['id']]))
+            total_videos = len(rows)
+            if op == 'queue':
+                return [{'id': v['id'], 'name': v['name']} for v in rows]
+            if limit is not None:
+                rows = rows[offset:offset + limit]
         else:
-            rows = s.videos(
+            result = s.videos(
                 query=p.get('q', ''),
                 source_id=sid or None,
                 folder=folder,
@@ -148,68 +162,75 @@ def catalog(s, p, *, allow_file_ops=False):
                 state=p.get('state'),
                 recursive=bool(p.get('recursive') or collection or p.get('favorite')),
                 include_missing=False,
+                limit=limit,
+                offset=offset,
+                sort=sql_sort,
+                sort_desc=False,
+                with_total=(op == 'list'),
             )
-
-        sort_by = str(p.get('sort') or 'favorite')
-        if op == 'queue':
-            if sort_by == 'milk' and rows:
-                milk_map = s.milk_counts_map([v['id'] for v in rows])
-                for r in rows:
-                    yc, tc = milk_map.get(r['id'], (0, 0))
-                    r['milk_year'], r['milk_total'] = yc, tc
-            _sort_mobile_rows(rows, sort_by, collection=collection, continue_only=continue_only)
-            return [{'id': v['id'], 'name': v['name']} for v in rows]
+            if op == 'queue':
+                return [{'id': v['id'], 'name': v['name']} for v in result]
+            rows, total_videos = result
 
         enrich_videos(s, rows)
-        _sort_mobile_rows(rows, sort_by, collection=collection, continue_only=continue_only)
 
         dirs = []
-        if sid and not p.get('recursive'):
-            meta = s.folder_metadata()
-            dirs = s.child_folders(sid, folder)
-            for d in dirs:
-                d.update(meta.get((sid, d['relative_path'].casefold()), {}))
-            dirs.sort(key=lambda d: (-d.get('pinned', 0), -d.get('favorite', 0)))
-        elif p.get('favorite') or p.get('tag'):
-            meta = s.folder_metadata()
-            folder_prefix = (normalize_relative(folder).casefold() + '/') if folder else ''
-            wanted_tag = p.get('tag', '').casefold() if p.get('tag') else ''
-            matched_keys = []
-            for (source_id, path_cf), m in meta.items():
-                if sid and source_id != sid:
-                    continue
-                if p.get('favorite') and not m.get('favorite'):
-                    continue
-                if wanted_tag and wanted_tag not in (t.casefold() for t in m.get('tags', ())):
-                    continue
-                if folder_prefix and not path_cf.startswith(folder_prefix):
-                    continue
-                matched_keys.append((source_id, path_cf, m))
-            if matched_keys:
-                covers = s.navigation_covers()
-                canon_map = {}
-                for source_id in {k[0] for k in matched_keys}:
-                    for path in s.folders(source_id):
-                        canon_map[(source_id, path.casefold())] = path
-                for source_id, path_cf, m in matched_keys:
-                    canon = canon_map.get((source_id, path_cf))
-                    if not canon:
+        tags = []
+        if offset == 0:
+            if sid and not p.get('recursive'):
+                meta = s.folder_metadata()
+                dirs = s.child_folders(sid, folder)
+                for d in dirs:
+                    d.update(meta.get((sid, d['relative_path'].casefold()), {}))
+                dirs.sort(key=lambda d: (-d.get('pinned', 0), -d.get('favorite', 0)))
+            elif p.get('favorite') or p.get('tag'):
+                meta = s.folder_metadata()
+                folder_prefix = (normalize_relative(folder).casefold() + '/') if folder else ''
+                wanted_tag = p.get('tag', '').casefold() if p.get('tag') else ''
+                matched_keys = []
+                for (source_id, path_cf), m in meta.items():
+                    if sid and source_id != sid:
                         continue
-                    cover_id = covers.get((source_id, path_cf))
-                    dirs.append({
-                        'source': source_id,
-                        'name': canon.rsplit('/', 1)[-1],
-                        'relative_path': canon,
-                        'cover_ids': [cover_id] if cover_id is not None else [],
-                        **m,
-                    })
-                dirs.sort(key=lambda d: (-d.get('pinned', 0), -d.get('favorite', 0), d['name'].casefold()))
+                    if p.get('favorite') and not m.get('favorite'):
+                        continue
+                    if wanted_tag and wanted_tag not in (t.casefold() for t in m.get('tags', ())):
+                        continue
+                    if folder_prefix and not path_cf.startswith(folder_prefix):
+                        continue
+                    matched_keys.append((source_id, path_cf, m))
+                if matched_keys:
+                    covers = s.navigation_covers()
+                    canon_map = {}
+                    for source_id in {k[0] for k in matched_keys}:
+                        for path in s.folders(source_id):
+                            canon_map[(source_id, path.casefold())] = path
+                    for source_id, path_cf, m in matched_keys:
+                        canon = canon_map.get((source_id, path_cf))
+                        if not canon:
+                            continue
+                        cover_id = covers.get((source_id, path_cf))
+                        dirs.append({
+                            'source': source_id,
+                            'name': canon.rsplit('/', 1)[-1],
+                            'relative_path': canon,
+                            'cover_ids': [cover_id] if cover_id is not None else [],
+                            **m,
+                        })
+                    dirs.sort(key=lambda d: (-d.get('pinned', 0), -d.get('favorite', 0), d['name'].casefold()))
+            tags = s.tags(sid or None)
 
-        payload = {'videos': rows, 'folders': dirs, 'tags': s.tags(sid or None)}
-        if p.get('include_home'):
-            payload['home'] = _home_payload(s, allow_file_ops)
-        elif p.get('include_meta'):
-            payload['meta'] = _meta_payload(s, allow_file_ops)
+        payload = {
+            'videos': rows,
+            'folders': dirs,
+            'tags': tags,
+            'total_videos': total_videos,
+            'has_more': (offset + len(rows)) < total_videos,
+        }
+        if offset == 0:
+            if p.get('include_home'):
+                payload['home'] = _home_payload(s, allow_file_ops)
+            elif p.get('include_meta'):
+                payload['meta'] = _meta_payload(s, allow_file_ops)
         return payload
 
     if op == 'duplicates':

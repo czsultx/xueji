@@ -12,6 +12,7 @@ from .dialogs import IntegerDialog
 from .player import Player
 from .prefs import load_prefs, record_recent_played, save_prefs
 from .store import Store
+from .thumbnails import to_tk_png
 
 _MAX_IMAGE_CACHE = 200
 
@@ -68,10 +69,11 @@ class _WorkerApp:
             val = None
         else:
             try:
-                full = tk.PhotoImage(data=base64.b64encode(raw).decode('ascii'))
+                png_bytes = to_tk_png(raw)
+                full = tk.PhotoImage(data=base64.b64encode(png_bytes).decode('ascii'))
                 small = full.subsample(3, 3)
                 val = (full, small)
-            except tk.TclError:
+            except (tk.TclError, OSError, ValueError):
                 val = None
         self._images[video_id] = val
         self._images.move_to_end(video_id)

@@ -1,4 +1,6 @@
 """Atomic, thread-safe and cross-process-safe UI preferences storage (ui-prefs.json)."""
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,7 +8,45 @@ import tempfile
 import threading
 import time
 
+from .win32_ui import kernel32_dll
+
 _PREFS_LOCK = threading.Lock()
+
+
+@contextmanager
+def _cross_process_prefs_lock(path):
+    """Serialize ui-prefs.json read-modify-write across main and player_worker processes."""
+    if os.name != 'nt':
+        yield
+        return
+    k = kernel32_dll()
+    if k is None:
+        yield
+        return
+    key = hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode('utf-8')).hexdigest()[:20]
+    handle = None
+    acquired = False
+    try:
+        handle = k.CreateMutexW(None, 0, 'Local\\XueJi-Prefs-' + key)
+        if handle:
+            res = k.WaitForSingleObject(handle, 3000)
+            # WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership
+            acquired = res in (0, 0x80)
+    except Exception:
+        acquired = False
+    try:
+        yield
+    finally:
+        if handle:
+            if acquired:
+                try:
+                    k.ReleaseMutex(handle)
+                except Exception:
+                    pass
+            try:
+                k.CloseHandle(handle)
+            except Exception:
+                pass
 
 
 def prefs_path(db_path):
@@ -72,7 +112,7 @@ def save_prefs(store, updates):
     path = prefs_path(store.path)
     if store.is_source_location(path):
         return {}
-    with _PREFS_LOCK:
+    with _PREFS_LOCK, _cross_process_prefs_lock(path):
         current = load_prefs(store.path)
         if not isinstance(updates, dict) or not updates:
             return current
@@ -91,7 +131,7 @@ def record_recent_played(store, video_id, *, max_items=100):
     path = prefs_path(store.path)
     if store.is_source_location(path):
         return []
-    with _PREFS_LOCK:
+    with _PREFS_LOCK, _cross_process_prefs_lock(path):
         current = load_prefs(store.path)
         recent = [
             int(x) for x in current.get('recent_played', [])

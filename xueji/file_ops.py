@@ -178,6 +178,8 @@ def catalog_transfer(store, source, target, sid, root, moved):
                 (sid, e.relative_path, Path(e.relative_path).name, e.size, e.modified),
             )
         store.cache_media_info(sid, entries)
+    if getattr(store, '_search_index', None) is not None:
+        store._search_index.invalidate()
 
 
 def _existing_catalog_paths(store, sid):

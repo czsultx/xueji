@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import html
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import ipaddress
 import json
 import mimetypes
@@ -30,7 +30,8 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from catalog import catalog, Store
-from xueji.catalog_service import StorePool
+from xueji.catalog_service import PooledHTTPServer, StorePool
+from xueji.thumbnails import thumbnail_mime
 
 _EXTRA_MIME = {
     '.mp4': 'video/mp4',
@@ -61,6 +62,10 @@ _HTML_CSP = (
     "media-src 'self'; "
     "frame-ancestors 'none'"
 )
+
+_READ_OPS = frozenset({
+    'home', 'list', 'queue', 'detail', 'duplicates', 'milk_stats',
+})
 
 _WRITE_OPS = frozenset({
     'like', 'milk', 'milk_update', 'milk_delete', 'count', 'edit', 'tags',
@@ -123,16 +128,8 @@ def make_qr_svg(data, *, box_size=8, border=3):
     return ''.join(parts)
 
 
-def _subnet_broadcast(host_ip):
-    try:
-        net = ipaddress.IPv4Network(f'{host_ip}/24', strict=False)
-        return str(net.broadcast_address)
-    except ValueError:
-        return None
-
-
 class LanDiscoveryBeacon:
-    """UDP LAN auto-discovery responder & NIC-bound broadcaster on port 41888 (never leaks PIN)."""
+    """UDP LAN auto-discovery responder on port 41888 (never leaks PIN)."""
 
     def __init__(self, host, port, *, name=None, discovery_port=DISCOVERY_PORT):
         self.host = host
@@ -185,9 +182,6 @@ class LanDiscoveryBeacon:
                 sock.close()
         except OSError:
             return
-        t_announce = threading.Thread(target=self._announce_loop, daemon=True)
-        t_announce.start()
-        self._threads.append(t_announce)
 
     def _listen_loop(self, sock):
         reply = self.payload_bytes()
@@ -203,37 +197,6 @@ class LanDiscoveryBeacon:
                     sock.sendto(reply, addr)
                 except OSError:
                     pass
-
-    def _announce_loop(self):
-        msg = self.payload_bytes()
-        targets = []
-        sub_bcast = _subnet_broadcast(self.host)
-        if sub_bcast and sub_bcast != '255.255.255.255':
-            targets.append(sub_bcast)
-        targets.append('255.255.255.255')
-        try:
-            bcast = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            bcast.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            try:
-                # Bind to the active LAN interface so Windows does not route broadcasts out WSL/VPN adapters.
-                bcast.bind((self.host, 0))
-            except OSError:
-                pass
-        except OSError:
-            return
-        try:
-            while not self._stop.is_set():
-                for dest in targets:
-                    try:
-                        bcast.sendto(msg, (dest, self.discovery_port))
-                    except OSError:
-                        pass
-                self._stop.wait(2.5)
-        finally:
-            try:
-                bcast.close()
-            except OSError:
-                pass
 
     def stop(self):
         self._stop.set()
@@ -328,10 +291,18 @@ def discover_lan_ips():
     return ips
 
 
-class ShareServer(ThreadingHTTPServer):
+class ShareServer(PooledHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = (os.name != 'nt')
     request_queue_size = 64
+
+    def server_bind(self):
+        if os.name == 'nt' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
     def rotate_credentials(self):
         with self.auth_lock:
@@ -427,12 +398,22 @@ class Handler(BaseHTTPRequestHandler):
                     return _exec_heavy()
             return _exec_heavy()
 
+        if op in _READ_OPS:
+            if pool is not None:
+                with pool.borrow_store() as store:
+                    return catalog(store, args, allow_file_ops=allow_file_ops)
+            store = Store(srv.db, initialize_schema=False)
+            try:
+                return catalog(store, args, allow_file_ops=allow_file_ops)
+            finally:
+                store.close(checkpoint=False)
+
         with srv.lock:
             if pool is not None:
-                store = pool.get_store()
-                result = catalog(store, args, allow_file_ops=allow_file_ops)
+                with pool.borrow_store() as store:
+                    result = catalog(store, args, allow_file_ops=allow_file_ops)
                 if op in ('cover', 'trash', 'trash_folder', 'source_delete'):
-                    pool.invalidate_covers()
+                    pool.invalidate_covers(args.get('id') if op == 'cover' else None)
                 return result
             store = Store(srv.db, initialize_schema=False)
             try:
@@ -461,7 +442,12 @@ class Handler(BaseHTTPRequestHandler):
                 on_change = getattr(self.server, 'on_change', None)
                 if on_change is not None and op in _WRITE_OPS:
                     try:
-                        on_change(op)
+                        on_change(op, args.get('id'))
+                    except TypeError:
+                        try:
+                            on_change(op)
+                        except Exception:
+                            pass
                     except Exception:
                         pass
                 return self.send(200, json.dumps(result, ensure_ascii=False).encode('utf-8'), 'application/json')
@@ -538,12 +524,12 @@ class Handler(BaseHTTPRequestHandler):
     def _lookup_video_path(self, vid):
         pool = getattr(self.server, 'pool', None)
         if pool is not None:
-            conn = pool._get_ro_conn()
-            return conn.execute(
-                '''SELECT root,relative_path,v.name FROM videos v JOIN sources s ON s.id=v.source_id
-                   WHERE v.id=? AND missing=0''',
-                (vid,),
-            ).fetchone()
+            with pool.borrow_ro() as conn:
+                return conn.execute(
+                    '''SELECT root,relative_path,v.name FROM videos v JOIN sources s ON s.id=v.source_id
+                       WHERE v.id=? AND missing=0''',
+                    (vid,),
+                ).fetchone()
         with closing(sqlite3.connect(self.server.db.as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('PRAGMA busy_timeout=5000')
             return db.execute(
@@ -581,9 +567,10 @@ class Handler(BaseHTTPRequestHandler):
             if not cover:
                 return self.send_error(404)
             etag, img = cover
+            mime = thumbnail_mime(img)
             if self.headers.get('If-None-Match') == etag:
-                return self.send(304, b'', 'image/png', cache='private, max-age=300', etag=etag, head_only=head_only)
-            return self.send(200, img, 'image/png', cache='private, max-age=300', etag=etag, head_only=head_only)
+                return self.send(304, b'', mime, cache='private, max-age=300', etag=etag, head_only=head_only)
+            return self.send(200, img, mime, cache='private, max-age=300', etag=etag, head_only=head_only)
 
         row = self._lookup_video_path(vid)
         if not row:

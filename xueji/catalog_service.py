@@ -1,7 +1,11 @@
-"""Shared catalog business logic, cover LRU cache, and thread-local SQLite connection pool."""
+"""Shared catalog business logic, bounded HTTP worker pool, cover LRU cache, and bounded SQLite pool."""
 from collections import OrderedDict
+from contextlib import contextmanager
 import hashlib
+from http.server import HTTPServer
 from pathlib import Path
+import queue
+from socketserver import ThreadingMixIn
 import sqlite3
 import threading
 
@@ -141,105 +145,252 @@ def build_milk_stats_payload(store, *, year=None, month=None, date=None, video_i
     return payload
 
 
-class StorePool:
-    """Thread-local SQLite Store & read-only cover connection cache with clean invalidation on restore/shutdown."""
+class _DaemonWorkerPool:
+    """Bounded daemon thread pool so HTTP servers reuse workers without blocking process exit."""
 
-    def __init__(self, db_path, *, cover_cache_size=256):
+    def __init__(self, max_workers=32, max_queue=128):
+        self._max_workers = max(1, int(max_workers))
+        self._q = queue.Queue(maxsize=max(1, int(max_queue)))
+        self._lock = threading.Lock()
+        self._workers = 0
+        self._busy = 0
+        self._closed = False
+
+    def submit(self, fn, *args):
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                self._q.put_nowait((fn, args))
+            except queue.Full:
+                return False
+            needed = self._busy + self._q.qsize()
+            if needed > self._workers and self._workers < self._max_workers:
+                self._workers += 1
+                threading.Thread(target=self._run, daemon=True).start()
+            return True
+
+    def _run(self):
+        while True:
+            try:
+                item = self._q.get(timeout=30.0)
+            except queue.Empty:
+                with self._lock:
+                    if self._q.empty() or self._closed:
+                        self._workers = max(0, self._workers - 1)
+                        return
+                continue
+            if item is None:
+                with self._lock:
+                    self._workers = max(0, self._workers - 1)
+                return
+            fn, args = item
+            with self._lock:
+                self._busy += 1
+            try:
+                fn(*args)
+            finally:
+                with self._lock:
+                    self._busy = max(0, self._busy - 1)
+
+    def shutdown(self, on_drop=None):
+        with self._lock:
+            self._closed = True
+            dropped = []
+            while True:
+                try:
+                    item = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    dropped.append(item)
+            for _ in range(self._workers):
+                try:
+                    self._q.put_nowait(None)
+                except queue.Full:
+                    break
+        if on_drop is not None:
+            for fn, args in dropped:
+                on_drop(fn, args)
+
+
+class PooledHTTPServer(ThreadingMixIn, HTTPServer):
+    """HTTP server backed by a bounded daemon worker pool (replaces unbounded thread-per-connection)."""
+    daemon_threads = True
+    allow_reuse_address = False
+    request_queue_size = 64
+    max_workers = 32
+    max_queued_requests = 128
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._worker_pool = _DaemonWorkerPool(max_workers=self.max_workers, max_queue=self.max_queued_requests)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._worker_pool.submit(self.process_request_thread, request, client_address):
+            self.shutdown_request(request)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            pool = getattr(self, '_worker_pool', None)
+            if pool is not None:
+                pool.shutdown(on_drop=lambda _fn, args: self.shutdown_request(args[0]) if args else None)
+
+
+class StorePool:
+    """Bounded SQLite Store & read-only connection pool with explicit cover_epoch cache invalidation."""
+
+    def __init__(self, db_path, *, cover_cache_size=256, max_conns=8):
         self.db_path = Path(db_path).absolute()
-        self._local = threading.local()
         self._lock = threading.Lock()
         self._generation = 0
-        self._all_stores = set()
-        self._all_ro = set()
+        self._max_conns = max(1, int(max_conns))
+        self._store_idle = queue.LifoQueue(maxsize=self._max_conns)
+        self._ro_idle = queue.LifoQueue(maxsize=self._max_conns)
+        self._live_stores = set()
+        self._live_ro = set()
         self._cover_lock = threading.Lock()
         self._cover_cache = OrderedDict()
         self._cover_cache_size = max(16, int(cover_cache_size))
-        self._cover_data_version = None
+        self._cover_epoch = 0
 
-    def get_store(self):
-        gen = self._generation
-        entry = getattr(self._local, 'store_entry', None)
-        if entry is not None and entry[0] == gen:
-            return entry[1]
-        if entry is not None:
-            self._close_single_store(entry[1])
-            self._local.store_entry = None
+    def _new_store(self, gen):
         store = Store(self.db_path, initialize_schema=False, check_same_thread=False)
         with self._lock:
             if self._generation != gen:
                 store.close(checkpoint=False)
-                return self.get_store()
-            self._all_stores.add(store)
-        self._local.store_entry = (gen, store)
+                return None
+            self._live_stores.add(store)
         return store
 
-    def _get_ro_conn(self):
-        gen = self._generation
-        entry = getattr(self._local, 'ro_entry', None)
-        if entry is not None and entry[0] == gen:
-            return entry[1]
-        if entry is not None:
-            self._close_single_ro(entry[1])
-            self._local.ro_entry = None
+    def _new_ro(self, gen):
         conn = sqlite3.connect(self.db_path.as_uri() + '?mode=ro', uri=True, check_same_thread=False)
         conn.execute('PRAGMA busy_timeout=5000')
         conn.execute('PRAGMA cache_size=-8192')
         with self._lock:
             if self._generation != gen:
                 conn.close()
-                return self._get_ro_conn()
-            self._all_ro.add(conn)
-        self._local.ro_entry = (gen, conn)
+                return None
+            self._live_ro.add(conn)
         return conn
 
+    @contextmanager
+    def borrow_store(self):
+        store = None
+        gen = self._generation
+        while store is None:
+            try:
+                entry_gen, candidate = self._store_idle.get_nowait()
+            except queue.Empty:
+                gen = self._generation
+                store = self._new_store(gen)
+                continue
+            if entry_gen == gen:
+                store = candidate
+            else:
+                self._retire_store(candidate)
+        try:
+            yield store
+        finally:
+            try:
+                if store.db.in_transaction:
+                    store.db.rollback()
+            except sqlite3.Error:
+                pass
+            returned = False
+            with self._lock:
+                if self._generation == gen:
+                    try:
+                        self._store_idle.put_nowait((gen, store))
+                        returned = True
+                    except queue.Full:
+                        pass
+            if not returned:
+                self._retire_store(store)
+
+    @contextmanager
+    def borrow_ro(self):
+        conn = None
+        gen = self._generation
+        while conn is None:
+            try:
+                entry_gen, candidate = self._ro_idle.get_nowait()
+            except queue.Empty:
+                gen = self._generation
+                conn = self._new_ro(gen)
+                continue
+            if entry_gen == gen:
+                conn = candidate
+            else:
+                self._retire_ro(candidate)
+        try:
+            yield conn
+        finally:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            returned = False
+            with self._lock:
+                if self._generation == gen:
+                    try:
+                        self._ro_idle.put_nowait((gen, conn))
+                        returned = True
+                    except queue.Full:
+                        pass
+            if not returned:
+                self._retire_ro(conn)
+
     def get_cover(self, video_id):
-        """Return (etag, png_bytes) or None, backed by an in-memory LRU auto-invalidated via PRAGMA data_version."""
+        """Return (etag, image_bytes) or None, backed by an in-memory LRU invalidated explicitly via cover_epoch."""
         vid = int(video_id)
-        conn = self._get_ro_conn()
-        data_ver = conn.execute('PRAGMA data_version').fetchone()[0]
         with self._cover_lock:
-            if self._cover_data_version != data_ver:
-                self._cover_cache.clear()
-                self._cover_data_version = data_ver
+            epoch = self._cover_epoch
             cached = self._cover_cache.get(vid)
             if cached is not None:
                 self._cover_cache.move_to_end(vid)
                 return cached
-        row = conn.execute(
-            '''SELECT t.image FROM thumbnails t JOIN videos v ON v.id=t.video_id
-               WHERE v.id=? AND t.size=v.size AND t.modified=v.modified
-               AND t.relative_path=v.relative_path COLLATE NOCASE''',
-            (vid,),
-        ).fetchone()
+        with self.borrow_ro() as conn:
+            row = conn.execute(
+                '''SELECT t.image FROM thumbnails t JOIN videos v ON v.id=t.video_id
+                   WHERE v.id=? AND t.size=v.size AND t.modified=v.modified
+                   AND t.relative_path=v.relative_path COLLATE NOCASE''',
+                (vid,),
+            ).fetchone()
         if not row:
             return None
         img = row[0]
         etag = '"' + hashlib.sha256(img).hexdigest()[:16] + '"'
         item = (etag, img)
         with self._cover_lock:
-            if self._cover_data_version == data_ver:
+            if self._cover_epoch == epoch:
                 self._cover_cache[vid] = item
                 self._cover_cache.move_to_end(vid)
                 while len(self._cover_cache) > self._cover_cache_size:
                     self._cover_cache.popitem(last=False)
         return item
 
-    def invalidate_covers(self):
+    def invalidate_covers(self, video_id=None):
         with self._cover_lock:
-            self._cover_cache.clear()
-            self._cover_data_version = None
+            if video_id is not None:
+                self._cover_cache.pop(int(video_id), None)
+            else:
+                self._cover_epoch += 1
+                self._cover_cache.clear()
 
-    def _close_single_store(self, store):
+    def _retire_store(self, store):
         with self._lock:
-            self._all_stores.discard(store)
+            self._live_stores.discard(store)
         try:
             store.close(checkpoint=False)
         except Exception:
             pass
 
-    def _close_single_ro(self, conn):
+    def _retire_ro(self, conn):
         with self._lock:
-            self._all_ro.discard(conn)
+            self._live_ro.discard(conn)
         try:
             conn.close()
         except Exception:
@@ -248,10 +399,20 @@ class StorePool:
     def close_all(self):
         with self._lock:
             self._generation += 1
-            stores = list(self._all_stores)
-            ros = list(self._all_ro)
-            self._all_stores.clear()
-            self._all_ro.clear()
+            while True:
+                try:
+                    self._store_idle.get_nowait()
+                except queue.Empty:
+                    break
+            while True:
+                try:
+                    self._ro_idle.get_nowait()
+                except queue.Empty:
+                    break
+            stores = list(self._live_stores)
+            ros = list(self._live_ro)
+            self._live_stores.clear()
+            self._live_ro.clear()
         self.invalidate_covers()
         for store in stores:
             try:

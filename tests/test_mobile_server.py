@@ -391,6 +391,47 @@ class MobileServerTests(unittest.TestCase):
         finally:
             pool.close_all()
 
+    def test_share_server_socket_options_pagination_and_webp_cover_mime(self):
+        import os
+        from xueji.thumbnails import extract_frame, find_ffmpeg
+
+        self.assertEqual(share.ShareServer.allow_reuse_address, (os.name != 'nt'))
+        self.assertFalse(hasattr(share.LanDiscoveryBeacon, '_announce_loop'))
+
+        st, p1 = self.api({'op': 'list', 'source': self.sid, 'recursive': True, 'limit': 1, 'offset': 0})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(p1['videos']), 1)
+        self.assertEqual(p1['total_videos'], 2)
+        self.assertTrue(p1['has_more'])
+
+        st, p2 = self.api({'op': 'list', 'source': self.sid, 'recursive': True, 'limit': 1, 'offset': 1})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(p2['videos']), 1)
+        self.assertFalse(p2['has_more'])
+        self.assertEqual(p2['folders'], [])
+        self.assertEqual(p2['tags'], [])
+
+        # WebP cover MIME verification on /cover/<id>
+        import subprocess
+        sample_clip = self.base / 'sample.mp4'
+        subprocess.run(
+            [str(find_ffmpeg()), '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
+             'testsrc=size=320x180:rate=10', '-t', '1', '-c:v', 'mpeg4', '-y', str(sample_clip)],
+            check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        webp = extract_frame(sample_clip)
+        s = Store(self.db_path)
+        try:
+            s.set_thumbnail(s.video(self.vid), webp)
+        finally:
+            s.close()
+
+        cookie = {'Cookie': f'session={self.server.token}'}
+        st_c, hdrs_c, body_c = self.request('GET', f'/cover/{self.vid}', headers=cookie)
+        self.assertEqual(st_c, 200)
+        self.assertEqual(hdrs_c.get('Content-Type'), 'image/webp')
+        self.assertEqual(body_c, webp)
+
 
 if __name__ == '__main__':
     unittest.main()

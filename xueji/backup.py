@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from .paths import normalize_relative, normalize_root
-from .thumbnails import validate_png
+from .thumbnails import validate_thumbnail
 from .video_config import validate_config
 
 _BATCH_SIZE = 500
@@ -140,6 +140,8 @@ class BackupMixin:
                 except OSError:
                     pass
                 raise
+            if getattr(self, '_search_index', None) is not None:
+                self._search_index.invalidate()
             return before
         except (sqlite3.Error, TypeError, AttributeError) as exc:
             raise ValueError('无法恢复：备份无效、损坏或数据不兼容。当前存档保持不变。') from exc
@@ -192,7 +194,7 @@ class BackupMixin:
             if normalize_relative(record['relative_path']) != record['relative_path'] or record['missing'] not in (0, 1):
                 raise ValueError('备份中的目录路径或状态无效。')
         elif table == 'thumbnails':
-            validate_png(record['image'])
+            validate_thumbnail(record['image'])
             if normalize_relative(record['relative_path']) != record['relative_path'] or record['size'] < 0:
                 raise ValueError('备份中的缩略图指纹无效。')
         elif table == 'playback':
