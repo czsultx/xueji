@@ -33,7 +33,16 @@ from .file_ops import copy_paths, paste_files
 from .paths import has_reparse_component, normalize_relative, resolve_video
 from .prefs import load_prefs, record_recent_played, safe_int, save_prefs
 from .recycle import remove_candidate
-from .scanner import ScanCancelled, VIDEO_EXTENSIONS, scan
+from .scanner import (
+    ScanCancelled,
+    VIDEO_EXTENSIONS,
+    dedupe_folder_paths,
+    discover_new_folders,
+    resolve_source_folder,
+    scan,
+    scan_subfolders,
+)
+from .source_move import MoveCancelled, move_source, plan_source_move
 from .store import STATES, Store
 from .thumbnails import run_thumbnail_batch, thumbnail_mime
 from .win32_ui import InstanceActivator, ProcessJob, activate_webview_window, apply_webview_titlebar_dark
@@ -410,6 +419,10 @@ class DesktopController:
         self._thumb_state = {'running': False}
         self._thumb_cancel = threading.Event()
         self._thumb_thread = None
+        self._move_lock = threading.Lock()
+        self._move_state = {'running': False}
+        self._move_cancel = threading.Event()
+        self._move_thread = None
         self._push_lock = threading.Lock()
         self._last_light_push = None
         self._handlers = self._build_dispatch_table()
@@ -472,7 +485,14 @@ class DesktopController:
             'source_add': self._op_source_add,
             'source_edit': self._op_source_edit,
             'source_delete': self._op_source_delete,
+            'source_move_preview': lambda s, p: plan_source_move(
+                s, int(p['source_id']), p.get('dest_parent', ''), p.get('folder_name')
+            ),
+            'source_move_start': self._op_source_move_start,
             'scan_start': self._op_scan_start,
+            'scan_discover_new': self._op_scan_discover_new,
+            'scan_resolve_folder': self._op_scan_resolve_folder,
+            'scan_folders_start': self._op_scan_folders_start,
             'thumbs_start': self._op_thumbs_start,
             'collection_new': lambda s, p: {'id': s.add_collection(p['name'])},
             'collection_rename': self._op_collection_rename,
@@ -506,6 +526,13 @@ class DesktopController:
         if op == 'scan_cancel':
             with self._scan_lock:
                 self._scan_cancel.set()
+            return {'ok': True}
+        if op == 'source_move_status':
+            with self._move_lock:
+                return dict(self._move_state)
+        if op == 'source_move_cancel':
+            with self._move_lock:
+                self._move_cancel.set()
             return {'ok': True}
         if op == 'thumbs_status':
             with self._thumb_lock:
@@ -626,18 +653,65 @@ class DesktopController:
         return {'id': sid}
 
     def _op_source_edit(self, store, p):
+        with self._move_lock:
+            if self._move_state.get('running'):
+                raise ValueError('正在移动资料源，请等待完成后再编辑。')
         store.update_source(int(p['source_id']), p['name'], p['root'])
         return {'ok': True}
 
     def _op_source_delete(self, store, p):
+        with self._move_lock:
+            if self._move_state.get('running'):
+                raise ValueError('正在移动资料源，请等待完成后再移除。')
         self.player.close_window()
         store.delete_source(int(p['source_id']))
         self.pool.invalidate_covers()
         return {'ok': True}
 
+    def _op_source_move_start(self, store, p):
+        sid = int(p['source_id'])
+        dest_parent = p.get('dest_parent', '')
+        folder_name = p.get('folder_name')
+        auto_backup = bool(p.get('auto_backup', True))
+        plan = self._start_source_move(sid, dest_parent, folder_name, auto_backup=auto_backup)
+        return {'ok': True, 'plan': plan}
+
     def _op_scan_start(self, store, p):
         self._start_scan(int(p['source_id']))
         return {'ok': True}
+
+    def _op_scan_discover_new(self, store, p):
+        sid = int(p['source_id'])
+        source = store.source(sid)
+        base_folder = p.get('folder') or ''
+        top_level_only = bool(p.get('top_level_only'))
+        known = store.active_folders(sid)
+        return discover_new_folders(
+            source['root'],
+            known,
+            base_folder=base_folder,
+            top_level_only=top_level_only,
+        )
+
+    def _op_scan_resolve_folder(self, store, p):
+        sid = int(p['source_id'])
+        source = store.source(sid)
+        rel = resolve_source_folder(source['root'], p.get('path', ''))
+        return {'relative_path': rel, 'is_root': rel == ''}
+
+    def _op_scan_folders_start(self, store, p):
+        sid = int(p['source_id'])
+        source = store.source(sid)
+        raw_folders = p.get('folders')
+        if not isinstance(raw_folders, list) or not raw_folders:
+            raise ValueError('请先选择至少一个要扫描的文件夹。')
+        resolved = [resolve_source_folder(source['root'], item) for item in raw_folders]
+        if any(rel == '' for rel in resolved):
+            self._start_scan(sid)
+            return {'ok': True, 'full_scan': True}
+        clean = dedupe_folder_paths(resolved)
+        self._start_folders_scan(sid, clean)
+        return {'ok': True, 'full_scan': False, 'folders': clean}
 
     def _op_thumbs_start(self, store, p):
         sid = int(p['source_id']) if p.get('source_id') is not None else None
@@ -1081,7 +1155,9 @@ class DesktopController:
         return {'ok': True}
 
     def _start_scan(self, sid):
-        with self._scan_lock:
+        with self._move_lock, self._scan_lock:
+            if self._move_state.get('running'):
+                raise ValueError('正在移动资料源，请等待完成后再扫描。')
             if self._scan_state.get('running'):
                 raise ValueError('已有目录扫描正在进行中。')
             store = self._open_store()
@@ -1092,7 +1168,7 @@ class DesktopController:
                 store.close(checkpoint=False)
             self._scan_cancel.clear()
             self._scan_state = {
-                'running': True, 'source_id': sid, 'source_name': source['name'],
+                'running': True, 'partial': False, 'source_id': sid, 'source_name': source['name'],
                 'found': 0, 'done': False, 'error': None, 'summary': None,
             }
 
@@ -1124,12 +1200,144 @@ class DesktopController:
             self._scan_thread = t
             t.start()
 
+    def _start_folders_scan(self, sid, clean_folders):
+        with self._move_lock, self._scan_lock:
+            if self._move_state.get('running'):
+                raise ValueError('正在移动资料源，请等待完成后再扫描。')
+            if self._scan_state.get('running'):
+                raise ValueError('已有目录扫描正在进行中。')
+            store = self._open_store()
+            try:
+                source = store.source(sid)
+                cached = store.media_cache(sid)
+            finally:
+                store.close(checkpoint=False)
+            self._scan_cancel.clear()
+            self._scan_state = {
+                'running': True,
+                'partial': True,
+                'source_id': sid,
+                'source_name': source['name'],
+                'folders': list(clean_folders),
+                'current_folder': clean_folders[0] if clean_folders else '',
+                'found': 0,
+                'done': False,
+                'error': None,
+                'summary': None,
+            }
+
+            def worker():
+                try:
+                    snapshots = scan_subfolders(
+                        source['root'],
+                        clean_folders,
+                        cached_media=cached,
+                        cancelled=self._scan_cancel.is_set,
+                        progress=lambda count, folder='': self._update_scan(found=count, current_folder=folder),
+                    )
+                    if self._scan_cancel.is_set():
+                        raise ScanCancelled('已取消扫描，原存档保持不变。')
+                    s = self._open_store()
+                    try:
+                        summary = s.apply_folder_scans(sid, snapshots)
+                    finally:
+                        s.close(checkpoint=False)
+                    self.pool.invalidate_covers()
+                    self._update_scan(running=False, done=True, summary=summary)
+                    if self.on_push:
+                        self.on_push({'event': 'scan_done', 'source_id': sid, 'partial': True, 'summary': summary})
+                except ScanCancelled:
+                    self._update_scan(running=False, done=True, error='已取消扫描，原存档保持不变。')
+                except Exception as exc:
+                    self._update_scan(running=False, done=True, error=str(exc))
+
+            t = threading.Thread(target=worker, daemon=True)
+            self._scan_thread = t
+            t.start()
+
     def _update_scan(self, **fields):
         with self._scan_lock:
             self._scan_state.update(fields)
 
+    def _start_source_move(self, sid, dest_parent, folder_name=None, *, auto_backup=True):
+        with self._move_lock, self._scan_lock, self._thumb_lock:
+            if self._move_state.get('running'):
+                raise ValueError('已有资料源移动任务正在进行中。')
+            if self._scan_state.get('running'):
+                raise ValueError('正在扫描目录，请等待扫描完成后再移动资料源。')
+            if self._thumb_state.get('running'):
+                raise ValueError('正在生成封面，请等待完成后再移动资料源。')
+            store = self._open_store()
+            try:
+                plan = plan_source_move(store, sid, dest_parent, folder_name)
+            finally:
+                store.close(checkpoint=False)
+            if not plan['ok']:
+                raise ValueError(plan['error'])
+            self._move_cancel.clear()
+            self._move_state = {
+                'running': True,
+                'done': False,
+                'error': None,
+                'result': None,
+                'phase': 'preparing',
+                'source_id': sid,
+                'source_name': plan['source_name'],
+                'target_dir': plan['target_dir'],
+                'mode': plan['mode'],
+                'files_done': 0,
+                'files_total': plan['file_count'],
+                'bytes_done': 0,
+                'bytes_total': plan['total_bytes'],
+                'current': '',
+            }
+
+            def worker():
+                s = None
+                try:
+                    s = self._open_store()
+                    result = move_source(
+                        s,
+                        sid,
+                        dest_parent,
+                        folder_name,
+                        auto_backup=auto_backup,
+                        cancelled=self._move_cancel.is_set,
+                        progress=lambda info: self._update_move(**info),
+                        on_before_move=lambda _plan: self.player.close_window(),
+                    )
+                    self.pool.invalidate_covers()
+                    self._update_move(
+                        running=False,
+                        done=True,
+                        phase='done',
+                        result=result,
+                        files_done=plan['file_count'],
+                        bytes_done=plan['total_bytes'],
+                    )
+                    if self.on_push:
+                        self.on_push({'event': 'move_done', 'result': result})
+                except MoveCancelled as exc:
+                    self._update_move(running=False, done=True, phase='cancelled', error=str(exc))
+                except Exception as exc:
+                    self._update_move(running=False, done=True, phase='error', error=str(exc))
+                finally:
+                    if s is not None:
+                        s.close(checkpoint=False)
+
+            t = threading.Thread(target=worker, daemon=True)
+            self._move_thread = t
+            t.start()
+            return plan
+
+    def _update_move(self, **fields):
+        with self._move_lock:
+            self._move_state.update(fields)
+
     def _start_thumbs(self, *, source_id=None, video_ids=None, force=False):
-        with self._thumb_lock:
+        with self._move_lock, self._thumb_lock:
+            if self._move_state.get('running'):
+                raise ValueError('正在移动资料源，请等待完成后再生成封面。')
             if self._thumb_state.get('running'):
                 raise ValueError('已有缩略图生成任务正在运行。')
             store = self._open_store()
@@ -1198,12 +1406,17 @@ class DesktopController:
 
     def quiesce_workers(self, *, stop_share=True, close_player=True, timeout=5.0):
         """Cancel and wait for active background workers and close pooled DB connections."""
+        with self._move_lock:
+            self._move_cancel.set()
+            move_t = self._move_thread
         with self._scan_lock:
             self._scan_cancel.set()
             scan_t = self._scan_thread
         with self._thumb_lock:
             self._thumb_cancel.set()
             thumb_t = self._thumb_thread
+        if move_t is not None and move_t.is_alive():
+            move_t.join(timeout=timeout)
         if scan_t is not None and scan_t.is_alive():
             scan_t.join(timeout=timeout)
         if thumb_t is not None and thumb_t.is_alive():
@@ -1439,11 +1652,19 @@ class DesktopBridge:
         dark = str(theme).lower() == 'dark'
         return {'ok': apply_webview_titlebar_dark(self.window, dark)}
 
-    def pick_folder(self, title='选择资料源根目录'):
+    def pick_folder(self, title='选择资料源根目录', directory=''):
         import webview
         if not self.window:
             return None
-        res = self.window.create_file_dialog(webview.FileDialog.FOLDER)
+        kwargs = {}
+        if directory:
+            try:
+                d = Path(directory)
+                if d.is_dir():
+                    kwargs['directory'] = str(d)
+            except OSError:
+                pass
+        res = self.window.create_file_dialog(webview.FileDialog.FOLDER, **kwargs)
         if res and len(res) > 0:
             return str(res[0])
         return None

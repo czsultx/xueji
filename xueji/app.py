@@ -146,6 +146,9 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
         sources = tk.Menu(menu, tearoff=False)
         sources.add_command(label='添加资料源…', command=self.add_source)
         sources.add_command(label='编辑资料源 / 修改根目录…', command=self.edit_source)
+        sources.add_command(label='移动资料源…', command=self.move_source)
+        sources.add_command(label='发现并扫描新增文件夹…', command=self.discover_and_scan_folders)
+        sources.add_command(label='仅扫描指定文件夹…', command=self.pick_and_scan_folder)
         sources.add_command(label='手动更新目录', accelerator='F5', command=self.scan_source)
         sources.add_separator()
         sources.add_command(label='移除资料源存档…', command=self.remove_source)
@@ -232,8 +235,11 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
         source_menu = ttk.Menubutton(top, text='资料管理 ▾', style='TButton')
         source_menu.pack(side='right')
         commands = tk.Menu(source_menu, tearoff=False)
+        commands.add_command(label='发现并扫描新增文件夹…', command=self.discover_and_scan_folders)
+        commands.add_command(label='仅扫描指定文件夹…', command=self.pick_and_scan_folder)
         commands.add_command(label='手动更新目录', command=self.scan_source)
         commands.add_command(label='补充视频图片', command=self.generate_thumbnails)
+        commands.add_command(label='移动资料源…', command=self.move_source)
         commands.add_command(label='修改根目录', command=self.edit_source)
         source_menu.configure(menu=commands)
         self.subtitle_var = tk.StringVar(value='只读取存档，不会自动扫描硬盘')
@@ -686,6 +692,22 @@ class Application(Actions, ThumbnailUI, NavUI, DetailUI):
             menu.add_command(label='打开文件夹' if folder else '播放视频', command=self.activate_selection)
             if row:
                 menu.add_command(label='打开所在文件夹', command=lambda: self.open_video(folder=True))
+            if folder and folder['relative_path']:
+                menu.add_command(
+                    label='仅扫描此文件夹',
+                    command=lambda f_sid=folder['source_id'], f_rel=folder['relative_path']: self.scan_folders(f_sid, [f_rel]),
+                )
+                menu.add_command(
+                    label='发现新增子文件夹…',
+                    command=lambda f_sid=folder['source_id'], f_rel=folder['relative_path']: self.discover_and_scan_folders(f_sid, f_rel),
+                )
+        elif not single:
+            sel_folders = self.selected_folders()
+            if sel_folders and len(sel_folders) == len(self.video_tree.selection()) and len({s for s, _ in sel_folders}) == 1:
+                menu.add_command(
+                    label=f'仅扫描所选文件夹 ({len(sel_folders)} 个)',
+                    command=lambda s=sel_folders[0][0], fls=[p for _, p in sel_folders]: self.scan_folders(s, fls),
+                )
         if row or (folder and folder['relative_path']):
             menu.add_command(label='剪切', command=lambda: self.copy_files(True))
             menu.add_command(label='复制', command=lambda: self.copy_files(False))

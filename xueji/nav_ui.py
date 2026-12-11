@@ -225,25 +225,37 @@ class NavUI:
     def nav_folder_menu(self, event):
         item = self.nav.identify_row(event.y)
         scope, _ = self.nav_map.get(item, ({}, ''))
+        sid = scope.get('source_id')
         folder = scope.get('folder')
-        if not folder:
+        if sid is None:
             return
-        sid = scope['source_id']
-        liked = self.folder_meta.get((sid, folder.casefold()), {}).get('favorite', False)
-
-        def apply(add):
-            self.flush_editor()
-            if add:
-                self.store.add_like(folders=[(sid, folder)])
-            else:
-                self.store.mark_folders([(sid, folder)], 'favorite', False)
-            self.refresh_all()
 
         self.nav_menu.delete(0, 'end')
-        self.nav_menu.add_command(label='喜欢 +1', command=lambda: apply(True))
-        self.add_like_count_menu(self.nav_menu, folder=(sid, folder))
-        if liked:
-            self.nav_menu.add_command(label='不喜欢（清零）', command=lambda: apply(False))
+        if not folder:
+            self.nav_menu.add_command(label='发现并扫描新增文件夹…', command=lambda s=sid: self.discover_and_scan_folders(s))
+            self.nav_menu.add_command(label='仅扫描指定文件夹…', command=lambda s=sid: self.pick_and_scan_folder(s))
+            self.nav_menu.add_command(label='全量更新目录', command=lambda s=sid: self.scan_source(s))
+            self.nav_menu.add_separator()
+            self.nav_menu.add_command(label='移动资料源…', command=lambda s=sid: self.move_source(s))
+            self.nav_menu.add_command(label='编辑资料源…', command=lambda s=sid, it=item: (self.navigate(it), self.edit_source()))
+        else:
+            liked = self.folder_meta.get((sid, folder.casefold()), {}).get('favorite', False)
+
+            def apply(add):
+                self.flush_editor()
+                if add:
+                    self.store.add_like(folders=[(sid, folder)])
+                else:
+                    self.store.mark_folders([(sid, folder)], 'favorite', False)
+                self.refresh_all()
+
+            self.nav_menu.add_command(label='仅扫描此文件夹', command=lambda s=sid, f=folder: self.scan_folders(s, [f]))
+            self.nav_menu.add_command(label='发现新增子文件夹…', command=lambda s=sid, f=folder: self.discover_and_scan_folders(s, f))
+            self.nav_menu.add_separator()
+            self.nav_menu.add_command(label='喜欢 +1', command=lambda: apply(True))
+            self.add_like_count_menu(self.nav_menu, folder=(sid, folder))
+            if liked:
+                self.nav_menu.add_command(label='不喜欢（清零）', command=lambda: apply(False))
         try:
             self.nav_menu.tk_popup(event.x_root, event.y_root)
         finally:

@@ -289,8 +289,12 @@ class Store(BackupMixin, VideoConfigs):
                 )
         self._search_index.invalidate()
 
-    def apply_scan(self, source_id, entries):
-        self.source(source_id)
+    @staticmethod
+    def _is_ascii_nocase_safe(value):
+        return all(ord(c) < 128 or not c.isalpha() or c.lower() == c.upper() for c in value)
+
+    @staticmethod
+    def _normalize_scan_rows(source_id, entries):
         normalized_entries = []
         validated = []
         for e in entries:
@@ -307,6 +311,400 @@ class Store(BackupMixin, VideoConfigs):
         for _, relative, *_ in validated:
             parts = relative.split('/')[:-1]
             folder_paths.update('/'.join(parts[:i]) for i in range(1, len(parts) + 1))
+        return validated, normalized_entries, folder_paths
+
+    def relocate_source_root(self, source_id, new_root, *, modified_updates=None):
+        """Update a source root after an explicit disk move, syncing mtimes on cross-FS moves."""
+        self.source(source_id)
+        norm_root = normalize_root(new_root)
+        mod_map = modified_updates or {}
+        with self.db:
+            self.db.execute('UPDATE sources SET root=? WHERE id=?', (norm_root, source_id))
+            rows = self.db.execute(
+                'SELECT id, relative_path, size, modified FROM videos WHERE source_id=?',
+                (source_id,),
+            ).fetchall()
+            if mod_map:
+                for vid, rel, size, mod in rows:
+                    entry = mod_map.get(rel.casefold())
+                    if entry is None:
+                        continue
+                    expected_size, new_mtime = entry
+                    if size == expected_size and mod != new_mtime:
+                        self.db.execute(
+                            'UPDATE thumbnails SET modified=? WHERE video_id=? AND size=? AND modified=?',
+                            (new_mtime, vid, size, mod),
+                        )
+                        self.db.execute(
+                            'UPDATE playback SET modified=? WHERE video_id=? AND size=? AND modified=?',
+                            (new_mtime, vid, size, mod),
+                        )
+                        self.db.execute(
+                            'UPDATE media_info SET modified=? WHERE video_id=? AND size=? AND modified=?',
+                            (new_mtime, vid, size, mod),
+                        )
+                        self.db.execute('UPDATE videos SET modified=? WHERE id=?', (new_mtime, vid))
+        return {'moved_videos': len(rows), 'new_videos': 0}
+
+    def merge_source_into(self, source_id, target_source_id, dest_prefix, *,
+                          modified_updates=None, scanned_entries=None, scanned_folders=None):
+        """Atomically merge source_id into target_source_id under dest_prefix, preserving video IDs and metadata."""
+        if int(source_id) == int(target_source_id):
+            raise ValueError('不能将资料源合并到自身。')
+        self.source(source_id)
+        target_source = self.source(target_source_id)
+        dest_prefix = normalize_relative(dest_prefix)
+        target_name = target_source['name']
+        mod_map = modified_updates or {}
+
+        validated_entries = []
+        normalized_media = []
+        norm_scanned_folders = set()
+        if scanned_entries:
+            validated_entries, normalized_media, entry_folders = self._normalize_scan_rows(
+                target_source_id, scanned_entries
+            )
+            norm_scanned_folders.update(entry_folders)
+        if scanned_folders:
+            norm_scanned_folders.update(normalize_relative(f) for f in scanned_folders if f)
+
+        parts = dest_prefix.split('/')
+        prefix_ancestors = ['/'.join(parts[:i]) for i in range(1, len(parts) + 1)]
+
+        with self.db:
+            rows = self.db.execute(
+                'SELECT id, relative_path, size, modified FROM videos WHERE source_id=?',
+                (source_id,),
+            ).fetchall()
+            rel_map = {}
+            for vid, old_rel, size, mod in rows:
+                new_rel = f'{dest_prefix}/{old_rel}'
+                new_mod = mod
+                upd = mod_map.get(old_rel.casefold())
+                if upd is not None and upd[0] == size:
+                    new_mod = upd[1]
+                self.db.execute(
+                    'DELETE FROM videos WHERE source_id=? AND relative_path=? AND missing=1 AND id!=?',
+                    (target_source_id, new_rel, vid),
+                )
+                self.db.execute(
+                    '''UPDATE thumbnails SET relative_path=?,
+                       modified=CASE WHEN size=? AND modified=? THEN ? ELSE modified END
+                       WHERE video_id=?''',
+                    (new_rel, size, mod, new_mod, vid),
+                )
+                self.db.execute(
+                    '''UPDATE playback SET relative_path=?,
+                       modified=CASE WHEN size=? AND modified=? THEN ? ELSE modified END
+                       WHERE video_id=?''',
+                    (new_rel, size, mod, new_mod, vid),
+                )
+                if new_mod != mod:
+                    self.db.execute(
+                        'UPDATE media_info SET modified=? WHERE video_id=? AND size=? AND modified=?',
+                        (new_mod, vid, size, mod),
+                    )
+                self.db.execute(
+                    'UPDATE videos SET source_id=?, relative_path=?, modified=? WHERE id=?',
+                    (target_source_id, new_rel, new_mod, vid),
+                )
+                rel_map[vid] = new_rel
+
+            migrated_ids = list(rel_map.keys())
+            for start in range(0, len(migrated_ids), 500):
+                chunk = migrated_ids[start:start + 500]
+                marks = ','.join('?' for _ in chunk)
+                cfg_rows = self.db.execute(
+                    f'SELECT video_id, document FROM video_configs WHERE video_id IN ({marks})',
+                    chunk,
+                ).fetchall()
+                cfg_updates = []
+                for vid, doc in cfg_rows:
+                    try:
+                        data = json.loads(doc)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    data['source'] = target_name
+                    data['video'] = rel_map[vid]
+                    cfg_updates.append((json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), vid))
+                if cfg_updates:
+                    self.db.executemany('UPDATE video_configs SET document=? WHERE video_id=?', cfg_updates)
+
+            if rel_map:
+                self.db.executemany(
+                    'UPDATE milk_logs SET source_name=?, relative_path=? WHERE video_id=?',
+                    [(target_name, new_rel, vid) for vid, new_rel in rel_map.items()],
+                )
+
+            self.db.executemany(
+                'INSERT INTO directories(source_id,relative_path) VALUES (?,?) '
+                'ON CONFLICT(source_id,relative_path) DO UPDATE SET missing=0',
+                [(target_source_id, p) for p in prefix_ancestors],
+            )
+
+            dir_rows = self.db.execute(
+                'SELECT relative_path, missing FROM directories WHERE source_id=?',
+                (source_id,),
+            ).fetchall()
+            if dir_rows:
+                self.db.executemany(
+                    '''INSERT INTO directories(source_id, relative_path, missing) VALUES (?,?,?)
+                       ON CONFLICT(source_id, relative_path) DO UPDATE SET
+                       missing=MIN(directories.missing, excluded.missing)''',
+                    [(target_source_id, f'{dest_prefix}/{rel}', miss) for rel, miss in dir_rows],
+                )
+                self.db.execute('DELETE FROM directories WHERE source_id=?', (source_id,))
+
+            fm_rows = self.db.execute(
+                'SELECT path, favorite, pinned FROM folder_marks WHERE source_id=?',
+                (source_id,),
+            ).fetchall()
+            if fm_rows:
+                self.db.executemany(
+                    'INSERT OR REPLACE INTO folder_marks(source_id, path, favorite, pinned) VALUES (?,?,?,?)',
+                    [(target_source_id, f'{dest_prefix}/{p}', fav, pin) for p, fav, pin in fm_rows],
+                )
+                self.db.execute('DELETE FROM folder_marks WHERE source_id=?', (source_id,))
+
+            ft_rows = self.db.execute(
+                'SELECT path, tag FROM folder_tags WHERE source_id=?',
+                (source_id,),
+            ).fetchall()
+            if ft_rows:
+                self.db.executemany(
+                    'INSERT OR IGNORE INTO folder_tags(source_id, path, tag) VALUES (?,?,?)',
+                    [(target_source_id, f'{dest_prefix}/{p}', tag) for p, tag in ft_rows],
+                )
+                self.db.execute('DELETE FROM folder_tags WHERE source_id=?', (source_id,))
+
+            fo_rows = self.db.execute(
+                'SELECT path, opens FROM folder_opens WHERE source_id=?',
+                (source_id,),
+            ).fetchall()
+            if fo_rows:
+                self.db.executemany(
+                    'INSERT OR REPLACE INTO folder_opens(source_id, path, opens) VALUES (?,?,?)',
+                    [(target_source_id, f'{dest_prefix}/{p}', opens) for p, opens in fo_rows],
+                )
+                self.db.execute('DELETE FROM folder_opens WHERE source_id=?', (source_id,))
+
+            fl_rows = self.db.execute(
+                'SELECT path, extra FROM folder_like_bonus WHERE source_id=?',
+                (source_id,),
+            ).fetchall()
+            if fl_rows:
+                self.db.executemany(
+                    'INSERT OR REPLACE INTO folder_like_bonus(source_id, path, extra) VALUES (?,?,?)',
+                    [(target_source_id, f'{dest_prefix}/{p}', extra) for p, extra in fl_rows],
+                )
+                self.db.execute('DELETE FROM folder_like_bonus WHERE source_id=?', (source_id,))
+
+            before_count = self.db.execute(
+                'SELECT COUNT(*) FROM videos WHERE source_id=?',
+                (target_source_id,),
+            ).fetchone()[0]
+            if norm_scanned_folders:
+                self.db.executemany(
+                    'INSERT INTO directories(source_id,relative_path) VALUES (?,?) '
+                    'ON CONFLICT(source_id,relative_path) DO UPDATE SET missing=0',
+                    [(target_source_id, p) for p in sorted(norm_scanned_folders, key=str.casefold)],
+                )
+            if validated_entries:
+                existing_target = {
+                    rel.casefold(): vid
+                    for vid, rel in self.db.execute(
+                        'SELECT id, relative_path FROM videos WHERE source_id=?',
+                        (target_source_id,),
+                    )
+                }
+                to_rename = []
+                to_upsert = []
+                for row in validated_entries:
+                    _, rel, name, size, mod = row
+                    vid_existing = existing_target.get(rel.casefold())
+                    if vid_existing is not None:
+                        to_rename.append((rel, name, size, mod, vid_existing))
+                    else:
+                        to_upsert.append(row)
+                if to_rename:
+                    self.db.executemany(
+                        'UPDATE videos SET relative_path=?,name=?,size=?,modified=?,missing=0 WHERE id=?',
+                        to_rename,
+                    )
+                if to_upsert:
+                    self.db.executemany(
+                        '''INSERT INTO videos(source_id,relative_path,name,size,modified)
+                           VALUES (?,?,?,?,?) ON CONFLICT(source_id,relative_path) DO UPDATE SET
+                           name=excluded.name,size=excluded.size,modified=excluded.modified,missing=0''',
+                        to_upsert,
+                    )
+                self._cache_normalized_media_info(target_source_id, normalized_media)
+            after_count = self.db.execute(
+                'SELECT COUNT(*) FROM videos WHERE source_id=?',
+                (target_source_id,),
+            ).fetchone()[0]
+            new_videos = max(0, after_count - before_count)
+
+            remaining = self.db.execute('SELECT COUNT(*) FROM videos WHERE source_id=?', (source_id,)).fetchone()[0]
+            if remaining:
+                raise RuntimeError('资料源仍有未迁移的视频记录，已中止合并。')
+            self.db.execute('DELETE FROM sources WHERE id=?', (source_id,))
+        self._search_index.invalidate()
+        return {'moved_videos': len(rel_map), 'new_videos': new_videos}
+
+    def apply_folder_scans(self, source_id, folder_snapshots):
+        """Apply partial scans scoped strictly to the given subfolders of source_id in one transaction."""
+        self.source(source_id)
+        if not folder_snapshots:
+            return {'found': 0, 'new': 0, 'missing': 0, 'folders': [], 'skipped': 0, 'new_video_ids': []}
+
+        prepared = []
+        total_found = 0
+        total_skipped = 0
+        for raw_folder, entries in folder_snapshots:
+            folder_rel = normalize_relative(raw_folder)
+            folder_cf = folder_rel.casefold()
+            validated, normalized_entries, entry_folders = self._normalize_scan_rows(source_id, entries)
+            for _, rel, *_ in validated:
+                if not rel.casefold().startswith(folder_cf + '/'):
+                    raise ValueError(f'扫描结果路径「{rel}」超出了目标文件夹「{folder_rel}」。')
+            parts = folder_rel.split('/')
+            folder_paths = {'/'.join(parts[:i]) for i in range(1, len(parts) + 1)}
+            for f in entry_folders:
+                f_cf = f.casefold()
+                if f_cf == folder_cf or f_cf.startswith(folder_cf + '/') or folder_cf.startswith(f_cf + '/'):
+                    folder_paths.add(f)
+            total_found += len(validated)
+            total_skipped += getattr(entries, 'skipped', 0)
+            prepared.append((folder_rel, folder_cf, validated, normalized_entries, folder_paths))
+
+        new_video_ids = []
+        total_scoped_missing = 0
+        with self.db:
+            for folder_rel, folder_cf, validated, normalized_entries, folder_paths in prepared:
+                ascii_safe = self._is_ascii_nocase_safe(folder_rel)
+                if ascii_safe:
+                    p_start, p_end = _folder_bounds(folder_rel)
+                    video_sql = (
+                        'SELECT id,relative_path,name,size,modified,missing FROM videos '
+                        'WHERE source_id=? AND relative_path>=? COLLATE NOCASE AND relative_path<? COLLATE NOCASE'
+                    )
+                    video_args = (source_id, p_start, p_end)
+                    dir_sql = (
+                        'SELECT relative_path,missing FROM directories WHERE source_id=? AND '
+                        '(relative_path=? COLLATE NOCASE OR (relative_path>=? COLLATE NOCASE AND relative_path<? COLLATE NOCASE))'
+                    )
+                    dir_args = (source_id, folder_rel, p_start, p_end)
+                else:
+                    video_sql = 'SELECT id,relative_path,name,size,modified,missing FROM videos WHERE source_id=?'
+                    video_args = (source_id,)
+                    dir_sql = 'SELECT relative_path,missing FROM directories WHERE source_id=?'
+                    dir_args = (source_id,)
+
+                existing_videos = {
+                    rel.casefold(): (vid, rel, name, size, mod, missing)
+                    for vid, rel, name, size, mod, missing in self.db.execute(video_sql, video_args)
+                    if rel.casefold().startswith(folder_cf + '/')
+                }
+                seen_videos = {rel.casefold() for _, rel, *_ in validated}
+                vanished_vids = [
+                    (vid,) for key, (vid, _, _, _, _, missing) in existing_videos.items()
+                    if missing == 0 and key not in seen_videos
+                ]
+                if vanished_vids:
+                    self.db.executemany('UPDATE videos SET missing=1 WHERE id=?', vanished_vids)
+
+                existing_media = {}
+                existing_vids = [v[0] for v in existing_videos.values()]
+                for start in range(0, len(existing_vids), 500):
+                    chunk = existing_vids[start:start + 500]
+                    marks = ','.join('?' for _ in chunk)
+                    for vid, msize, mmod, mdur, mw, mh in self.db.execute(
+                        f'SELECT video_id, size, modified, duration, width, height FROM media_info WHERE video_id IN ({marks})',
+                        chunk,
+                    ):
+                        existing_media[vid] = (msize, mmod, mdur, mw, mh)
+
+                to_upsert = []
+                to_rename_update = []
+                media_dirty = []
+                newly_added_keys = set()
+                for row, m_entry in zip(validated, normalized_entries):
+                    _, rel, name, size, mod = row
+                    key = rel.casefold()
+                    prev = existing_videos.get(key)
+                    if prev is None:
+                        to_upsert.append(row)
+                        media_dirty.append(m_entry)
+                        newly_added_keys.add(key)
+                    else:
+                        vid, prev_rel, prev_name, prev_size, prev_mod, prev_missing = prev
+                        if prev_rel != rel:
+                            to_rename_update.append((rel, name, size, mod, vid))
+                        elif prev_name != name or prev_size != size or prev_mod != mod or prev_missing != 0:
+                            to_upsert.append(row)
+                        em = existing_media.get(vid)
+                        _, _, _, dur, w, h = m_entry
+                        if em != (size, mod, dur, w, h):
+                            media_dirty.append(m_entry)
+                if to_rename_update:
+                    self.db.executemany(
+                        'UPDATE videos SET relative_path=?,name=?,size=?,modified=?,missing=0 WHERE id=?',
+                        to_rename_update,
+                    )
+                if to_upsert:
+                    self.db.executemany('''INSERT INTO videos(source_id,relative_path,name,size,modified)
+                        VALUES (?,?,?,?,?) ON CONFLICT(source_id,relative_path) DO UPDATE SET
+                        name=excluded.name,size=excluded.size,modified=excluded.modified,missing=0''', to_upsert)
+
+                seen_folders = {p.casefold() for p in folder_paths}
+                existing_dirs = {
+                    rel.casefold(): (rel, missing)
+                    for rel, missing in self.db.execute(dir_sql, dir_args)
+                    if rel.casefold() == folder_cf or rel.casefold().startswith(folder_cf + '/')
+                }
+                vanished_dirs = [
+                    (source_id, rel) for key, (rel, missing) in existing_dirs.items()
+                    if missing == 0 and key not in seen_folders
+                ]
+                if vanished_dirs:
+                    self.db.executemany('UPDATE directories SET missing=1 WHERE source_id=? AND relative_path=?', vanished_dirs)
+                dirs_to_upsert = [
+                    (source_id, path) for path in folder_paths
+                    if path.casefold() not in existing_dirs or existing_dirs[path.casefold()][1] != 0
+                ]
+                if dirs_to_upsert:
+                    self.db.executemany('''INSERT INTO directories(source_id,relative_path) VALUES (?,?)
+                        ON CONFLICT(source_id,relative_path) DO UPDATE SET missing=0''', dirs_to_upsert)
+
+                if media_dirty:
+                    self._cache_normalized_media_info(source_id, media_dirty)
+                if newly_added_keys:
+                    for vid, rel, *_ in self.db.execute(video_sql, video_args):
+                        if rel.casefold() in newly_added_keys:
+                            new_video_ids.append(vid)
+                total_scoped_missing += sum(1 for key in existing_videos if key not in seen_videos)
+
+            self.db.execute(
+                'UPDATE sources SET last_scan=? WHERE id=?',
+                (datetime.now().isoformat(timespec='seconds'), source_id),
+            )
+        self._search_index.invalidate()
+        unique_new_ids = list(dict.fromkeys(new_video_ids))
+        return {
+            'found': total_found,
+            'new': len(unique_new_ids),
+            'missing': total_scoped_missing,
+            'folders': [p[0] for p in prepared],
+            'skipped': total_skipped,
+            'new_video_ids': unique_new_ids,
+        }
+
+    def apply_scan(self, source_id, entries):
+        self.source(source_id)
+        validated, normalized_entries, folder_paths = self._normalize_scan_rows(source_id, entries)
 
         seen_videos = {rel.casefold() for _, rel, *_ in validated}
         seen_folders = {p.casefold() for p in folder_paths}
@@ -1026,7 +1424,7 @@ class Store(BackupMixin, VideoConfigs):
                 include(sid, rel.rsplit('/', 1)[0])
         return {sid: sorted(b.values(), key=str.casefold) for sid, b in by_source.items()}
 
-    def folders(self, source_id):
+    def _collect_folders(self, source_id, *, active_only=False):
         folders = {}
 
         def include(path):
@@ -1035,12 +1433,25 @@ class Store(BackupMixin, VideoConfigs):
                 candidate = parent + '/' + part if parent else part
                 parent = folders.setdefault(candidate.casefold(), candidate)
 
-        for row in self.db.execute('SELECT relative_path FROM directories WHERE source_id=? ORDER BY relative_path', (source_id,)):
+        missing_clause = ' AND missing=0' if active_only else ''
+        for row in self.db.execute(
+            f'SELECT relative_path FROM directories WHERE source_id=?{missing_clause} ORDER BY relative_path',
+            (source_id,),
+        ):
             include(row[0])
-        for row in self.db.execute('SELECT relative_path FROM videos WHERE source_id=?', (source_id,)):
+        for row in self.db.execute(
+            f'SELECT relative_path FROM videos WHERE source_id=?{missing_clause}',
+            (source_id,),
+        ):
             if '/' in row[0]:
                 include(row[0].rsplit('/', 1)[0])
         return sorted(folders.values(), key=str.casefold)
+
+    def folders(self, source_id):
+        return self._collect_folders(source_id, active_only=False)
+
+    def active_folders(self, source_id):
+        return self._collect_folders(source_id, active_only=True)
 
     _thumbnail_join = ''' LEFT JOIN thumbnails t ON t.video_id=v.id AND t.size=v.size
                           AND t.modified=v.modified AND t.relative_path=v.relative_path COLLATE NOCASE'''

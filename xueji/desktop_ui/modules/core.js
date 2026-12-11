@@ -60,7 +60,7 @@ export const state = {
     sizeById: new Map(),
     delBtn: null,
   },
-  tasks: { scan: false, thumbs: false },
+  tasks: { scan: false, thumbs: false, move: false },
   reqSeq: { catalog: 0, detail: 0, milk: 0, dup: 0 },
   aborts: { catalog: null, detail: null, milk: null, dup: null },
 };
@@ -124,6 +124,15 @@ export function fmtDur(sec) {
   const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
   return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+export function fmtBytes(bytes) {
+  const n = Math.max(0, Number(bytes || 0));
+  if (n >= 1099511627776) return (n / 1099511627776).toFixed(2) + ' TB';
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return Math.round(n) + ' B';
 }
 
 export function fmtSize(bytes) {

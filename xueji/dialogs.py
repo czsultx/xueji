@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -45,7 +46,8 @@ class Form(tk.Toplevel):
     def finish(self, first=None, submit_on_return=True, confirm_text='确定'):
         buttons = ttk.Frame(self.body, style=self._s_frame)
         buttons.pack(fill='x', pady=(22, 0))
-        ttk.Button(buttons, text=confirm_text, style=self._s_primary, command=self.submit).pack(side='right')
+        self.confirm_button = ttk.Button(buttons, text=confirm_text, style=self._s_primary, command=self.submit)
+        self.confirm_button.pack(side='right')
         ttk.Button(buttons, text='取消', style=self._s_btn, command=self.destroy).pack(side='right', padx=(0, 10))
         if submit_on_return:
             self.bind('<Return>', lambda _: self.submit())
@@ -359,4 +361,264 @@ class MilkDialog(Form):
                     return
                 self.recorded_at = parsed.strftime('%Y-%m-%dT%H:%M:%S')
         self.result = note
+        self.destroy()
+
+
+class MoveSourceDialog(Form):
+    def __init__(self, parent, store, source_id):
+        super().__init__(parent, '移动资料源')
+        self.store = store
+        self.source = store.source(source_id)
+        self.other_sources = [s for s in store.sources() if s['id'] != self.source['id']]
+        self.last_plan = None
+        self._preview_job = None
+
+        ttk.Label(self.body, text=f'移动资料源 · {self.source["name"]}', style='Heading.TLabel').pack(anchor='w')
+        ttk.Label(
+            self.body,
+            text=f'当前路径：{self.source["root"]}',
+            wraplength=500,
+            style='Muted.TLabel',
+        ).pack(anchor='w', pady=(6, 14))
+
+        if self.other_sources:
+            ttk.Label(self.body, text='快捷移入已有资料源（自动合并存档）').pack(anchor='w')
+            choices = ['-- 手动指定磁盘目录 --', *(f'{s["name"]} ({s["root"]})' for s in self.other_sources)]
+            self.quick_var = tk.StringVar(value=choices[0])
+            self.quick_combo = ttk.Combobox(self.body, textvariable=self.quick_var, values=choices, state='readonly', width=54)
+            self.quick_combo.pack(fill='x', pady=(6, 12))
+            self.quick_combo.bind('<<ComboboxSelected>>', self._on_quick_selected)
+        else:
+            self.quick_combo = None
+
+        ttk.Label(self.body, text='目标父目录').pack(anchor='w')
+        dest_row = ttk.Frame(self.body)
+        dest_row.pack(fill='x', pady=(6, 12))
+        self.dest_var = tk.StringVar()
+        dest_entry = ttk.Entry(dest_row, textvariable=self.dest_var, width=46)
+        dest_entry.pack(side='left', fill='x', expand=True)
+        ttk.Button(dest_row, text='浏览…', command=self.browse_dest).pack(side='right', padx=(8, 0))
+
+        ttk.Label(self.body, text='移动后的文件夹名').pack(anchor='w')
+        default_name = Path(self.source['root']).name or self.source['name']
+        self.name_var = tk.StringVar(value=default_name)
+        ttk.Entry(self.body, textvariable=self.name_var, width=54).pack(fill='x', pady=(6, 12))
+
+        self.preview_var = tk.StringVar(value='请选择目标父目录以预览迁移方案与冲突检查。')
+        ttk.Label(self.body, textvariable=self.preview_var, wraplength=500, style='Muted.TLabel').pack(anchor='w', pady=(2, 6))
+
+        self.suggest_btn = ttk.Button(self.body, text='采用建议名称', command=self._apply_suggested)
+        self._suggested_name = ''
+
+        self.backup_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            self.body,
+            text='移动前自动生成一份本机 .xueji 安全备份（推荐）',
+            variable=self.backup_var,
+        ).pack(anchor='w', pady=(8, 0))
+
+        self.dest_var.trace_add('write', self._schedule_preview)
+        self.name_var.trace_add('write', self._schedule_preview)
+        self.bind('<Destroy>', self._cancel_preview_job, add='+')
+        self.finish(dest_entry, submit_on_return=False, confirm_text='开始移动')
+
+    def _cancel_preview_job(self, event=None):
+        if event is None or event.widget == self:
+            if self._preview_job is not None:
+                try:
+                    self.after_cancel(self._preview_job)
+                except tk.TclError:
+                    pass
+                self._preview_job = None
+
+    def _on_quick_selected(self, _=None):
+        idx = self.quick_combo.current()
+        if idx > 0:
+            self.dest_var.set(self.other_sources[idx - 1]['root'])
+
+    def browse_dest(self):
+        value = filedialog.askdirectory(parent=self, title='选择目标父目录', initialdir=self.dest_var.get().strip() or None)
+        if value:
+            self.dest_var.set(value)
+            if self.quick_combo is not None:
+                self.quick_combo.current(0)
+
+    def _apply_suggested(self):
+        if self._suggested_name:
+            self.name_var.set(self._suggested_name)
+            self.refresh_preview()
+
+    def _schedule_preview(self, *_):
+        self._cancel_preview_job()
+        self._preview_job = self.after(180, self.refresh_preview)
+
+    def refresh_preview(self):
+        self._preview_job = None
+        dest = self.dest_var.get().strip()
+        if not dest:
+            self.last_plan = None
+            self._suggested_name = ''
+            self.suggest_btn.pack_forget()
+            self.preview_var.set('请选择目标父目录以预览迁移方案与冲突检查。')
+            if hasattr(self, 'confirm_button'):
+                self.confirm_button.configure(state='disabled')
+            return None
+        from .source_move import fmt_bytes, plan_source_move
+        plan = plan_source_move(self.store, self.source['id'], dest, self.name_var.get().strip())
+        self.last_plan = plan
+        if plan['ok']:
+            self._suggested_name = ''
+            self.suggest_btn.pack_forget()
+            kind = f'合并到资料源「{plan["target_source_name"]} / {plan["dest_prefix"]}」' if plan['mode'] == 'merge' else '整体搬家到新位置（保留独立资料源）'
+            mode_way = '同分区直接移动' if plan['same_volume'] else '跨分区安全复制并校验后清理原目录'
+            self.preview_var.set(
+                f'迁移方式：{kind}\n'
+                f'目标路径：{plan["target_dir"]}\n'
+                f'数据量：{plan["file_count"]} 个文件 · {fmt_bytes(plan["total_bytes"])} · {mode_way}'
+            )
+            if hasattr(self, 'confirm_button'):
+                self.confirm_button.configure(state='normal')
+        else:
+            self.preview_var.set(f'⚠ {plan["error"]}')
+            if plan.get('conflict') and plan.get('suggested_name'):
+                self._suggested_name = plan['suggested_name']
+                self.suggest_btn.configure(text=f'采用建议名称「{self._suggested_name}」')
+                if not self.suggest_btn.winfo_manager():
+                    self.suggest_btn.pack(anchor='w', pady=(4, 0))
+            else:
+                self._suggested_name = ''
+                self.suggest_btn.pack_forget()
+            if hasattr(self, 'confirm_button'):
+                self.confirm_button.configure(state='disabled')
+        return plan
+
+    def submit(self):
+        plan = self.refresh_preview()
+        if not plan or not plan.get('ok'):
+            messagebox.showwarning('无法移动', (plan or {}).get('error') or '请先选择有效的目标父目录。', parent=self)
+            return
+        self.result = (plan['dest_parent'], plan['folder_name'], bool(self.backup_var.get()))
+        self.destroy()
+
+
+class DiscoverFoldersDialog(Form):
+    def __init__(self, parent, store, source_id, base_folder=''):
+        super().__init__(parent, '扫描新增 / 指定文件夹')
+        self.store = store
+        self.source = store.source(source_id)
+        self.base_folder = base_folder
+        self.discovered = []
+        self.manual = []
+        self.entries = []
+
+        ttk.Label(self.body, text=f'局部扫描 · {self.source["name"]}', style='Heading.TLabel').pack(anchor='w')
+        sub = f'起始目录：{base_folder}' if base_folder else self.source['root']
+        ttk.Label(self.body, text=f'{sub}\n只更新勾选的文件夹，不扫描其余目录。', wraplength=500, style='Muted.TLabel').pack(anchor='w', pady=(6, 12))
+
+        top_bar = ttk.Frame(self.body)
+        top_bar.pack(fill='x', pady=(0, 8))
+        self.top_only_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top_bar, text='仅检查当前层一级目录（超快）', variable=self.top_only_var, command=self.redetect).pack(side='left')
+        ttk.Button(top_bar, text='重新检测', command=self.redetect).pack(side='right')
+
+        self.status_var = tk.StringVar(value='正在检测新增文件夹…')
+        ttk.Label(self.body, textvariable=self.status_var, style='Muted.TLabel').pack(anchor='w', pady=(0, 6))
+
+        frame = ttk.Frame(self.body)
+        frame.pack(fill='both', expand=True)
+        self.listbox = tk.Listbox(frame, selectmode='multiple', exportselection=False, height=10, width=62)
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        self.listbox.pack(side='left', fill='both', expand=True)
+
+        sel_bar = ttk.Frame(self.body)
+        sel_bar.pack(fill='x', pady=(8, 12))
+        ttk.Button(sel_bar, text='全选', command=self.select_all).pack(side='left')
+        ttk.Button(sel_bar, text='全不选', command=self.select_none).pack(side='left', padx=(6, 0))
+        ttk.Button(sel_bar, text='浏览指定文件夹…', command=self.browse_folder).pack(side='right')
+
+        ttk.Label(self.body, text='手动加入路径（相对路径或完整路径）').pack(anchor='w')
+        add_row = ttk.Frame(self.body)
+        add_row.pack(fill='x', pady=(6, 0))
+        self.path_var = tk.StringVar()
+        ttk.Entry(add_row, textvariable=self.path_var, width=44).pack(side='left', fill='x', expand=True)
+        ttk.Button(add_row, text='加入', command=self.add_manual).pack(side='right', padx=(8, 0))
+
+        self.redetect()
+        self.finish(self.listbox, submit_on_return=False, confirm_text='开始局部扫描')
+
+    def _rebuild_list(self, select_paths=None):
+        keep_selected = {self.entries[i] for i in self.listbox.curselection()} if select_paths is None else set(select_paths)
+        combined = {}
+        for p in self.discovered:
+            combined[p.casefold()] = (p, '新增')
+        for p in self.manual:
+            combined.setdefault(p.casefold(), (p, '指定'))
+        ordered = sorted(combined.values(), key=lambda x: x[0].casefold())
+        self.entries = [p for p, _ in ordered]
+        self.listbox.delete(0, 'end')
+        for idx, (path, badge) in enumerate(ordered):
+            self.listbox.insert('end', f'[{badge}]  {path}')
+            if path in keep_selected:
+                self.listbox.selection_set(idx)
+
+    def redetect(self):
+        from .scanner import discover_new_folders
+        try:
+            res = discover_new_folders(
+                self.source['root'],
+                self.store.active_folders(self.source['id']),
+                base_folder=self.base_folder,
+                top_level_only=bool(self.top_only_var.get()),
+            )
+            self.discovered = res['folders']
+            n = len(self.discovered)
+            self.status_var.set(f'检测到 {n} 个未收录的新文件夹。' if n else '未发现新增文件夹，可点击“浏览指定文件夹…”直接选择。')
+            self._rebuild_list(select_paths=set(self.discovered) | set(self.manual))
+        except Exception as exc:
+            self.status_var.set(str(exc))
+
+    def select_all(self):
+        self.listbox.selection_set(0, 'end')
+
+    def select_none(self):
+        self.listbox.selection_clear(0, 'end')
+
+    def _add_path(self, raw_path):
+        from .scanner import resolve_source_folder
+        try:
+            rel = resolve_source_folder(self.source['root'], raw_path)
+        except Exception as exc:
+            messagebox.showwarning('路径无效', str(exc), parent=self)
+            return
+        if rel == '':
+            if messagebox.askyesno('全量扫描', '你选择了资料源根目录，是否改为全量扫描整个资料源？', parent=self):
+                self.result = ['']
+                self.destroy()
+            return
+        if rel not in self.manual:
+            self.manual.append(rel)
+        selected = {self.entries[i] for i in self.listbox.curselection()}
+        selected.add(rel)
+        self._rebuild_list(select_paths=selected)
+        self.path_var.set('')
+
+    def add_manual(self):
+        raw = self.path_var.get().strip()
+        if raw:
+            self._add_path(raw)
+
+    def browse_folder(self):
+        initial = str(Path(self.source['root']) / self.base_folder) if self.base_folder else self.source['root']
+        picked = filedialog.askdirectory(parent=self, title='选择要扫描的文件夹', initialdir=initial)
+        if picked:
+            self._add_path(picked)
+
+    def submit(self):
+        cur = self.listbox.curselection()
+        if not cur:
+            messagebox.showwarning('检查选择', '请至少选择一个要扫描的文件夹。', parent=self)
+            return
+        self.result = [self.entries[i] for i in cur]
         self.destroy()

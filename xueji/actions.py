@@ -12,10 +12,11 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 from . import __version__
-from .dialogs import SourceDialog, TextDialog, ChoiceDialog, TagDialog, NotesDialog
+from .dialogs import ChoiceDialog, DiscoverFoldersDialog, MoveSourceDialog, NotesDialog, SourceDialog, TagDialog, TextDialog
 from .paths import resolve_video, normalize_relative
-from .scanner import scan, ScanCancelled, VIDEO_EXTENSIONS
-from .store import STATES
+from .scanner import ScanCancelled, VIDEO_EXTENSIONS, dedupe_folder_paths, resolve_source_folder, scan, scan_subfolders
+from .source_move import MoveCancelled, fmt_bytes, move_source as run_move_source
+from .store import STATES, Store
 
 
 def split_tags(value):
@@ -101,6 +102,27 @@ class Actions:
             self.current_nav = 'all'
             self.refresh_all()
 
+    def _open_progress_modal(self, title, heading, detail, initial_text, on_cancel):
+        window = tk.Toplevel(self.root)
+        window.title(title)
+        window.transient(self.root)
+        window.resizable(False, False)
+        box = ttk.Frame(window, padding=26)
+        box.pack(fill='both', expand=True)
+        ttk.Label(box, text=heading, style='Heading.TLabel').pack(anchor='w')
+        ttk.Label(box, text=detail, wraplength=470, style='Muted.TLabel').pack(anchor='w', pady=(8, 14))
+        progress_text = tk.StringVar(value=initial_text)
+        ttk.Label(box, textvariable=progress_text, wraplength=470).pack(anchor='w', pady=(0, 12))
+        bar = ttk.Progressbar(box, mode='indeterminate', length=470)
+        bar.pack(fill='x')
+        bar.start()
+        ttk.Button(box, text='取消', command=on_cancel).pack(anchor='e', pady=(18, 0))
+        window.protocol('WM_DELETE_WINDOW', on_cancel)
+        window.update_idletasks()
+        window.geometry(f'+{self.root.winfo_rootx()+200}+{self.root.winfo_rooty()+160}')
+        window.grab_set()
+        return window, progress_text, bar
+
     @guarded
     def scan_source(self, sid=None):
         self.flush_editor()
@@ -114,29 +136,18 @@ class Actions:
         cancelled = threading.Event()
         self.cancel_scan = cancelled.set
         events = queue.Queue()
-        window = tk.Toplevel(self.root)
-        window.title('手动更新目录')
-        window.transient(self.root)
-        window.resizable(False, False)
-        box = ttk.Frame(window, padding=26)
-        box.pack(fill='both', expand=True)
-        ttk.Label(box, text=f'正在扫描 · {source["name"]}', style='Heading.TLabel').pack(anchor='w')
-        ttk.Label(box, text=source['root'], wraplength=470, style='Muted.TLabel').pack(anchor='w', pady=(8, 14))
-        progress_text = tk.StringVar(value='正在查找视频，原存档暂不修改…')
-        ttk.Label(box, textvariable=progress_text).pack(anchor='w', pady=(0, 12))
-        bar = ttk.Progressbar(box, mode='indeterminate', length=470)
-        bar.pack(fill='x')
-        bar.start()
 
         def cancel():
             cancelled.set()
             progress_text.set('正在取消，原存档将保持不变…')
 
-        ttk.Button(box, text='取消扫描', command=cancel).pack(anchor='e', pady=(18, 0))
-        window.protocol('WM_DELETE_WINDOW', cancel)
-        window.update_idletasks()
-        window.geometry(f'+{self.root.winfo_rootx()+200}+{self.root.winfo_rooty()+160}')
-        window.grab_set()
+        window, progress_text, bar = self._open_progress_modal(
+            '手动更新目录',
+            f'正在扫描 · {source["name"]}',
+            source['root'],
+            '正在查找视频，原存档暂不修改…',
+            cancel,
+        )
 
         cached_media = self.store.media_cache(sid)
 
@@ -175,6 +186,239 @@ class Actions:
                             self.generate_thumbnails(sid=sid, announce=False)
                         except (ValueError, sqlite3.Error) as exc:
                             messagebox.showerror('保存失败', f'{exc}\n原存档保持不变。', parent=self.root)
+                    return
+            except queue.Empty:
+                self.root.after(100, poll)
+
+        gc.collect()
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(100, poll)
+
+    @guarded
+    def scan_folders(self, sid=None, folders=None):
+        self.flush_editor()
+        if self.scan_active:
+            return
+        sid = sid if sid is not None else self.choose_source()
+        if sid is None or not folders:
+            return
+        source = self.store.source(sid)
+        resolved = [resolve_source_folder(source['root'], item) for item in folders]
+        if any(rel == '' for rel in resolved):
+            self.scan_source(sid)
+            return
+        clean_folders = dedupe_folder_paths(resolved)
+        self.scan_active = True
+        cancelled = threading.Event()
+        self.cancel_scan = cancelled.set
+        events = queue.Queue()
+
+        def cancel():
+            cancelled.set()
+            progress_text.set('正在取消，原存档将保持不变…')
+
+        label = clean_folders[0] if len(clean_folders) == 1 else f'{clean_folders[0]} 等 {len(clean_folders)} 个文件夹'
+        window, progress_text, bar = self._open_progress_modal(
+            '局部更新目录',
+            f'正在局部扫描 · {source["name"]}',
+            label,
+            '正在查找指定文件夹中的视频，其余目录保持不变…',
+            cancel,
+        )
+        cached_media = self.store.media_cache(sid)
+
+        def worker():
+            try:
+                snapshots = scan_subfolders(
+                    source['root'],
+                    clean_folders,
+                    cached_media=cached_media,
+                    cancelled=cancelled.is_set,
+                    progress=lambda count, folder='': events.put(('progress', (count, folder))),
+                )
+                events.put(('done', snapshots))
+            except Exception as exc:
+                events.put(('error', exc))
+
+        def poll():
+            if not self.root.winfo_exists():
+                cancelled.set()
+                return
+            try:
+                while True:
+                    kind, value = events.get_nowait()
+                    if kind == 'progress':
+                        count, folder = value
+                        progress_text.set(f'已找到 {count:,} 个视频' + (f' · {folder}' if folder else '') + '…')
+                        continue
+                    bar.stop()
+                    window.grab_release()
+                    window.destroy()
+                    self.scan_active = False
+                    if cancelled.is_set() or isinstance(value, ScanCancelled):
+                        self.notice('局部扫描已取消，原存档保持不变。')
+                    elif kind == 'error':
+                        messagebox.showwarning('局部扫描未完成', f'{value}\n\n原存档保持不变。', parent=self.root)
+                    else:
+                        try:
+                            result = self.store.apply_folder_scans(sid, value)
+                            self.refresh_all()
+                            skipped = result.get('skipped', 0)
+                            skip_note = f'，跳过 {skipped} 个无权限项' if skipped else ''
+                            self.notice(
+                                f'局部扫描完成：更新 {len(result["folders"])} 个文件夹，发现 {result["found"]:,} 个视频，'
+                                f'新增 {result["new"]:,} 个，未找到 {result["missing"]:,} 个{skip_note}。'
+                            )
+                            if result.get('new_video_ids'):
+                                self.generate_thumbnails(video_ids=result['new_video_ids'], announce=False)
+                        except (ValueError, sqlite3.Error) as exc:
+                            messagebox.showerror('保存失败', f'{exc}\n原存档保持不变。', parent=self.root)
+                    return
+            except queue.Empty:
+                self.root.after(100, poll)
+
+        gc.collect()
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(100, poll)
+
+    @guarded
+    def discover_and_scan_folders(self, sid=None, base_folder=''):
+        self.flush_editor()
+        if self.scan_active:
+            return
+        sid = sid if sid is not None else self.choose_source()
+        if sid is None:
+            return
+        dlg = DiscoverFoldersDialog(self.root, self.store, sid, base_folder=base_folder)
+        if not dlg.result:
+            return
+        if '' in dlg.result:
+            self.scan_source(sid)
+            return
+        self.scan_folders(sid, dlg.result)
+
+    @guarded
+    def pick_and_scan_folder(self, sid=None):
+        self.flush_editor()
+        if self.scan_active:
+            return
+        sid = sid if sid is not None else self.choose_source()
+        if sid is None:
+            return
+        source = self.store.source(sid)
+        picked = filedialog.askdirectory(
+            parent=self.root,
+            title='选择要扫描的文件夹（必须位于此资料源内）',
+            initialdir=source['root'],
+        )
+        if not picked:
+            return
+        rel = resolve_source_folder(source['root'], picked)
+        if rel == '':
+            self.scan_source(sid)
+            return
+        self.scan_folders(sid, [rel])
+
+    @guarded
+    def move_source(self, sid=None):
+        self.flush_editor()
+        if self.scan_active:
+            self.notice('已有后台任务正在进行中，请稍候。')
+            return
+        sid = sid if sid is not None else self.choose_source()
+        if sid is None:
+            return
+        dlg = MoveSourceDialog(self.root, self.store, sid)
+        if not dlg.result:
+            return
+        dest_parent, folder_name, auto_backup = dlg.result
+        source = self.store.source(sid)
+        self.close_player()
+        self.scan_active = True
+        cancelled = threading.Event()
+        self.cancel_scan = cancelled.set
+        events = queue.Queue()
+
+        def cancel():
+            cancelled.set()
+            progress_text.set('正在取消，若处于复制阶段将回滚清理目标目录…')
+
+        window, progress_text, bar = self._open_progress_modal(
+            '移动资料源',
+            f'正在移动资料源 · {source["name"]}',
+            f'{source["root"]}  →  {dest_parent}',
+            '正在准备移动并校验目录…',
+            cancel,
+        )
+        db_path = self.store.path
+
+        def worker():
+            worker_store = None
+            try:
+                worker_store = Store(db_path, initialize_schema=False)
+                res = run_move_source(
+                    worker_store,
+                    sid,
+                    dest_parent,
+                    folder_name,
+                    auto_backup=auto_backup,
+                    cancelled=cancelled.is_set,
+                    progress=lambda info: events.put(('progress', info)),
+                )
+                events.put(('done', res))
+            except Exception as exc:
+                events.put(('error', exc))
+            finally:
+                if worker_store is not None:
+                    worker_store.close(checkpoint=False)
+
+        def poll():
+            if not self.root.winfo_exists():
+                cancelled.set()
+                return
+            try:
+                while True:
+                    kind, value = events.get_nowait()
+                    if kind == 'progress':
+                        phase = value.get('phase')
+                        if phase == 'committing':
+                            progress_text.set('正在写入资料库并校准存档…')
+                        elif phase == 'moving':
+                            progress_text.set(f'正在同盘迁移 {source["name"]}…')
+                        else:
+                            progress_text.set(
+                                f'正在复制 {value.get("files_done", 0)}/{value.get("files_total", 0)} · '
+                                f'{fmt_bytes(value.get("bytes_done", 0))} / {fmt_bytes(value.get("bytes_total", 0))}'
+                            )
+                        continue
+                    bar.stop()
+                    window.grab_release()
+                    window.destroy()
+                    self.scan_active = False
+                    if cancelled.is_set() or isinstance(value, MoveCancelled):
+                        self.notice('资料源移动已取消，原目录和存档均未修改。')
+                    elif kind == 'error':
+                        messagebox.showerror('移动资料源失败', f'{value}\n\n原资料源保持不变。', parent=self.root)
+                    else:
+                        self.edit_id = None
+                        self.scope = {}
+                        self.current_nav = 'all'
+                        self.refresh_all(clear_images=True)
+                        if value['mode'] == 'merge':
+                            target_key = f"folder:{value['target_source_id']}:{value['dest_prefix']}"
+                            if self.nav.exists(target_key):
+                                self.navigate(target_key)
+                            else:
+                                self.navigate(f"source:{value['target_source_id']}")
+                            extra = f'，新增录入 {value["new_videos"]} 个' if value.get('new_videos') else ''
+                            self.notice(f'已合并到「{value["target_source_name"]} / {value["dest_prefix"]}」（迁移 {value["moved_videos"]} 个{extra}）。')
+                        else:
+                            src_key = f"source:{value['target_source_id']}"
+                            if self.nav.exists(src_key):
+                                self.navigate(src_key)
+                            self.notice(f'资料源已移至 {value["target_dir"]}。')
+                        if value.get('cleanup_warning'):
+                            messagebox.showwarning('原目录未完全清理', value['cleanup_warning'], parent=self.root)
                     return
             except queue.Empty:
                 self.root.after(100, poll)

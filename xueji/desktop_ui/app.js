@@ -1,11 +1,11 @@
 import {
   $, CHUNK_SIZE, PAGE_SIZE, api, applyTheme, applyViewMode, bumpCovers, coverUrl, el,
-  fmtDur, fmtRes, fmtSize, navScrollKey, nextAbortSignal, refreshCoverElements,
+  fmtBytes, fmtDur, fmtRes, fmtSize, navScrollKey, nextAbortSignal, refreshCoverElements,
   runAction, showCtx, state, toast,
 } from './modules/core.js';
 import {
-  confirmModal, initModals, isModalOpen, openBackupModal, openMilkModal, openModal,
-  openSourceModal, openTagPickerModal, promptModal,
+  confirmModal, infoModal, initModals, isModalOpen, openBackupModal, openIncrementalScanModal,
+  openMilkModal, openModal, openMoveSourceModal, openSourceModal, openTagPickerModal, promptModal,
 } from './modules/modals.js';
 import { initMilk, loadMilkView, openVideoMilkTimeline } from './modules/milk.js';
 import { initDuplicates, loadDuplicatesView } from './modules/duplicates.js';
@@ -86,8 +86,11 @@ function renderSidebar() {
     item.oncontextmenu = e => {
       e.preventDefault();
       showCtx(e.clientX, e.clientY, [
-        { label: '🔄 手动扫描目录', fn: () => startScan(s.id) },
+        { label: '⚡ 扫描新增 / 指定文件夹…', fn: () => openIncrementalScanModal(s) },
+        { label: '🔄 全量扫描目录', fn: () => startScan(s.id) },
         { label: '🖼 补充视频封面', fn: () => startThumbs({ source_id: s.id }) },
+        'sep',
+        { label: '📦 移动资料源…', fn: () => openMoveSourceModal(s) },
         { label: '✎ 编辑资料源 / 路径…', fn: () => openSourceModal(s) },
         'sep',
         { label: '🗑 移除资料源存档…', danger: true, fn: () => deleteSource(s) },
@@ -122,6 +125,14 @@ function renderSidebar() {
           const prefix = (f.pinned ? '📌 ' : '') + (f.favorite ? `♥${f.favorite} ` : '');
           fb.append(el('span', 'nav-ico', '📁'), el('span', 'nav-lbl', prefix + f.name));
           fb.onclick = () => openFolderNav(s.id, f.path);
+          fb.oncontextmenu = e => {
+            e.preventDefault();
+            showCtx(e.clientX, e.clientY, [
+              { label: '📂 打开文件夹', fn: () => openFolderNav(s.id, f.path) },
+              { label: '🔄 仅扫描此文件夹', fn: () => startFoldersScan(s.id, [f.path]) },
+              { label: '⚡ 发现新增子文件夹…', fn: () => openIncrementalScanModal(s, f.path) },
+            ]);
+          };
           fRow.append(fCaret, fb);
           container.append(fRow);
           if (sub.length && state.expandedFolders.has(key)) {
@@ -603,9 +614,23 @@ function openFolderContextMenu(e, f, key) {
   const targetFolders = selectedFolders().length ? selectedFolders() : [{ source_id: f.source_id, relative_path: f.relative_path }];
   const items = [
     { label: '📂 打开文件夹', fn: () => openFolderItem(f) },
+  ];
+  if (targetFolders.length === 1) {
+    const src = state.boot?.sources.find(x => x.id === f.source_id);
+    items.push(
+      { label: '🔄 仅扫描此文件夹', fn: () => startFoldersScan(f.source_id, [f.relative_path]) },
+      ...(src ? [{ label: '⚡ 发现新增子文件夹…', fn: () => openIncrementalScanModal(src, f.relative_path) }] : []),
+    );
+  } else if (new Set(targetFolders.map(x => x.source_id)).size === 1) {
+    items.push({
+      label: `🔄 仅扫描所选文件夹 (${targetFolders.length} 个)`,
+      fn: () => startFoldersScan(targetFolders[0].source_id, targetFolders.map(x => x.relative_path)),
+    });
+  }
+  items.push(
     'sep',
     { label: '♥ 喜欢 +1', fn: async () => { await api('batch_favorite', { folders: targetFolders, add: true }); await refreshAll({ preserveScroll: true }); } },
-  ];
+  );
   if (f.favorite || targetFolders.length > 1) {
     items.push({ label: '♡ 取消喜欢', fn: async () => { await api('batch_favorite', { folders: targetFolders, add: false }); await refreshAll({ preserveScroll: true }); } });
   }
@@ -1222,6 +1247,13 @@ async function startScan(sid) {
   } catch (err) { toast(err.message, true); }
 }
 
+async function startFoldersScan(sid, folders) {
+  try {
+    await api('scan_folders_start', { source_id: sid, folders });
+    watchTask('scan');
+  } catch (err) { toast(err.message, true); }
+}
+
 async function startThumbs(opts = {}) {
   try {
     await api('thumbs_start', opts);
@@ -1229,14 +1261,18 @@ async function startThumbs(opts = {}) {
   } catch (err) { toast(err.message, true); }
 }
 
-const taskTimers = { scan: null, thumbs: null };
-const taskTexts = { scan: '', thumbs: '' };
+const taskTimers = { scan: null, thumbs: null, move: null };
+const taskTexts = { scan: '', thumbs: '', move: '' };
 
 function syncTaskPill() {
-  const active = state.tasks.scan || state.tasks.thumbs;
+  const active = state.tasks.scan || state.tasks.thumbs || state.tasks.move;
   $('taskPill').classList.toggle('show', active);
   if (active) {
-    $('taskText').textContent = [state.tasks.scan ? taskTexts.scan : '', state.tasks.thumbs ? taskTexts.thumbs : ''].filter(Boolean).join(' · ');
+    $('taskText').textContent = [
+      state.tasks.move ? taskTexts.move : '',
+      state.tasks.scan ? taskTexts.scan : '',
+      state.tasks.thumbs ? taskTexts.thumbs : '',
+    ].filter(Boolean).join(' · ');
   }
 }
 
@@ -1250,7 +1286,9 @@ function watchTask(kind, targetVideoIds = null) {
       if (kind === 'scan') {
         const st = await api('scan_status');
         if (st.running) {
-          taskTexts.scan = `正在扫描 ${st.source_name} · 已找到 ${st.found || 0} 个视频…`;
+          taskTexts.scan = st.partial
+            ? `正在局部扫描 ${st.source_name}${st.current_folder ? ` · ${st.current_folder}` : ''} · 已找到 ${st.found || 0} 个视频…`
+            : `正在扫描 ${st.source_name} · 已找到 ${st.found || 0} 个视频…`;
           syncTaskPill();
           taskTimers.scan = setTimeout(poll, 450);
         } else {
@@ -1258,8 +1296,49 @@ function watchTask(kind, targetVideoIds = null) {
           taskTexts.scan = '';
           syncTaskPill();
           if (st.error) toast(st.error, true);
-          else if (st.summary) toast(`扫描完成：共 ${st.summary.found} 个，新增 ${st.summary.new} 个`);
+          else if (st.summary) {
+            if (st.partial) {
+              const fCnt = st.summary.folders?.length || 1;
+              toast(`局部扫描完成：更新 ${fCnt} 个文件夹，共 ${st.summary.found} 个，新增 ${st.summary.new} 个`);
+            } else {
+              toast(`扫描完成：共 ${st.summary.found} 个，新增 ${st.summary.new} 个`);
+            }
+          }
           await refreshAll({ preserveScroll: true });
+        }
+      } else if (kind === 'move') {
+        const st = await api('source_move_status');
+        if (st.running) {
+          if (st.phase === 'committing') {
+            taskTexts.move = `正在写入资料库并校准存档…`;
+          } else if (st.phase === 'moving') {
+            taskTexts.move = `正在同盘迁移 ${st.source_name}…`;
+          } else {
+            taskTexts.move = `正在移动 ${st.source_name} · ${st.files_done || 0}/${st.files_total || 0} · ${fmtBytes(st.bytes_done || 0)} / ${fmtBytes(st.bytes_total || 0)}`;
+          }
+          syncTaskPill();
+          taskTimers.move = setTimeout(poll, 350);
+        } else {
+          state.tasks.move = false;
+          taskTexts.move = '';
+          syncTaskPill();
+          if (st.error) {
+            toast(st.error, true);
+          } else if (st.result) {
+            const r = st.result;
+            bumpCovers();
+            if (r.mode === 'merge') {
+              toast(`已合并到「${r.target_source_name} / ${r.dest_prefix}」（迁移 ${r.moved_videos} 个${r.new_videos ? `，新增录入 ${r.new_videos} 个` : ''}）`);
+              state.expandedSources.add(r.target_source_id);
+              state.nav = { kind: 'source', source_id: r.target_source_id, folder: r.dest_prefix };
+            } else {
+              toast(`资料源已移至 ${r.target_dir}`);
+            }
+            await refreshAll();
+            if (r.cleanup_warning) {
+              infoModal('原目录未完全清理', r.cleanup_warning);
+            }
+          }
         }
       } else {
         const st = await api('thumbs_status');
@@ -1287,6 +1366,7 @@ function watchTask(kind, targetVideoIds = null) {
 }
 
 $('taskCancelBtn').onclick = () => {
+  if (state.tasks.move) api('source_move_cancel').catch(() => {});
   if (state.tasks.scan) api('scan_cancel').catch(() => {});
   if (state.tasks.thumbs) api('thumbs_cancel').catch(() => {});
 };
@@ -1398,10 +1478,18 @@ $('manageBtn').onclick = e => {
   e.stopPropagation();
   const rect = $('manageBtn').getBoundingClientRect();
   const sid = state.nav.kind === 'source' ? state.nav.source_id : (state.boot?.sources[0]?.id ?? null);
+  const src = sid != null ? state.boot?.sources.find(x => x.id === sid) : null;
   const items = [];
-  if (sid != null) {
-    items.push({ label: '🔄 手动扫描当前资料源 (F5)', fn: () => startScan(sid) });
+  if (sid != null && src) {
+    if (state.nav.kind === 'source' && state.nav.folder) {
+      items.push({ label: '🔄 仅扫描当前文件夹', fn: () => startFoldersScan(sid, [state.nav.folder]) });
+      items.push({ label: '⚡ 扫描新增 / 指定文件夹…', fn: () => openIncrementalScanModal(src, state.nav.folder) });
+    } else {
+      items.push({ label: '⚡ 扫描新增 / 指定文件夹…', fn: () => openIncrementalScanModal(src) });
+    }
+    items.push({ label: '🔄 全量扫描当前资料源 (F5)', fn: () => startScan(sid) });
     items.push({ label: '🖼 补充缺失视频封面', fn: () => startThumbs({ source_id: sid }) });
+    items.push('sep', { label: '📦 移动当前资料源…', fn: () => openMoveSourceModal(src) });
   } else {
     items.push({ label: '🖼 补充全部缺失封面', fn: () => startThumbs({}) });
   }
